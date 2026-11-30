@@ -1,0 +1,2909 @@
+# kit-bootstrap.ps1: the least-click bootstrap, Hyper-V or Proxmox to a running K3s cluster.
+# Built by bootstrap/build.ps1 from pcb-design-kit; do not edit. Run it with -Target hyperv or
+# -Target proxmox -ProxmoxHost <name>; -WhatIf lists the steps and changes nothing.
+
+# ---- src/00-Param.ps1 ----
+param(
+    [ValidateSet('hyperv', 'proxmox')][string]$Target,
+    [string]$ProxmoxHost,
+    [string]$ProxmoxIp,
+    [string]$Name,
+    [int]$Cpu,
+    [int]$MemoryGiB,
+    [int]$DiskGiB,
+    [switch]$Throwaway,
+    [switch]$Remove,
+    [switch]$Uninstall,
+    [switch]$WhatIf,
+    [switch]$Resume
+)
+
+$script:KbBuilt = $true
+$script:KbData = @{}
+$script:KbData['cloud-init/bootstrap.sh.tmpl'] = @'
+#!/bin/bash
+# kit-bootstrap's in-VM step, run once by cloud-init's runcmd.
+# K3s and its install.sh are sha256-checked before anything runs; any failure writes its reason to
+# /var/lib/kit/bootstrap.failed, which the PC reports. The node Ready writes bootstrap.done and turns cloud-init off.
+# It never prints /etc/rancher/k3s/config.yaml: that file holds the token.
+set -u
+state=/var/lib/kit
+mkdir -p "$state" /usr/local/lib/kit
+# Proxmox: the guest agent was installed this boot and doesn't start by itself until the next one, and the
+# PC reads the VM's address from it. Hyper-V has no such unit.
+if systemctl cat qemu-guest-agent >/dev/null 2>&1; then systemctl start qemu-guest-agent || true; fi
+rm -f "$state/bootstrap.failed"
+[ -f "$state/bootstrap.done" ] && exit 0
+
+fail() {
+  echo "$1" > "$state/bootstrap.failed"
+  echo "kit-bootstrap: failed: $1"
+  exit 1
+}
+
+# fetch <url> <file> <sha256> <name>: to <file>.part, checked, then moved into place.
+fetch() {
+  rm -f "$2.part"
+  curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 20 -o "$2.part" "$1" || { rm -f "$2.part"; fail "$4: download failed"; }
+  echo "$3  $2.part" | sha256sum -c --status || { rm -f "$2.part"; fail "$4: sha256 mismatch (expected $3); the file was deleted"; }
+  mv "$2.part" "$2"
+}
+
+fetch '{{K3S_URL}}' /usr/local/bin/k3s '{{K3S_SHA256}}' k3s
+chmod 0755 /usr/local/bin/k3s
+fetch '{{INSTALL_URL}}' /usr/local/lib/kit/install.sh '{{INSTALL_SHA256}}' install.sh
+echo "kit-bootstrap: k3s and install.sh match their pins; installing K3s {{K3S_VERSION}}"
+INSTALL_K3S_SKIP_DOWNLOAD=true INSTALL_K3S_VERSION='{{K3S_VERSION}}' sh /usr/local/lib/kit/install.sh || fail "install.sh failed (exit $?)"
+
+for i in $(seq 1 120); do
+  s=$(/usr/local/bin/k3s kubectl get node '{{NAME}}' -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+  if [ "$s" = "True" ]; then
+    touch /etc/cloud/cloud-init.disabled
+    date -u +%Y-%m-%dT%H:%M:%SZ > "$state/bootstrap.done"
+    echo "kit-bootstrap: node {{NAME}} is Ready"
+    exit 0
+  fi
+  sleep 5
+done
+fail "node {{NAME}} was not Ready 10 minutes after K3s started"
+'@
+$script:KbData['cloud-init/user-data.tmpl'] = @'
+#cloud-config
+# kit-bootstrap seed, rendered by bootstrap/src/06-Seed.ps1.
+# It holds the K3s token and the VM's SSH host key: the PC keeps the ISO owner-only and deletes it once Ready.
+hostname: {{NAME}}
+users:
+  - name: kit
+    gecos: kit-bootstrap
+    shell: /bin/bash
+    lock_passwd: true
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - {{PUBLIC_KEY}}
+disable_root: true
+ssh_pwauth: false
+ssh_deletekeys: true
+ssh_genkeytypes: []
+ssh_keys:
+  ed25519_private: |
+{{HOST_KEY_PRIVATE}}
+  ed25519_public: {{HOST_KEY_PUBLIC}}
+package_update: true
+packages:
+  - {{GUEST_PACKAGE}}
+write_files:
+  - path: /etc/rancher/k3s/config.yaml
+    owner: root:root
+    permissions: '0600'
+    content: |
+      write-kubeconfig-mode: "0600"
+      node-name: {{NAME}}
+{{TLS_SAN}}      token: {{TOKEN}}
+  - path: /usr/local/lib/kit/bootstrap.sh
+    owner: root:root
+    permissions: '0700'
+    encoding: b64
+    content: {{BOOTSTRAP_SH_B64}}
+runcmd:
+  - [ /usr/local/lib/kit/bootstrap.sh ]
+'@
+$script:KbData['defaults.psd1'] = @'
+# Sizes and names for the bootstrap's cluster VM.
+# The script's -Name, -Cpu, -MemoryGiB, -DiskGiB and -ProxmoxIp override these. Constants only.
+@{
+    Name           = 'kit-k3s'
+    Cpu            = 4
+    MemoryGiB      = 12
+    DiskGiB        = 100
+    WaitMinutes    = 15
+
+    # Hyper-V: the VM's static address on kit-nat, clear of .10 and .20, which other kit VMs may use.
+    Switch         = 'kit-nat'
+    Address        = '10.47.0.30'
+    PrefixLength   = 24
+    Gateway        = '10.47.0.1'
+    NatPrefix      = '10.47.0.0/24'
+    Dns            = @('1.1.1.1', '9.9.9.9')
+
+    # Proxmox: storage in order of preference, the bridge, an optional VLAN tag on net0 (empty is untagged),
+    # the VMID range, and an optional static address as <ip>/<prefix>,gw=<gateway> (empty means DHCP, read
+    # through the guest agent).
+    ProxmoxStorage = @('local-zfs', 'local-lvm')
+    ProxmoxBridge  = 'vmbr0'
+    ProxmoxVlan    = ''
+    VmidMin        = 9900
+    VmidMax        = 9999
+    ProxmoxIp      = ''
+}
+'@
+$script:KbData['pins.psd1'] = @'
+# Versions and digests for every download the bootstrap makes. Change by PR only.
+# Each pin: Url, Sha256 (64 hex, lower case) and Source (where the digest was read). Every value below was checked
+# by downloading the file and hashing it, 2026-11-25. Constants only: build.ps1 embeds this file, and the
+# bootstrap reads it through the parser, so nothing here runs.
+@{
+    K3sVersion   = 'v1.37.2+k3s1'      # deploy/images/pins.env K3S_VERSION
+    UbuntuSerial = 'release-20261017'  # deploy/images/pins.env UBUNTU_SERIAL
+    KubectlVersion = 'v1.37.2'
+    McpVersion   = 'v0.1.3'
+    # v0.1.3 takes no runtime flags, only TOML through --config. The bootstrap's
+    # k8s-<target>.toml sets exactly these keys, in this order.
+    McpConfig    = @{
+        Keys   = @('kubeconfig', 'cluster_provider_strategy')
+        Source = 'github.com/containers/kubernetes-mcp-server docs/configuration-changes.md at v0.1.3: --kubeconfig is kubeconfig, --disable-multi-cluster is cluster_provider_strategy = "disabled"'
+    }
+    Pins         = @{
+        # The cloud image: its hash is read from Ubuntu's SHA256SUMS for the serial at run time and must equal this.
+        ubuntu = @{
+            Url     = 'https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64.img'
+            SumsUrl = 'https://cloud-images.ubuntu.com/releases/noble/release-20261017/SHA256SUMS'
+            Sha256  = '04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94'
+            Source  = 'cloud-images.ubuntu.com/releases/noble/release-20261017/SHA256SUMS'
+        }
+        k3s = @{
+            Url    = 'https://github.com/k3s-io/k3s/releases/download/v1.37.2%2Bk3s1/k3s'
+            Sha256 = '265b3ee6a3198ef14033c63ef46cbb32370d83795199fb6d1b01f21575eddbda'
+            Source = 'deploy/images/pins.env K3S_SHA256; the release sha256sum-amd64.txt'
+        }
+        'k3s-install' = @{
+            Url    = 'https://raw.githubusercontent.com/k3s-io/k3s/f6973cb850e9b245585363d15bde80904ac862fd/install.sh'
+            Sha256 = 'ed01f89fd977bf20ac1516bbebf8370bf3ddbaa55dac8aba610956a4c78cc00b'
+            Source = 'computed from install.sh at f6973cb, the commit of tag v1.37.2+k3s1 (no published digest)'
+        }
+        kubectl = @{
+            Url    = 'https://dl.k8s.io/release/v1.37.2/bin/windows/amd64/kubectl.exe'
+            Sha256 = '1691938f7de0e931969f9968c3601cf32d6b0d573573afb4ce471f3d28f51984'
+            Source = 'dl.k8s.io/release/v1.37.2/bin/windows/amd64/kubectl.exe.sha256'
+        }
+        # qemu-img.exe and only the DLLs it needs, repackaged as a zip from QEMU for Windows' official installer.
+        # Its files were checked byte for byte against that installer.
+        'qemu-img' = @{
+            Url    = 'https://github.com/fdcastel/qemu-img-windows-x64/releases/download/v10.0.0/qemu-img-windows-x64-v10.0.0.zip'
+            Sha256 = 'f4480d045ead1eda30d775f711e83dac9f36cfe2183f193e775145f86763dd84'
+            Source = 'GitHub release asset digest, github.com/fdcastel/qemu-img-windows-x64/releases/tag/v10.0.0; built from qemu.weilnetz.de/w64/2025/qemu-w64-setup-20250422.exe'
+        }
+        'kubernetes-mcp-server' = @{
+            Url    = 'https://github.com/containers/kubernetes-mcp-server/releases/download/v0.1.3/kubernetes-mcp-server-windows-amd64.exe'
+            Sha256 = '037f0d2dacfaabe8712aec445dc09a0a48cf98c1fb584fd5ea33f5f469e5d773'
+            Source = 'GitHub release v0.1.3 asset digest (the release has no checksum file)'
+        }
+    }
+}
+'@
+
+# ---- src/01-Output.ps1 ----
+# Output, the log, secret scrubbing, the data files and the paths.
+# Every line goes through Write-KbLine: the console, $script:KbLines (the run's own transcript) and the log, each
+# with every registered secret replaced by ***.
+
+$ProgressPreference = 'SilentlyContinue'   # 5.1's progress bar slows a large Invoke-WebRequest to a crawl
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+
+if ($null -eq $script:KbLines) { $script:KbLines = New-Object System.Collections.Generic.List[string] }
+if ($null -eq $script:KbSecrets) { $script:KbSecrets = New-Object System.Collections.Generic.List[string] }
+if ($null -eq $script:KbLogPath) { $script:KbLogPath = '' }
+if (-not $script:KbSourceRoot -and $PSScriptRoot) { $script:KbSourceRoot = Split-Path -Parent $PSScriptRoot }
+
+# Every path the bootstrap uses, from the environment at the time of the call (tests point them at TestDrive).
+function Get-KbPaths {
+    $root = Join-Path $env:LOCALAPPDATA 'pcb-kit\bootstrap'
+    return @{
+        Root   = $root
+        Cache  = Join-Path $root 'cache'
+        State  = Join-Path $root 'state'
+        Log    = Join-Path $root 'kit-bootstrap.log'
+        Bin    = Join-Path $env:LOCALAPPDATA 'pcb-kit\bin'
+        SshKey = Join-Path $env:USERPROFILE '.ssh\pcb-kit-bootstrap'
+        Kube   = Join-Path $env:USERPROFILE '.kube'
+        # The kit's own ssh_config and known_hosts, and the Hyper-V VMs' folders.
+        SshConfig  = Join-Path $root 'ssh_config'
+        KnownHosts = Join-Path $root 'known_hosts'
+        VmRoot     = Join-Path $env:ProgramData 'pcb-kit\bootstrap\vms'
+    }
+}
+
+function Register-KbSecret([string]$Value) {
+    if ($Value -and -not $script:KbSecrets.Contains($Value)) { $script:KbSecrets.Add($Value) }
+}
+
+function Hide-KbSecret([string]$Text) {
+    if (-not $Text) { return $Text }
+    # Longest first, so a secret that contains another is hidden whole.
+    foreach ($s in @($script:KbSecrets | Sort-Object Length -Descending)) {
+        $Text = $Text.Replace($s, '***')
+    }
+    return $Text
+}
+
+function Write-KbLine([ValidateSet('ok', 'warn', 'fail', 'info')][string]$Kind, [string]$Text) {
+    $glyph = switch ($Kind) { 'ok' { [string][char]0x2714 } 'warn' { '!' } 'fail' { [string][char]0x2716 } default { '-' } }
+    $line = $glyph + ' ' + (Hide-KbSecret $Text)
+    $script:KbLines.Add($line)
+    $color = switch ($Kind) { 'ok' { 'Green' } 'warn' { 'Yellow' } 'fail' { 'Red' } default { 'Gray' } }
+    Write-Host $line -ForegroundColor $color
+    if ($script:KbLogPath) {
+        try {
+            $dir = Split-Path -Parent $script:KbLogPath
+            if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+            $stamp = [DateTime]::Now.ToString('yyyy-MM-ddTHH:mm:ss')
+            [IO.File]::AppendAllText($script:KbLogPath, "$stamp $line`r`n", (New-Object Text.UTF8Encoding $false))
+        } catch { }
+    }
+}
+
+# The text of a data file (defaults.psd1, pins.psd1, later cloud-init templates): embedded in the built file
+# as $script:KbData, read from bootstrap\ when running from source.
+function Get-KbDataText([string]$Name) {
+    if ($script:KbData -and $script:KbData.ContainsKey($Name)) { return [string]$script:KbData[$Name] }
+    if ($script:KbBuilt -or -not $script:KbSourceRoot) { throw "data file $Name is not in this build" }
+    $p = Join-Path $script:KbSourceRoot ($Name -replace '/', '\')
+    if (-not (Test-Path -LiteralPath $p)) { throw "data file $Name not found at $p" }
+    return [IO.File]::ReadAllText($p)
+}
+
+# A .psd1's hashtable, through the parser: constants only, nothing in it runs (no Import-PowerShellDataFile).
+function ConvertFrom-KbPsd1([string]$Text, [string]$Name = 'data') {
+    $tokens = $null; $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($Text, [ref]$tokens, [ref]$errors)
+    if ($errors -and $errors.Count) { throw "$Name does not parse: $($errors[0].Message)" }
+    $h = $ast.Find({ param($n) $n -is [Management.Automation.Language.HashtableAst] }, $false)
+    if (-not $h) { throw "$Name holds no hashtable" }
+    try { return $h.SafeGetValue() } catch { throw "$Name holds something other than constants: $($_.Exception.Message)" }
+}
+
+# ---- src/02-Steps.ps1 ----
+# Check-first steps and the two-phase runner.
+# A step's Check returns 'done', 'todo', or @{ State = 'unknown'|'pending'|'skipped'; Reason = '...' }. It only looks.
+# skipped (for example: no Claude Desktop on this PC) prints a ! line with the reason, runs no Do and counts as done.
+# Cluster phase, in order: unknown stops the run; a todo runs Do, then Check again, which must say done.
+# MCP phase, only after every cluster step is done: every step runs; unknown or pending counts as a failure,
+# and the summary says MCP pending with the reason. Failed is the exit code.
+
+if ($null -eq $script:KbTargets) { $script:KbTargets = @{} }
+
+function New-KbStep {
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][ValidateSet('cluster', 'mcp')][string]$Phase,
+        [Parameter(Mandatory)][scriptblock]$Check,
+        [Parameter(Mandatory)][scriptblock]$Do,
+        [switch]$Restart
+    )
+    return [pscustomobject]@{ Name = $Name; Phase = $Phase; Check = $Check; Do = $Do; Restart = [bool]$Restart }
+}
+
+# A Check's result as @{ State; Reason }. A Check that throws, or returns anything else, is unknown.
+function Get-KbCheckState($Step) {
+    try {
+        $r = @(& $Step.Check)
+    } catch {
+        return @{ State = 'unknown'; Reason = (Hide-KbSecret $_.Exception.Message) }
+    }
+    $v = if ($r.Count -eq 1) { $r[0] } else { $null }
+    if ($v -is [string] -and $v -in 'done', 'todo') { return @{ State = $v; Reason = '' } }
+    if ($v -is [hashtable] -and $v.State -in 'unknown', 'pending', 'skipped') {
+        $reason = if ($v.Reason) { [string]$v.Reason } else { "$($v.State), no reason given" }
+        return @{ State = [string]$v.State; Reason = $reason }
+    }
+    return @{ State = 'unknown'; Reason = 'its check gave no done, todo or unknown' }
+}
+
+function Invoke-KbSteps {
+    param([object[]]$Steps = @(), [switch]$WhatIf)
+    $res = @{ Done = 0; Changed = 0; Failed = 0; Restart = $false; Cluster = 'not ready'; Mcp = 'pending'; McpReason = '' }
+    $cluster = @($Steps | Where-Object { $_.Phase -eq 'cluster' })
+    $mcp = @($Steps | Where-Object { $_.Phase -eq 'mcp' })
+
+    $clusterOk = $true
+    foreach ($s in $cluster) {
+        $c = Get-KbCheckState $s
+        if ($c.State -eq 'done') { Write-KbLine ok "$($s.Name): already done"; $res.Done++; continue }
+        if ($c.State -eq 'skipped') { Write-KbLine warn "$($s.Name): $($c.Reason)"; $res.Done++; continue }
+        if ($WhatIf) {
+            $clusterOk = $false
+            if ($c.State -eq 'todo') {
+                $then = if ($s.Restart) { ' (then restart)' } else { '' }
+                Write-KbLine info "$($s.Name): would run$then"
+            } else { Write-KbLine warn "$($s.Name): $($c.Reason)" }
+            continue
+        }
+        if ($c.State -ne 'todo') { Write-KbLine fail "$($s.Name): $($c.Reason)"; $res.Failed++; $clusterOk = $false; break }
+        try {
+            & $s.Do | Out-Null
+        } catch {
+            Write-KbLine fail "$($s.Name): $(Hide-KbSecret $_.Exception.Message)"; $res.Failed++; $clusterOk = $false; break
+        }
+        if ($s.Restart) {
+            Write-KbLine ok "$($s.Name): done, a restart is needed to go on"
+            $res.Changed++; $res.Restart = $true; $clusterOk = $false; break
+        }
+        $after = Get-KbCheckState $s
+        if ($after.State -ne 'done') {
+            $why = if ($after.Reason) { ": $($after.Reason)" } else { '' }
+            Write-KbLine fail "$($s.Name): still $($after.State) after the change$why"; $res.Failed++; $clusterOk = $false; break
+        }
+        Write-KbLine ok "$($s.Name): done"
+        $res.Changed++
+    }
+    if ($clusterOk -and $cluster.Count) { $res.Cluster = 'Ready' }
+
+    $reasons = New-Object System.Collections.Generic.List[string]
+    if ($res.Cluster -eq 'Ready' -or ($WhatIf -and -not $res.Failed)) {
+        foreach ($s in $mcp) {
+            $c = Get-KbCheckState $s
+            if ($c.State -eq 'done') { Write-KbLine ok "$($s.Name): already done"; $res.Done++; continue }
+            if ($c.State -eq 'skipped') { Write-KbLine warn "$($s.Name): $($c.Reason)"; $res.Done++; continue }
+            if ($WhatIf) {
+                if ($c.State -eq 'todo') { Write-KbLine info "$($s.Name): would run" } else { Write-KbLine warn "$($s.Name): $($c.Reason)" }
+                $reasons.Add("$($s.Name) not run"); continue
+            }
+            if ($c.State -eq 'todo') {
+                $err = ''
+                try { & $s.Do | Out-Null } catch { $err = Hide-KbSecret $_.Exception.Message }
+                if (-not $err) {
+                    $after = Get-KbCheckState $s
+                    if ($after.State -eq 'done') { Write-KbLine ok "$($s.Name): done"; $res.Changed++; continue }
+                    $c = if ($after.State -eq 'todo') { @{ State = 'pending'; Reason = 'still todo after the change' } } else { $after }
+                } else { $c = @{ State = 'pending'; Reason = $err } }
+            }
+            Write-KbLine fail "$($s.Name): $($c.Reason)"
+            $res.Failed++; $reasons.Add($c.Reason)
+        }
+        if (-not $reasons.Count -and -not $WhatIf) { $res.Mcp = 'ok' }
+    } else {
+        $reasons.Add('the cluster is not ready')
+    }
+    if ($reasons.Count) { $res.McpReason = ($reasons -join '; ') }
+
+    $mcpText = if ($res.Mcp -eq 'ok') { 'ok' } else { "pending ($($res.McpReason))" }
+    $kind = if ($res.Failed) { 'fail' } elseif ($WhatIf -or $res.Restart) { 'info' } else { 'ok' }
+    $what = if ($WhatIf) { 'WhatIf: ' } else { '' }
+    Write-KbLine $kind ("{0}{1} already done, {2} changed, {3} failed; cluster: {4}; MCP: {5}" -f $what, $res.Done, $res.Changed, $res.Failed, $res.Cluster, $mcpText)
+    return $res
+}
+
+# The dispatch table: each target file adds $script:KbTargets['<target>'] = { param($Config) <steps> }.
+function Get-KbTargetSteps([string]$Target, [hashtable]$Config) {
+    if (-not $script:KbTargets.ContainsKey($Target)) { return @() }
+    return @(& $script:KbTargets[$Target] $Config)
+}
+
+# ---- src/03-Download.ps1 ----
+# Config, pins and checked downloads.
+# A download goes to <name>.part, is hashed, and only a matching file is moved into place. A mismatch deletes it
+# and stops; a cached file with the right hash is used as is; anything else under the name is fetched again.
+
+function Get-KbConfig([hashtable]$Overrides = @{}) {
+    $c = ConvertFrom-KbPsd1 (Get-KbDataText 'defaults.psd1') 'defaults.psd1'
+    foreach ($k in @($Overrides.Keys)) {
+        $v = $Overrides[$k]
+        if ($null -eq $v) { continue }
+        $known = @($c.Keys | Where-Object { $_ -ieq $k })
+        if (-not $known.Count) { throw "unknown setting $k (known: $((@($c.Keys) | Sort-Object) -join ', '))" }
+        $c[$known[0]] = $v
+    }
+    return $c
+}
+
+function Get-KbPinData { return (ConvertFrom-KbPsd1 (Get-KbDataText 'pins.psd1') 'pins.psd1') }
+
+function Get-KbPins { return (Get-KbPinData).Pins }
+
+function Get-KbSha256([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $fs = [IO.File]::OpenRead($Path)
+    try { return (-join ($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') })) } finally { $fs.Dispose(); $sha.Dispose() }
+}
+
+# A URL for messages: scheme, host and path, never the query (a signed URL's query is a credential).
+function Get-KbShownUrl([string]$Url) {
+    try { $u = [Uri]$Url; return $u.GetLeftPart([UriPartial]::Path) } catch { return ($Url -split '\?')[0] }
+}
+
+# The one place the bootstrap touches the network, so tests can stand in for it.
+function Invoke-KbWebRequest([string]$Url, [string]$OutFile) {
+    Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $OutFile
+}
+
+function Save-KbDownload {
+    param([Parameter(Mandatory)][hashtable]$Pin, [Parameter(Mandatory)][string]$Name, [string]$Directory)
+    if (-not $Directory) { $Directory = (Get-KbPaths).Cache }
+    if (-not (Test-Path -LiteralPath $Directory)) { New-Item -ItemType Directory -Force -Path $Directory | Out-Null }
+    $want = ([string]$Pin.Sha256).ToLowerInvariant()
+    if ($want -notmatch '^[0-9a-f]{64}$') { throw "${Name}: the pin has no sha256" }
+    $final = Join-Path $Directory $Name
+    $part = "$final.part"
+    if (Test-Path -LiteralPath $final) {
+        if ((Get-KbSha256 $final) -eq $want) { return $final }
+        Remove-Item -LiteralPath $final -Force
+    }
+    if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+    $shown = Get-KbShownUrl $Pin.Url
+    try {
+        Invoke-KbWebRequest -Url $Pin.Url -OutFile $part
+    } catch {
+        if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+        $why = ([string]$_.Exception.Message).Replace([string]$Pin.Url, $shown)
+        throw "${Name}: download from $shown failed: $why"
+    }
+    $got = Get-KbSha256 $part
+    if ($got -ne $want) {
+        Remove-Item -LiteralPath $part -Force
+        throw "${Name}: sha256 mismatch from $shown (expected $want, got $got); the file was deleted"
+    }
+    Move-Item -LiteralPath $part -Destination $final -Force
+    return $final
+}
+
+# Ubuntu's cloud image at the pinned serial: the serial's SHA256SUMS line for the image's name must equal the pin,
+# and the download must match both.
+function Get-KbUbuntuImage {
+    $pin = (Get-KbPins).ubuntu
+    $name = Split-Path -Leaf ([Uri]$pin.Url).AbsolutePath
+    $cache = (Get-KbPaths).Cache
+    if (-not (Test-Path -LiteralPath $cache)) { New-Item -ItemType Directory -Force -Path $cache | Out-Null }
+    $sumsFile = Join-Path $cache 'ubuntu-SHA256SUMS'
+    try { Invoke-KbWebRequest -Url $pin.SumsUrl -OutFile $sumsFile } catch { throw "Ubuntu SHA256SUMS: download from $(Get-KbShownUrl $pin.SumsUrl) failed: $($_.Exception.Message)" }
+    $line = @([IO.File]::ReadAllLines($sumsFile) | Where-Object { $_ -match ('^([0-9a-fA-F]{64}) [ *]' + [regex]::Escape($name) + '$') })
+    Remove-Item -LiteralPath $sumsFile -Force
+    if (-not $line.Count) { throw "Ubuntu SHA256SUMS ($(Get-KbShownUrl $pin.SumsUrl)) has no line for $name" }
+    $published = ($line[0].Substring(0, 64)).ToLowerInvariant()
+    if ($published -ne ([string]$pin.Sha256).ToLowerInvariant()) {
+        throw "Ubuntu SHA256SUMS says $published for $name, but the pin says $($pin.Sha256); nothing downloaded"
+    }
+    return (Save-KbDownload -Pin $pin -Name $name)
+}
+
+# ---- src/04-Local.ps1 ----
+# Local helpers on the PC: the owner-only ACL, Credential
+# Manager, the SSH key, the user PATH and KUBECONFIG, run records, and the GitHub sign-in hook.
+
+# Inheritance off, every other rule gone, full control for the current user's SID only. .NET, not icacls, so the
+# path never goes through a command line (a profile path can hold spaces or non-ASCII).
+function Set-KbOwnerOnlyAcl([string]$Path) {
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+    if (Test-Path -LiteralPath $Path -PathType Container) {
+        $acl = New-Object Security.AccessControl.DirectorySecurity
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')
+    } elseif (Test-Path -LiteralPath $Path -PathType Leaf) {
+        $acl = New-Object Security.AccessControl.FileSecurity
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'Allow')
+    } else { throw "Set-KbOwnerOnlyAcl: $Path does not exist" }
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.AddAccessRule($rule)
+    if ($acl -is [Security.AccessControl.DirectorySecurity]) { [IO.Directory]::SetAccessControl($Path, $acl) } else { [IO.File]::SetAccessControl($Path, $acl) }
+}
+
+# ---- Credential Manager: generic credentials through CredWriteW / CredReadW (never cmdkey: it can't read a
+# secret back, and it would put the secret on a command line).
+function Initialize-KbCred {
+    if ('KbCredNative' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class KbCredNative {
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct CREDENTIAL {
+        public int Flags; public int Type; public string TargetName; public string Comment;
+        public System.Runtime.InteropServices.ComTypes.FILETIME LastWritten;
+        public int CredentialBlobSize; public IntPtr CredentialBlob; public int Persist;
+        public int AttributeCount; public IntPtr Attributes; public string TargetAlias; public string UserName;
+    }
+    [DllImport("advapi32.dll", EntryPoint = "CredWriteW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredWrite(ref CREDENTIAL credential, int flags);
+    [DllImport("advapi32.dll", EntryPoint = "CredReadW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredRead(string target, int type, int flags, out IntPtr credential);
+    [DllImport("advapi32.dll", EntryPoint = "CredDeleteW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool CredDelete(string target, int type, int flags);
+    [DllImport("advapi32.dll")]
+    private static extern void CredFree(IntPtr buffer);
+    private const int Generic = 1, LocalMachine = 2, NotFound = 1168;
+
+    public static void Write(string target, byte[] blob) {
+        CREDENTIAL c = new CREDENTIAL();
+        c.Type = Generic; c.TargetName = target; c.UserName = "pcb-kit"; c.Persist = LocalMachine;
+        c.CredentialBlobSize = blob.Length;
+        c.CredentialBlob = Marshal.AllocHGlobal(Math.Max(blob.Length, 1));
+        try {
+            Marshal.Copy(blob, 0, c.CredentialBlob, blob.Length);
+            if (!CredWrite(ref c, 0)) { throw new Win32Exception(Marshal.GetLastWin32Error()); }
+        } finally {
+            Marshal.Copy(new byte[blob.Length], 0, c.CredentialBlob, blob.Length);
+            Marshal.FreeHGlobal(c.CredentialBlob);
+        }
+    }
+    public static byte[] Read(string target) {
+        IntPtr p;
+        if (!CredRead(target, Generic, 0, out p)) {
+            int e = Marshal.GetLastWin32Error();
+            if (e == NotFound) { return null; }
+            throw new Win32Exception(e);
+        }
+        try {
+            CREDENTIAL c = (CREDENTIAL)Marshal.PtrToStructure(p, typeof(CREDENTIAL));
+            byte[] b = new byte[c.CredentialBlobSize];
+            if (b.Length > 0) { Marshal.Copy(c.CredentialBlob, b, 0, b.Length); }
+            return b;
+        } finally { CredFree(p); }
+    }
+    public static void Delete(string target) {
+        if (!CredDelete(target, Generic, 0)) {
+            int e = Marshal.GetLastWin32Error();
+            if (e != NotFound) { throw new Win32Exception(e); }
+        }
+    }
+}
+'@
+}
+
+function Invoke-KbCredWrite([string]$Target, [byte[]]$Blob) { Initialize-KbCred; [KbCredNative]::Write($Target, $Blob) }
+function Invoke-KbCredRead([string]$Target) { Initialize-KbCred; return [KbCredNative]::Read($Target) }
+function Invoke-KbCredDelete([string]$Target) { Initialize-KbCred; [KbCredNative]::Delete($Target) }
+
+function Assert-KbCredTarget([string]$Target) {
+    if ($Target -notmatch '^pcb-kit/[a-z0-9-]+/[A-Za-z0-9._-]+$') { throw "Credential Manager target $Target is not pcb-kit/<target>/<name>" }
+}
+
+function Set-KbSecret([string]$Target, [securestring]$Value) {
+    Assert-KbCredTarget $Target
+    $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Value)
+    $blob = New-Object byte[] ($Value.Length * 2)
+    try {
+        [Runtime.InteropServices.Marshal]::Copy($bstr, $blob, 0, $blob.Length)
+        Invoke-KbCredWrite -Target $Target -Blob $blob
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+        [Array]::Clear($blob, 0, $blob.Length)
+    }
+}
+
+function Get-KbSecret([string]$Target) {
+    Assert-KbCredTarget $Target
+    $blob = Invoke-KbCredRead -Target $Target
+    if ($null -eq $blob) { return $null }
+    $s = New-Object Security.SecureString
+    try {
+        for ($i = 0; $i + 1 -lt $blob.Length; $i += 2) { $s.AppendChar([char]([int]$blob[$i] -bor ([int]$blob[$i + 1] -shl 8))) }
+    } finally { [Array]::Clear($blob, 0, $blob.Length) }
+    $s.MakeReadOnly()
+    return $s
+}
+
+# ---- The SSH key: ed25519 from the built-in ssh-keygen, no passphrase, owner-only.
+function Invoke-KbSshKeygen([string]$Path) {
+    # '""' is how 5.1 passes an empty argument (a bare "" is dropped): -N with an empty passphrase.
+    & ssh-keygen.exe -q -t ed25519 -N '""' -C pcb-kit-bootstrap -f $Path
+    if ($LASTEXITCODE) { throw "ssh-keygen failed (exit $LASTEXITCODE)" }
+}
+
+function New-KbSshKey {
+    $priv = (Get-KbPaths).SshKey
+    $pub = "$priv.pub"
+    $made = $false
+    if (-not ((Test-Path -LiteralPath $priv) -and (Test-Path -LiteralPath $pub))) {
+        foreach ($p in $priv, $pub) { if (Test-Path -LiteralPath $p) { throw "SSH key: $p exists without its pair; move it away and run again" } }
+        $dir = Split-Path -Parent $priv
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        Invoke-KbSshKeygen -Path $priv
+        $made = $true
+    }
+    if ($made) { Set-KbOwnerOnlyAcl -Path $priv }
+    return @{ Private = $priv; PublicPath = $pub; Public = ([IO.File]::ReadAllText($pub)).Trim() }
+}
+
+# ---- The user's environment (wrapped so tests never touch the real one).
+function Get-KbUserEnv([string]$Name) { return [Environment]::GetEnvironmentVariable($Name, 'User') }
+function Set-KbUserEnv([string]$Name, [string]$Value) { [Environment]::SetEnvironmentVariable($Name, $Value, 'User') }
+
+# Adds $Dir to the user PATH (and this process's) once; $true when it was added.
+function Add-KbUserPath([string]$Dir) {
+    $norm = { param($p) $p.Trim().TrimEnd('\') }
+    $want = & $norm $Dir
+    if (@(($env:Path -split ';') | Where-Object { $_ -and (& $norm $_) -ieq $want }).Count -eq 0) { $env:Path = ($env:Path.TrimEnd(';') + ';' + $want) }
+    $cur = [string](Get-KbUserEnv -Name 'Path')
+    $parts = @($cur -split ';' | Where-Object { $_ })
+    if (@($parts | Where-Object { (& $norm $_) -ieq $want }).Count) { return $false }
+    Set-KbUserEnv -Name 'Path' -Value ((@($parts) + $want) -join ';')
+    return $true
+}
+
+# The user's KUBECONFIG: what was there (or ~/.kube/config when it was unset), then every pcb-kit-*.yaml.
+# $true when it changed.
+function Set-KbUserKubeconfig {
+    $kube = (Get-KbPaths).Kube
+    $ours = @()
+    if (Test-Path -LiteralPath $kube) { $ours = @(Get-ChildItem -LiteralPath $kube -Filter 'pcb-kit-*.yaml' -File | Sort-Object Name | ForEach-Object FullName) }
+    if (-not $ours.Count) { return $false }
+    $cur = [string](Get-KbUserEnv -Name 'KUBECONFIG')
+    if ($cur) {
+        $keep = @($cur -split ';' | Where-Object { $_ -and -not ((Split-Path -Leaf $_) -like 'pcb-kit-*.yaml' -and (Split-Path -Parent $_) -ieq $kube) })
+    } else {
+        $default = Join-Path $kube 'config'
+        $keep = @(if (Test-Path -LiteralPath $default) { $default })
+    }
+    $new = (@($keep) + $ours) -join ';'
+    $env:KUBECONFIG = $new
+    if ($new -eq $cur) { return $false }
+    Set-KbUserEnv -Name 'KUBECONFIG' -Value $new
+    return $true
+}
+
+# ---- Run records: what this install made, so it never touches anything else.
+# { RunId; Target; Host; VmName; VmId; Created; HostChanges = @() } at state\<target>-<host>.json. A record with a
+# RecordName (one per Proxmox VM, plus the host's) is state\<target>-<host>-<name>.json, or
+# state\<target>-<host>.host.json for the name '.host'.
+function New-KbRunId { return [guid]::NewGuid().ToString() }
+
+function Get-KbRunRecordPath([string]$Target, [string]$HostName, [string]$Name = '') {
+    $safe = $HostName -replace '[^A-Za-z0-9._-]', '_'
+    if ($Name -eq '.host') { return (Join-Path (Get-KbPaths).State "$Target-$safe.host.json") }
+    if ($Name) { return (Join-Path (Get-KbPaths).State ("$Target-$safe-" + ($Name -replace '[^A-Za-z0-9._-]', '_') + '.json')) }
+    return (Join-Path (Get-KbPaths).State "$Target-$safe.json")
+}
+
+function ConvertTo-KbHashtable($Object) {
+    if ($Object -is [Management.Automation.PSCustomObject]) {
+        $h = @{}
+        foreach ($p in $Object.PSObject.Properties) { $h[$p.Name] = ConvertTo-KbHashtable $p.Value }
+        return $h
+    }
+    if ($Object -is [Array]) { return , @($Object | ForEach-Object { ConvertTo-KbHashtable $_ }) }
+    return $Object
+}
+
+function Get-KbRunRecord([string]$Target, [string]$HostName, [string]$Name = '') {
+    $p = Get-KbRunRecordPath $Target $HostName $Name
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    try {
+        $o = [IO.File]::ReadAllText($p) | ConvertFrom-Json
+        if (-not $o -or -not $o.RunId -or -not $o.Target) { throw 'it has no RunId or Target' }
+        $h = ConvertTo-KbHashtable $o
+        $h.HostChanges = @($h.HostChanges | Where-Object { $null -ne $_ })
+        return $h
+    } catch {
+        throw "run record $p is unreadable ($($_.Exception.Message)); it is left as it is"
+    }
+}
+
+function Save-KbRunRecord([hashtable]$Record) {
+    foreach ($k in 'RunId', 'Target', 'Host') { if (-not $Record[$k]) { throw "a run record needs $k" } }
+    $p = Get-KbRunRecordPath $Record.Target $Record.Host ([string]$Record.RecordName)
+    if (Test-Path -LiteralPath $p) { $null = Get-KbRunRecord $Record.Target $Record.Host ([string]$Record.RecordName) }   # throws on a corrupt one
+    $dir = Split-Path -Parent $p
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $out = @{}
+    foreach ($k in $Record.Keys) { $out[$k] = $Record[$k] }
+    $out.HostChanges = @($Record.HostChanges | Where-Object { $null -ne $_ })
+    $tmp = "$p.tmp"
+    [IO.File]::WriteAllText($tmp, (ConvertTo-Json -InputObject $out -Depth 6), (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath $tmp -Destination $p -Force
+}
+
+# ---- GitHub sign-in: the hook for the platform install (no step calls it in this phase).
+function Invoke-KbGh([string[]]$ArgumentList, [switch]$Interactive) {
+    $null = Get-Command gh -CommandType Application -ErrorAction Stop
+    if ($Interactive) {
+        & gh @ArgumentList
+        return @{ Exit = $LASTEXITCODE; Out = '' }
+    }
+    $out = & gh @ArgumentList 2>&1 | Out-String
+    return @{ Exit = $LASTEXITCODE; Out = $out }
+}
+
+function Connect-KbGitHub {
+    try {
+        if ((Invoke-KbGh -ArgumentList @('auth', 'status', '--hostname', 'github.com')).Exit -eq 0) { return 'done' }
+        $null = Invoke-KbGh -ArgumentList @('auth', 'login', '--web', '--hostname', 'github.com', '--git-protocol', 'https') -Interactive
+        if ((Invoke-KbGh -ArgumentList @('auth', 'status', '--hostname', 'github.com')).Exit -eq 0) { return 'done' }
+        return 'todo'
+    } catch {
+        Write-KbLine warn "GitHub: gh could not run ($($_.Exception.Message))"
+        return 'unknown'
+    }
+}
+
+# ---- src/05-Elevate.ps1 ----
+# Self-elevation and the resume-after-restart task.
+# Not admin: the script starts itself again through one UAC prompt, with the same arguments, and waits for it.
+# A step that needs a restart registers the one logon task kit-bootstrap-resume, which runs a copy of the script
+# with the same arguments plus -Resume at the highest run level (so the resume asks no UAC of its own). The run
+# that finishes deletes it. A cancelled UAC leaves the task as it is and says so once.
+
+$script:KbResumeTask = 'kit-bootstrap-resume'
+$script:KbParamOrder = @('Target', 'ProxmoxHost', 'ProxmoxIp', 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'Throwaway', 'Remove', 'Uninstall', 'WhatIf', 'Resume')
+
+function Test-KbAdmin {
+    $p = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# The script's bound parameters as an argument list, in param() order: switches that are on, and values.
+function ConvertTo-KbArgumentList([hashtable]$Bound) {
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($k in $script:KbParamOrder) {
+        if (-not $Bound.ContainsKey($k)) { continue }
+        $v = $Bound[$k]
+        if ($v -is [Management.Automation.SwitchParameter] -or $v -is [bool]) {
+            if ([bool]$v) { $out.Add("-$k") }
+        } elseif ($null -ne $v -and "$v" -ne '') {
+            $out.Add("-$k"); $out.Add([string]$v)
+        }
+    }
+    return , $out.ToArray()
+}
+
+# One command line for powershell.exe: a token with a space or a quote is quoted, inner quotes escaped.
+function Join-KbCommandLine([string[]]$Tokens) {
+    $q = foreach ($t in $Tokens) {
+        if ($t -eq '' -or $t -match '[\s"]') { '"' + ($t -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"' } else { $t }
+    }
+    return ($q -join ' ')
+}
+
+function Get-KbSelfCommandLine([string]$ScriptPath, [string[]]$ArgumentList) {
+    return (Join-KbCommandLine (@('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + @($ArgumentList)))
+}
+
+# $true when this process should stop: the elevated copy ran (its exit code is in $script:KbElevatedExit),
+# or UAC was cancelled (exit 1). $false when this process is already admin and carries on.
+function Invoke-KbElevated([string[]]$ArgumentList) {
+    if (Test-KbAdmin) { return $false }
+    $log = $script:KbLogPath
+    $from = if ($log -and (Test-Path -LiteralPath $log)) { (Get-Item -LiteralPath $log).Length } else { 0 }
+    Write-Host '- Asking Windows for administrator rights (UAC)'   # console only: a cancel logs one line
+    try {
+        $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -ArgumentList (Get-KbSelfCommandLine $script:KbScriptPath $ArgumentList)
+    } catch {
+        $e = $_.Exception
+        while ($e -and -not ($e -is [ComponentModel.Win32Exception])) { $e = $e.InnerException }
+        $script:KbElevatedExit = 1
+        if ($e -and $e.NativeErrorCode -eq 1223) {
+            $script:KbLines.Clear()
+            if ($ArgumentList -contains '-Resume') {
+                Write-KbLine fail "UAC was cancelled; the task $script:KbResumeTask stays and tries again at the next logon"
+            } else {
+                Write-KbLine fail 'UAC was cancelled; nothing was changed. Run the paste again to go on'
+            }
+        } else {
+            Write-KbLine fail "Could not start the elevated run: $($_.Exception.Message)"
+        }
+        return $true
+    }
+    $script:KbElevatedExit = [int]$p.ExitCode
+    # The elevated run had its own window: show what it logged here too.
+    if ($log -and (Test-Path -LiteralPath $log)) {
+        $bytes = [IO.File]::ReadAllBytes($log)
+        if ($bytes.Length -gt $from) {
+            $text = (New-Object Text.UTF8Encoding $false).GetString($bytes, [int]$from, [int]($bytes.Length - $from))
+            foreach ($l in ($text -split "`r?`n")) { if ($l) { Write-Host ($l -replace '^\S+ ', '') } }
+        }
+    }
+    return $true
+}
+
+function Register-KbResume([string[]]$ArgumentList) {
+    $root = (Get-KbPaths).Root
+    if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Force -Path $root | Out-Null }
+    # A copy the restart can't lose (the paste's copy is in %TEMP%).
+    $copy = Join-Path $root 'kit-bootstrap-resume.ps1'
+    if ($script:KbScriptPath -ne $copy) { Copy-Item -LiteralPath $script:KbScriptPath -Destination $copy -Force }
+    $list = @($ArgumentList | Where-Object { $_ -ne '-Resume' }) + '-Resume'
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument (Get-KbSelfCommandLine $copy $list)
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $null = Register-ScheduledTask -TaskName $script:KbResumeTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force
+}
+
+function Unregister-KbResume {
+    if (Get-ScheduledTask -TaskName $script:KbResumeTask -ErrorAction SilentlyContinue) {
+        Unregister-ScheduledTask -TaskName $script:KbResumeTask -Confirm:$false
+    }
+}
+
+# ---- src/06-Seed.ps1 ----
+# The cloud-init NoCloud seed and its ISO.
+# New-KbSeed renders user-data (from cloud-init/user-data.tmpl, with cloud-init/bootstrap.sh.tmpl inside it as
+# base64), meta-data and, for Hyper-V, a static network-config. The token and the host's private key are
+# registered as secrets first, so no log line can show them. New-KbSeedIso writes the three files to an
+# owner-only ISO 9660 + Joliet image with volume CIDATA through IMAPI2 (built into Windows).
+
+# {{KEY}} -> value. Every placeholder must have a value: a leftover one would reach the VM as text.
+function Expand-KbTemplate([string]$Text, [hashtable]$Values, [string]$Name = 'template') {
+    $out = $Text -replace "`r`n", "`n"
+    foreach ($k in $Values.Keys) { $out = $out.Replace('{{' + $k + '}}', [string]$Values[$k]) }
+    $left = [regex]::Matches($out, '\{\{([A-Z0-9_]+)\}\}') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+    if (@($left).Count) { throw "${Name}: no value for $(@($left) -join ', ')" }
+    return $out
+}
+
+# A value that goes inside a single-quoted shell word or a YAML scalar must not carry a quote or a newline.
+function Assert-KbPlainValue([string]$Name, [string]$Value) {
+    if ($Value -match "['`"\r\n\\]") { throw "$Name holds a quote, a backslash or a newline; it can't go in the seed" }
+}
+
+function New-KbSeed {
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][string]$PublicKey,
+        [Parameter(Mandatory)][string]$Token,
+        [Parameter(Mandatory)][ValidateSet('hyperv', 'proxmox')][string]$Target,
+        [Parameter(Mandatory)][hashtable]$HostKey,
+        [Parameter(Mandatory)][string]$RunId
+    )
+    Register-KbSecret $Token
+    Register-KbHostKeySecret $HostKey.Private
+    $pins = Get-KbPinData
+    $name = [string]$Config.Name
+    foreach ($v in @{ Name = $name; PublicKey = $PublicKey; Token = $Token; HostKey = $HostKey.Public; RunId = $RunId }.GetEnumerator()) {
+        Assert-KbPlainValue $v.Key $v.Value
+    }
+    if ($name -notmatch '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$') { throw "VM name $name is not a valid host name (lower-case letters, digits and -)" }
+
+    $sh = Expand-KbTemplate -Name 'cloud-init/bootstrap.sh.tmpl' -Text (Get-KbDataText 'cloud-init/bootstrap.sh.tmpl') -Values @{
+        NAME           = $name
+        K3S_VERSION    = $pins.K3sVersion
+        K3S_URL        = $pins.Pins.k3s.Url
+        K3S_SHA256     = $pins.Pins.k3s.Sha256
+        INSTALL_URL    = $pins.Pins['k3s-install'].Url
+        INSTALL_SHA256 = $pins.Pins['k3s-install'].Sha256
+    }
+
+    # The API's address goes in the certificate: Hyper-V's static one, or Proxmox's -ProxmoxIp when it is set
+    # (K3s adds a DHCP address by itself, spec 5.6).
+    $san = if ($Target -eq 'hyperv') { [string]$Config.Address } else { [string]$Config.ProxmoxIp }
+    $sanText = if ($san) { "      tls-san:`n        - $san`n" } else { '' }
+    $priv = (($HostKey.Private -replace "`r`n", "`n").Trim() -split "`n" | ForEach-Object { '    ' + $_ }) -join "`n"
+    $package = if ($Target -eq 'hyperv') { 'linux-cloud-tools-virtual' } else { 'qemu-guest-agent' }
+
+    $user = Expand-KbTemplate -Name 'cloud-init/user-data.tmpl' -Text (Get-KbDataText 'cloud-init/user-data.tmpl') -Values @{
+        NAME             = $name
+        PUBLIC_KEY       = $PublicKey.Trim()
+        HOST_KEY_PRIVATE = $priv
+        HOST_KEY_PUBLIC  = $HostKey.Public.Trim()
+        GUEST_PACKAGE    = $package
+        TLS_SAN          = $sanText
+        TOKEN            = $Token
+        BOOTSTRAP_SH_B64 = [Convert]::ToBase64String((New-Object Text.UTF8Encoding $false).GetBytes($sh))
+    }
+    $seed = @{
+        'user-data' = $user
+        'meta-data' = "instance-id: kit-$RunId`nlocal-hostname: $name`n"
+    }
+    if ($Target -eq 'hyperv') {
+        $dns = (@($Config.Dns) | ForEach-Object { [string]$_ }) -join ', '
+        $seed['network-config'] = @(
+            'version: 2'
+            'ethernets:'
+            '  kit0:'
+            '    match:'
+            '      driver: hv_netvsc'
+            '    dhcp4: false'
+            '    dhcp6: false'
+            "    addresses: [$($Config.Address)/$($Config.PrefixLength)]"
+            '    routes:'
+            "      - to: default"
+            "        via: $($Config.Gateway)"
+            '    nameservers:'
+            "      addresses: [$dns]"
+        ) -join "`n"
+        $seed['network-config'] += "`n"
+    }
+    return $seed
+}
+
+# Each line of a private key, and the whole key, so neither can reach a log.
+function Register-KbHostKeySecret([string]$Private) {
+    if (-not $Private) { return }
+    Register-KbSecret $Private.Trim()
+    foreach ($l in ($Private -split "`r?`n")) { if ($l -and $l -notmatch '^-----') { Register-KbSecret $l.Trim() } }
+}
+
+# The VM's SSH host key, made on the PC: ssh-keygen into an owner-only folder, read back, deleted.
+function New-KbHostKey([string]$Name) {
+    $root = (Get-KbPaths).Root
+    $dir = Join-Path $root ('hostkey-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    try {
+        Set-KbOwnerOnlyAcl -Path $dir
+        $f = Join-Path $dir 'key'
+        $r = Invoke-KbProcess -FilePath 'ssh-keygen.exe' -ArgumentList @('-q', '-t', 'ed25519', '-N', '', '-C', "$Name-host", '-f', $f)
+        if ($r.Exit -ne 0) { throw "ssh-keygen failed for the VM's host key (exit $($r.Exit)): $($r.Err)" }
+        $k = @{ Private = [IO.File]::ReadAllText($f).Trim(); Public = ([IO.File]::ReadAllText("$f.pub")).Trim() }
+        Register-KbHostKeySecret $k.Private
+        return $k
+    } finally { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
+function Initialize-KbStreamWriter {
+    if ('KbStreamWriter' -as [type]) { return }
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+public static class KbStreamWriter {
+    public static void Save(object stream, string path) {
+        IStream s = (IStream)stream;
+        byte[] buf = new byte[1 << 16];
+        IntPtr read = Marshal.AllocHGlobal(4);
+        try {
+            using (FileStream fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None)) {
+                while (true) {
+                    s.Read(buf, buf.Length, read);
+                    int n = Marshal.ReadInt32(read);
+                    if (n <= 0) { break; }
+                    fs.Write(buf, 0, n);
+                }
+            }
+        } finally { Marshal.FreeHGlobal(read); }
+    }
+}
+'@
+}
+
+# The seed ISO: the files, LF line ends, in a staging folder that is owner-only and deleted as soon as the image
+# is written. The ISO itself is owner-only; Hyper-V grants the VM its own access when the DVD is attached.
+function New-KbSeedIso {
+    param([Parameter(Mandatory)][hashtable]$Files, [Parameter(Mandatory)][string]$Path)
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $stage = Join-Path $dir ('seed-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+    $img = $null
+    try {
+        Set-KbOwnerOnlyAcl -Path $stage
+        foreach ($k in $Files.Keys) {
+            [IO.File]::WriteAllText((Join-Path $stage $k), ([string]$Files[$k] -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+        }
+        Initialize-KbStreamWriter
+        $img = New-Object -ComObject IMAPI2FS.MsftFileSystemImage
+        $img.FileSystemsToCreate = 3    # ISO 9660 + Joliet: NoCloud reads the volume label and the long names
+        $img.FreeMediaBlocks = 0
+        $img.VolumeName = 'CIDATA'
+        $img.Root.AddTree($stage, $false)
+        $result = $img.CreateResultImage()
+        $tmp = "$Path.partial"
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+        [IO.File]::WriteAllBytes($tmp, [byte[]]@())
+        Set-KbOwnerOnlyAcl -Path $tmp
+        [KbStreamWriter]::Save($result.ImageStream, $tmp)
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+    } finally {
+        if ($img) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($img) }
+        [GC]::Collect(); [GC]::WaitForPendingFinalizers()
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ---- src/07-Cluster.ps1 ----
+# Native calls, SSH to the cluster VM, the wait for K3s and the kubeconfig.
+# Every native tool runs through Invoke-KbProcess: one quoted command line, stdin given, stdout and stderr read,
+# so a path with a space reaches the tool whole and 5.1 never turns a tool's stderr into an error record.
+# ssh always runs with -F <the kit's ssh_config>: its own key, its own known_hosts with strict checking (the VM's
+# host key comes from the seed, so there is no trust on first use), and never the user's ~/.ssh/config.
+# Every native call starts through Start-KbStdioProcess, so its stdin is UTF-8 with no byte-order mark (#745).
+
+function Wait-KbSleep([int]$Seconds) { Start-Sleep -Seconds $Seconds }
+
+# .NET Framework makes a child's stdin writer with the console's input encoding and flushes it at once, so on a
+# UTF-8 console the child's first bytes are a byte-order mark, which a JSON-RPC server refuses and a remote shell
+# reads as text. The input encoding is a UTF-8 without a BOM for the start only. Used by Invoke-KbProcess and by
+# the MCP pod check (30-Mcp.ps1).
+function Start-KbStdioProcess([Diagnostics.ProcessStartInfo]$StartInfo) {
+    $old = $null
+    try { $old = [Console]::InputEncoding; [Console]::InputEncoding = New-Object Text.UTF8Encoding $false } catch { $old = $null }
+    try { return [Diagnostics.Process]::Start($StartInfo) }
+    finally { if ($null -ne $old) { try { [Console]::InputEncoding = $old } catch { } } }
+}
+
+function Invoke-KbProcess {
+    param([Parameter(Mandatory)][string]$FilePath, [string[]]$ArgumentList = @(), [string]$InputText, [int]$TimeoutSec = 0)
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = Join-KbCommandLine @($ArgumentList)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    $psi.StandardErrorEncoding = New-Object Text.UTF8Encoding $false
+    $p = Start-KbStdioProcess $psi
+    try {
+        $out = $p.StandardOutput.ReadToEndAsync()
+        $err = $p.StandardError.ReadToEndAsync()
+        if ($InputText) { $p.StandardInput.Write($InputText) }
+        $p.StandardInput.Close()
+        if ($TimeoutSec -gt 0) {
+            if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+                try { $p.Kill() } catch { }
+                throw "$(Split-Path -Leaf $FilePath) did not finish in $TimeoutSec seconds"
+            }
+        }
+        $p.WaitForExit()
+        return @{ Exit = $p.ExitCode; Out = $out.Result; Err = $err.Result }
+    } finally { $p.Dispose() }
+}
+
+# The kit's ssh_config, rewritten when it differs. Paths in quotes and with forward slashes, so a profile path
+# with a space or non-ASCII reaches OpenSSH as one path. Owner-only: Windows OpenSSH refuses a config others can write.
+function Write-KbSshConfig {
+    $p = Get-KbPaths
+    $q = { param($x) '"' + ($x -replace '\\', '/') + '"' }
+    $text = @(
+        '# Written by kit-bootstrap. Used only through ssh -F; the user''s own ~/.ssh/config is never read.'
+        'Host *'
+        "    IdentityFile $(& $q $p.SshKey)"
+        '    IdentitiesOnly yes'
+        "    UserKnownHostsFile $(& $q $p.KnownHosts)"
+        '    GlobalKnownHostsFile none'
+        '    StrictHostKeyChecking yes'
+        '    BatchMode yes'
+        '    ConnectTimeout 10'
+        '    ServerAliveInterval 15'
+        '    LogLevel ERROR'
+    ) -join "`n"
+    $text += "`n"
+    if (-not (Test-Path -LiteralPath $p.Root)) { New-Item -ItemType Directory -Force -Path $p.Root | Out-Null }
+    if ((Test-Path -LiteralPath $p.SshConfig) -and [IO.File]::ReadAllText($p.SshConfig) -eq $text) { return $p.SshConfig }
+    [IO.File]::WriteAllText($p.SshConfig, $text, (New-Object Text.UTF8Encoding $false))
+    Set-KbOwnerOnlyAcl -Path $p.SshConfig
+    return $p.SshConfig
+}
+
+# ---- The kit's known_hosts: one line per host, "<host> <type> <key>", replaced, never duplicated.
+function Get-KbKnownHostLines {
+    $f = (Get-KbPaths).KnownHosts
+    if (-not (Test-Path -LiteralPath $f)) { return @() }
+    return @([IO.File]::ReadAllLines($f) | Where-Object { $_.Trim() })
+}
+
+function Write-KbKnownHostLines([string[]]$Lines) {
+    $f = (Get-KbPaths).KnownHosts
+    $dir = Split-Path -Parent $f
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $text = if (@($Lines).Count) { (@($Lines) -join "`n") + "`n" } else { '' }
+    [IO.File]::WriteAllText($f, $text, (New-Object Text.UTF8Encoding $false))
+}
+
+function ConvertTo-KbKnownHostLine([string]$HostName, [string]$PublicKey) {
+    $parts = @($PublicKey.Trim() -split '\s+')
+    if ($parts.Count -lt 2) { throw "host key for $HostName is not '<type> <key>'" }
+    return "$HostName $($parts[0]) $($parts[1])"
+}
+
+function Set-KbKnownHost([string]$HostName, [string]$PublicKey) {
+    $keep = @(Get-KbKnownHostLines | Where-Object { ($_ -split '\s+')[0] -ne $HostName })
+    Write-KbKnownHostLines (@($keep) + (ConvertTo-KbKnownHostLine $HostName $PublicKey))
+}
+
+function Test-KbKnownHost([string]$HostName, [string]$PublicKey) {
+    $want = ConvertTo-KbKnownHostLine $HostName $PublicKey
+    return [bool](@(Get-KbKnownHostLines | Where-Object { $_ -eq $want }).Count)
+}
+
+function Test-KbKnownHostName([string]$HostName) {
+    return [bool](@(Get-KbKnownHostLines | Where-Object { ($_ -split '\s+')[0] -eq $HostName }).Count)
+}
+
+function Remove-KbKnownHost([string]$HostName) {
+    if (-not (Test-KbKnownHostName $HostName)) { return }
+    Write-KbKnownHostLines @(Get-KbKnownHostLines | Where-Object { ($_ -split '\s+')[0] -ne $HostName })
+}
+
+# ---- SSH
+function Invoke-KbSsh {
+    param(
+        [Parameter(Mandatory)][string]$HostName,
+        [string]$User = 'kit',
+        [Parameter(Mandatory)][string]$Command,
+        [string]$InputText,
+        [switch]$Interactive,
+        [string[]]$Options = @(),
+        [int]$TimeoutSec = 120
+    )
+    $cfg = Write-KbSshConfig
+    # -Options: -o values (HostKeyAlias for a Proxmox VM, accept-new for the host's first contact).
+    $argv = @('-F', $cfg) + @(@($Options) | Where-Object { $_ } | ForEach-Object { '-o', $_ }) + @("$User@$HostName", $Command)
+    if ($Interactive) {
+        # OpenSSH's own prompt (a password, B1): the console is the user's, nothing is captured.
+        $p = Start-Process -FilePath 'ssh.exe' -ArgumentList (Join-KbCommandLine (@('-o', 'BatchMode=no') + $argv)) -NoNewWindow -Wait -PassThru
+        return @{ Exit = [int]$p.ExitCode; Out = ''; Err = '' }
+    }
+    $r = Invoke-KbProcess -FilePath 'ssh.exe' -ArgumentList $argv -InputText $InputText -TimeoutSec $TimeoutSec
+    if ($r.Exit -eq 255 -and $r.Err -match 'HOST IDENTIFICATION HAS CHANGED|Host key verification failed') {
+        throw "ssh to ${HostName}: its host key doesn't match the one in $((Get-KbPaths).KnownHosts); nothing was accepted"
+    }
+    return $r
+}
+
+# Waits for the VM's bootstrap.done or bootstrap.failed. SSH failing (the VM still booting) is a wait, not an error.
+# A timeout prints the last 20 lines of cloud-init's output log, scrubbed.
+function Wait-KbCluster {
+    param([Parameter(Mandatory)][string]$HostName, [int]$TimeoutMin = 15, [string]$User = 'kit', [int]$PollSec = 10, [string[]]$Options = @())
+    $probe = 'if [ -f /var/lib/kit/bootstrap.done ]; then echo done; elif [ -f /var/lib/kit/bootstrap.failed ]; then echo failed; cat /var/lib/kit/bootstrap.failed; else echo waiting; fi'
+    $deadline = [DateTime]::UtcNow.AddMinutes($TimeoutMin)
+    $last = ''
+    while ($true) {
+        try {
+            $r = Invoke-KbSsh -HostName $HostName -User $User -Command $probe -Options $Options -TimeoutSec 60
+            $lines = @(([string]$r.Out) -split "`r?`n" | Where-Object { $_ -ne '' })
+            if ($r.Exit -eq 0 -and $lines.Count) {
+                if ($lines[0] -eq 'done') { return @{ State = 'done'; Reason = '' } }
+                if ($lines[0] -eq 'failed') {
+                    $why = if ($lines.Count -gt 1) { ($lines[1..($lines.Count - 1)] -join '; ') } else { 'no reason written' }
+                    return @{ State = 'failed'; Reason = (Hide-KbSecret $why) }
+                }
+                $last = 'cloud-init is still running'
+            } else { $last = (([string]$r.Err).Trim() -split "`r?`n")[-1] }
+        } catch {
+            if ($_.Exception.Message -match 'host key') { throw }
+            $last = $_.Exception.Message
+        }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Wait-KbSleep $PollSec
+    }
+    Write-KbLine warn "$HostName was not ready after $TimeoutMin minutes (last: $(Hide-KbSecret $last)). The last lines of cloud-init's log:"
+    try {
+        $t = Invoke-KbSsh -HostName $HostName -User $User -Command 'sudo tail -n 20 /var/log/cloud-init-output.log' -Options $Options -TimeoutSec 60
+        foreach ($l in (([string]$t.Out) -split "`r?`n")) { if ($l) { Write-KbLine info "  $l" } }
+    } catch { Write-KbLine warn "  (could not read it: $(Hide-KbSecret $_.Exception.Message))" }
+    return @{ State = 'timeout'; Reason = "the cluster was not ready after $TimeoutMin minutes" }
+}
+
+# ---- The kubeconfig
+function Read-KbKubeconfig([string]$HostName, [string]$User = 'kit', [string[]]$Options = @()) {
+    $r = Invoke-KbSsh -HostName $HostName -User $User -Command 'sudo cat /etc/rancher/k3s/k3s.yaml' -Options $Options -TimeoutSec 60
+    if ($r.Exit -ne 0 -or -not $r.Out) { throw "could not read /etc/rancher/k3s/k3s.yaml on $HostName (exit $($r.Exit)): $(Hide-KbSecret ([string]$r.Err).Trim())" }
+    return [string]$r.Out
+}
+
+# K3s's kubeconfig with server: pointed at the VM and every 'default' name (cluster, user, context) renamed to
+# $Context, so KUBECONFIG can list several of them. The key and certificates are registered as secrets. Saved
+# owner-only by SID: the ACL is set on the empty file before the credentials go in.
+function Save-KbKubeconfig {
+    param([Parameter(Mandatory)][string]$Raw, [Parameter(Mandatory)][string]$Server, [Parameter(Mandatory)][string]$Context, [Parameter(Mandatory)][string]$Path)
+    $lines = foreach ($l in ($Raw -replace "`r`n", "`n").TrimEnd("`n") -split "`n") {
+        if ($l -match '^(\s*)server:\s') { "$($Matches[1])server: $Server"; continue }
+        if ($l -match '^(\s*-?\s*(?:name|cluster|user|current-context):\s*)default\s*$') { "$($Matches[1])$Context"; continue }
+        if ($l -match '^\s*(client-key-data|client-certificate-data|token|password):\s*(\S+)') { Register-KbSecret $Matches[2] }
+        $l
+    }
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    if (-not (Test-Path -LiteralPath $Path)) { [IO.File]::WriteAllBytes($Path, [byte[]]@()) }
+    Set-KbOwnerOnlyAcl -Path $Path
+    [IO.File]::WriteAllText($Path, ((@($lines) -join "`n") + "`n"), (New-Object Text.UTF8Encoding $false))
+}
+
+# The saved file points at $Server, names $Context and is owner-only.
+function Test-KbKubeconfigFile([string]$Path, [string]$Server, [string]$Context) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    $t = [IO.File]::ReadAllText($Path)
+    if ($t -notmatch ('(?m)^\s*server: ' + [regex]::Escape($Server) + '\s*$')) { return $false }
+    if ($t -notmatch ('(?m)^current-context: ' + [regex]::Escape($Context) + '\s*$')) { return $false }
+    if ($t -match '(?m):\s*default\s*$') { return $false }
+    $acl = Get-Acl -LiteralPath $Path
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $rules = @($acl.Access)
+    if (-not $acl.AreAccessRulesProtected -or $rules.Count -ne 1) { return $false }
+    return ($rules[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -eq $me)
+}
+
+function Get-KbKubectlPath { return (Join-Path (Get-KbPaths).Bin 'kubectl.exe') }
+
+# kubectl get nodes with that kubeconfig: Ready only when there is a node and every node has Ready=True.
+function Test-KbKubeconfig {
+    param([Parameter(Mandatory)][string]$Path)
+    $r = Invoke-KbProcess -FilePath (Get-KbKubectlPath) -ArgumentList @('--kubeconfig', $Path, 'get', 'nodes', '-o', 'json', '--request-timeout=20s') -TimeoutSec 60
+    if ($r.Exit -ne 0) { return @{ Ready = $false; Nodes = @(); Reason = "kubectl get nodes failed: $(Hide-KbSecret ([string]$r.Err).Trim())" } }
+    try { $o = $r.Out | ConvertFrom-Json } catch { return @{ Ready = $false; Nodes = @(); Reason = 'kubectl gave no JSON' } }
+    $nodes = @($o.items)
+    $names = @($nodes | ForEach-Object { [string]$_.metadata.name })
+    $notReady = @($nodes | Where-Object { -not @($_.status.conditions | Where-Object { $_.type -eq 'Ready' -and $_.status -eq 'True' }).Count } | ForEach-Object { [string]$_.metadata.name })
+    if (-not $nodes.Count) { return @{ Ready = $false; Nodes = @(); Reason = 'the cluster has no nodes' } }
+    if ($notReady.Count) { return @{ Ready = $false; Nodes = $names; Reason = "not Ready: $($notReady -join ', ')" } }
+    return @{ Ready = $true; Nodes = $names; Reason = '' }
+}
+
+# ---- src/10-HyperV.ps1 ----
+# The Hyper-V target: check-first steps from a raw Windows PC to a
+# Ready single-node K3s VM on kit-nat, and -Remove. Ownership is the run record (state\hyperv-<PC>.json) plus the
+# RunId in the VM's Notes: a VM, switch or NAT the record doesn't name is never changed.
+# Steps read their settings from $script:KbHvConfig, which Get-KbHvSteps sets.
+
+if ($null -eq $script:KbRemovers) { $script:KbRemovers = @{} }
+
+# ---- What the PC has (each wrapped, so tests stand in for it)
+function Get-KbHvEdition { return [string](Get-CimInstance -ClassName Win32_OperatingSystem).Caption }
+function Get-KbHvVirtState {
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem
+    $cpu = @(Get-CimInstance -ClassName Win32_Processor)[0]
+    return @{ HypervisorPresent = [bool]$cs.HypervisorPresent; FirmwareEnabled = [bool]$cpu.VirtualizationFirmwareEnabled }
+}
+function Get-KbFreeMemoryGiB { return [math]::Floor([double](Get-CimInstance -ClassName Win32_OperatingSystem).FreePhysicalMemory / 1MB) }
+function Get-KbFreeDiskGiB([string]$Path) {
+    $d = New-Object IO.DriveInfo ((Split-Path -Qualifier $Path) + '\')
+    return [math]::Floor($d.AvailableFreeSpace / 1GB)
+}
+function Get-KbHvFeatureState {
+    $f = Get-WindowsOptionalFeature -Online -FeatureName 'Microsoft-Hyper-V' -ErrorAction Stop
+    return [string]$f.State
+}
+function Enable-KbHvFeature { $null = Enable-WindowsOptionalFeature -Online -All -FeatureName 'Microsoft-Hyper-V' -NoRestart -ErrorAction Stop }
+function Test-KbPing([string]$Address) { return [bool](Test-Connection -ComputerName $Address -Count 2 -Quiet -ErrorAction SilentlyContinue) }
+function Test-KbPinnedFile([string]$Path, [hashtable]$Pin) {
+    return ((Test-Path -LiteralPath $Path -PathType Leaf) -and (Get-KbSha256 $Path) -eq ([string]$Pin.Sha256).ToLowerInvariant())
+}
+function Expand-KbZip([string]$Zip, [string]$Destination) { Expand-Archive -LiteralPath $Zip -DestinationPath $Destination -Force }
+
+function ConvertFrom-KbSecureString([securestring]$Value) {
+    $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Value)
+    try { return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
+}
+
+# ---- Addresses
+function ConvertTo-KbIpv4Number([string]$Ip) {
+    $b = ([Net.IPAddress]::Parse($Ip)).GetAddressBytes()
+    return ([uint32]$b[0] * 16777216) + ([uint32]$b[1] * 65536) + ([uint32]$b[2] * 256) + [uint32]$b[3]
+}
+function Get-KbPrefixRange([string]$Prefix) {
+    $ip, $len = $Prefix -split '/'
+    $size = [math]::Pow(2, 32 - [int]$len)
+    $start = [math]::Floor((ConvertTo-KbIpv4Number $ip) / $size) * $size
+    return @{ Start = [double]$start; End = [double]($start + $size - 1) }
+}
+function Test-KbPrefixContains([string]$Outer, [string]$Inner) {
+    $o = Get-KbPrefixRange $Outer; $i = Get-KbPrefixRange $Inner
+    return ($o.Start -le $i.Start -and $o.End -ge $i.End)
+}
+function Test-KbPrefixOverlap([string]$A, [string]$B) {
+    $x = Get-KbPrefixRange $A; $y = Get-KbPrefixRange $B
+    return ($x.Start -le $y.End -and $y.Start -le $x.End)
+}
+
+# ---- The run record and the recorded VM
+function Get-KbHvHostName { return [string]$env:COMPUTERNAME }
+function Get-KbHvRecord { return (Get-KbRunRecord 'hyperv' (Get-KbHvHostName)) }
+
+function Use-KbHvRecord {
+    $c = $script:KbHvConfig
+    $r = Get-KbHvRecord
+    if ($r) {
+        if ($r.VmName -and $r.VmName -ne $c.Name) { throw "this install already made VM $($r.VmName) on this PC; run with -Remove first to make $($c.Name)" }
+        return $r
+    }
+    $r = @{ RunId = (New-KbRunId); Target = 'hyperv'; Host = (Get-KbHvHostName); VmName = [string]$c.Name; VmId = ''; Address = [string]$c.Address
+        Created = [DateTime]::UtcNow.ToString('o'); HostChanges = @(); VmComplete = $false; Ready = $false }
+    Save-KbRunRecord $r
+    return $r
+}
+
+function Get-KbHvMarker([hashtable]$Record) { return "kit-bootstrap run=$($Record.RunId)" }
+
+# The VM the record names, if it still exists; $null otherwise.
+function Get-KbHvRecordedVm([hashtable]$Record) {
+    if (-not $Record -or -not $Record.VmId) { return $null }
+    return @(Get-VM -Id $Record.VmId -ErrorAction SilentlyContinue)[0]
+}
+
+function Test-KbHvOwned($Vm, [hashtable]$Record) {
+    return ($Vm -and $Record -and ([string]$Vm.Notes) -match ('(^|\s)' + [regex]::Escape((Get-KbHvMarker $Record)) + '(\s|$)'))
+}
+
+function Get-KbHvFiles {
+    $c = $script:KbHvConfig
+    $p = Get-KbPaths
+    $dir = Join-Path $p.VmRoot $c.Name
+    $serial = (Get-KbPinData).UbuntuSerial
+    return @{
+        Dir        = $dir
+        Disk       = Join-Path $dir "$($c.Name).vhdx"
+        NewDisk    = Join-Path $dir "$($c.Name).new.vhdx"
+        Seed       = Join-Path $dir "$($c.Name)-seed.iso"
+        Base       = Join-Path $p.Cache "ubuntu-$serial.vhdx"
+        BaseRecord = Join-Path $p.Cache "ubuntu-$serial.vhdx.json"
+        QemuDir    = Join-Path $p.Bin 'qemu-img'
+        Qemu       = Join-Path $p.Bin 'qemu-img\qemu-img.exe'
+        QemuPin    = Join-Path $p.Bin 'qemu-img\.pin'
+        Kubectl    = Join-Path $p.Bin 'kubectl.exe'
+        Kubeconfig = Join-Path $p.Kube 'pcb-kit-hyperv.yaml'
+        Server     = "https://$($c.Address):6443"
+        Context    = 'pcb-kit-hyperv'
+        TokenName  = 'pcb-kit/hyperv/k3s-token'
+    }
+}
+
+function New-KbUnknown([string]$Reason) { return @{ State = 'unknown'; Reason = $Reason } }
+
+# ---- Step bodies
+function Test-KbHvPreflight {
+    $c = $script:KbHvConfig
+    $ed = Get-KbHvEdition
+    if ($ed -match '\bHome\b') { return (New-KbUnknown "$($ed -replace '^Microsoft\s+', '') has no Hyper-V: the bootstrap needs Windows 11 Pro, Enterprise or Education") }
+    $v = Get-KbHvVirtState
+    if (-not $v.HypervisorPresent -and -not $v.FirmwareEnabled) {
+        return (New-KbUnknown 'virtualization is off in the firmware: turn on Intel VT-x (Intel Virtualization Technology) or AMD-V (SVM Mode) in the PC''s UEFI/BIOS setup, then run again')
+    }
+    if (-not (Get-KbHvRecordedVm (Get-KbHvRecord))) {
+        $needRam = [int]$c.MemoryGiB + 4
+        $ram = Get-KbFreeMemoryGiB
+        if ($ram -lt $needRam) { return (New-KbUnknown "the VM needs $needRam GiB of free memory ($($c.MemoryGiB) for it, 4 for Windows); $ram GiB free") }
+        $needDisk = [int]$c.DiskGiB + 4
+        $disk = Get-KbFreeDiskGiB (Get-KbPaths).VmRoot
+        if ($disk -lt $needDisk) { return (New-KbUnknown "the VM needs $needDisk GiB free on $(Split-Path -Qualifier (Get-KbPaths).VmRoot) ($($c.DiskGiB) for its disk, 4 for the image); $disk GiB free") }
+    }
+    return 'done'
+}
+
+function Test-KbHvFeature {
+    try { $s = Get-KbHvFeatureState } catch { return (New-KbUnknown "can't read Hyper-V's state: $(([string]$_.Exception.Message).Trim())") }
+    switch ($s) {
+        'Enabled' { return 'done' }
+        'Disabled' { return 'todo' }
+        'EnablePending' { return (New-KbUnknown 'Hyper-V is turned on, but Windows has not restarted since: restart, then run again') }
+        default { return (New-KbUnknown "Hyper-V's state is '$s'") }
+    }
+}
+
+function Get-KbHvNatView {
+    $c = $script:KbHvConfig
+    $sw = @(Get-VMSwitch -Name $c.Switch -ErrorAction SilentlyContinue)[0]
+    $alias = "vEthernet ($($c.Switch))"
+    $ip = if ($sw) { @(Get-NetIPAddress -InterfaceAlias $alias -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $c.Gateway })[0] } else { $null }
+    $nats = @(Get-NetNat -ErrorAction SilentlyContinue)
+    $over = @($nats | Where-Object { Test-KbPrefixOverlap $_.InternalIPInterfaceAddressPrefix $c.NatPrefix })
+    $cover = @($over | Where-Object { Test-KbPrefixContains $_.InternalIPInterfaceAddressPrefix $c.NatPrefix })
+    return @{ Switch = $sw; Ip = $ip; Alias = $alias; Nats = $nats; Overlap = $over; Cover = $cover }
+}
+
+# Reuse a kit-nat whose NetNat contains 10.47.0.0/24 (a wider one, such as a /23, does); create it only when there
+# is no NetNat at all; anything else stops with nothing changed.
+function Test-KbHvNat {
+    $c = $script:KbHvConfig
+    $v = Get-KbHvNatView
+    $show = { param($n) "$($n.Name) ($($n.InternalIPInterfaceAddressPrefix))" }
+    $bad = @($v.Overlap | Where-Object { $v.Cover -notcontains $_ })
+    if ($bad.Count) { return (New-KbUnknown "NetNat $(& $show $bad[0]) overlaps $($c.NatPrefix) without containing it; nothing was changed") }
+    if ($v.Cover.Count) {
+        if ($v.Switch -and $v.Ip) { return 'done' }
+        return (New-KbUnknown "NetNat $(& $show $v.Cover[0]) covers $($c.NatPrefix), but there is no switch $($c.Switch) with host address $($c.Gateway); nothing was changed")
+    }
+    if ($v.Nats.Count) { return (New-KbUnknown "NetNat $(& $show $v.Nats[0]) exists, and Windows runs only one NAT network reliably; nothing was changed") }
+    if ($v.Switch) {
+        $rec = Get-KbHvRecord
+        if (-not ($rec -and @($rec.HostChanges | Where-Object { $_.Kind -eq 'kit-nat' }).Count)) {
+            return (New-KbUnknown "a switch $($c.Switch) exists that this install did not make, with no NAT; nothing was changed")
+        }
+    }
+    return 'todo'
+}
+
+function Set-KbHvNat {
+    $c = $script:KbHvConfig
+    $rec = Use-KbHvRecord
+    if (-not @($rec.HostChanges | Where-Object { $_.Kind -eq 'kit-nat' }).Count) {
+        $rec.HostChanges = @($rec.HostChanges) + @{ Kind = 'kit-nat'; Detail = "switch $($c.Switch), host address $($c.Gateway)/$($c.PrefixLength), NetNat $($c.NatPrefix)" }
+        Save-KbRunRecord $rec
+    }
+    $v = Get-KbHvNatView
+    if (-not $v.Switch) { $null = New-VMSwitch -Name $c.Switch -SwitchType Internal }
+    if (-not $v.Ip) { $null = New-NetIPAddress -InterfaceAlias $v.Alias -IPAddress $c.Gateway -PrefixLength $c.PrefixLength }
+    if (-not $v.Nats.Count) { $null = New-NetNat -Name $c.Switch -InternalIPInterfaceAddressPrefix $c.NatPrefix }
+}
+
+function Test-KbHvAddress {
+    $c = $script:KbHvConfig
+    $ours = Get-KbHvRecordedVm (Get-KbHvRecord)
+    $oursId = if ($ours) { "$($ours.Id)" } else { '' }
+    $holders = @(Get-VMNetworkAdapter -All -ErrorAction SilentlyContinue | Where-Object { $_.VMName -and "$($_.VMId)" -ne $oursId -and @($_.IPAddresses) -contains $c.Address })
+    if ($holders.Count) { return (New-KbUnknown "$($c.Address) is held by VM $($holders[0].VMName); nothing was changed, and the bootstrap never picks another address by itself") }
+    if (-not ($ours -and [string]$ours.State -eq 'Running') -and (Test-KbPing $c.Address)) {
+        return (New-KbUnknown "something answers a ping at $($c.Address); nothing was changed, and the bootstrap never picks another address by itself")
+    }
+    return 'done'
+}
+
+function Test-KbQemuImg {
+    $f = Get-KbHvFiles
+    if (-not (Test-Path -LiteralPath $f.Qemu) -or -not (Test-Path -LiteralPath $f.QemuPin)) { return $false }
+    return (([IO.File]::ReadAllText($f.QemuPin)).Trim() -eq ([string](Get-KbPins)['qemu-img'].Sha256).ToLowerInvariant())
+}
+
+# qemu-img must run before it is used: a missing DLL shows here, not halfway through a conversion.
+function Assert-KbQemuImg {
+    $f = Get-KbHvFiles
+    if (-not (Test-KbQemuImg)) { throw "qemu-img: $($f.Qemu) is missing or not from the pinned zip" }
+    $r = Invoke-KbProcess -FilePath $f.Qemu -ArgumentList @('--version') -TimeoutSec 60
+    if ($r.Exit -ne 0) { throw "qemu-img: qemu-img.exe does not run (exit $($r.Exit)): $(([string]$r.Err).Trim())" }
+}
+
+function Install-KbQemuImg {
+    $f = Get-KbHvFiles
+    $pin = (Get-KbPins)['qemu-img']
+    $zip = Save-KbDownload -Pin $pin -Name (Split-Path -Leaf ([Uri]$pin.Url).AbsolutePath)
+    $stage = "$($f.QemuDir).new"
+    foreach ($d in $stage, $f.QemuDir) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+    Expand-KbZip -Zip $zip -Destination $stage
+    Move-Item -LiteralPath $stage -Destination $f.QemuDir
+    [IO.File]::WriteAllText($f.QemuPin, ([string]$pin.Sha256).ToLowerInvariant())
+    Assert-KbQemuImg
+}
+
+function Test-KbHvBaseImage {
+    $f = Get-KbHvFiles
+    if (-not (Test-Path -LiteralPath $f.Base) -or -not (Test-Path -LiteralPath $f.BaseRecord)) { return 'todo' }
+    try { $r = [IO.File]::ReadAllText($f.BaseRecord) | ConvertFrom-Json } catch { return 'todo' }
+    if ([string]$r.Source -eq ([string](Get-KbPins).ubuntu.Sha256).ToLowerInvariant()) { return 'done' }
+    return 'todo'
+}
+
+function New-KbHvBaseImage {
+    $f = Get-KbHvFiles
+    Assert-KbQemuImg
+    $img = Get-KbUbuntuImage
+    $part = "$($f.Base).part"
+    if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Force }
+    $r = Invoke-KbProcess -FilePath $f.Qemu -ArgumentList @('convert', '-O', 'vhdx', '-o', 'subformat=dynamic', $img, $part)
+    if ($r.Exit -ne 0) {
+        Remove-Item -LiteralPath $part -Force -ErrorAction SilentlyContinue
+        throw "qemu-img convert failed (exit $($r.Exit)): $(([string]$r.Err).Trim())"
+    }
+    Move-Item -LiteralPath $part -Destination $f.Base -Force
+    $rec = @{ Source = ([string](Get-KbPins).ubuntu.Sha256).ToLowerInvariant(); Made = [DateTime]::UtcNow.ToString('o') }
+    [IO.File]::WriteAllText($f.BaseRecord, (ConvertTo-Json -InputObject $rec), (New-Object Text.UTF8Encoding $false))
+}
+
+# A random K3s token into Credential Manager; -Name is the target (the Proxmox target passes its own).
+function New-KbHvToken([string]$Name) {
+    if (-not $Name) { $Name = (Get-KbHvFiles).TokenName }
+    $bytes = New-Object byte[] 32
+    $rng = New-Object Security.Cryptography.RNGCryptoServiceProvider
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $s = New-Object Security.SecureString
+    foreach ($ch in (-join ($bytes | ForEach-Object { $_.ToString('x2') })).ToCharArray()) { $s.AppendChar($ch) }
+    [Array]::Clear($bytes, 0, $bytes.Length)
+    $s.MakeReadOnly()
+    Set-KbSecret -Target $Name -Value $s
+}
+
+function Test-KbHvSeed {
+    $c = $script:KbHvConfig
+    $f = Get-KbHvFiles
+    $rec = Get-KbHvRecord
+    if ($rec -and $rec.Ready) { return 'done' }
+    if ((Test-Path -LiteralPath $f.Seed) -and (Test-KbKnownHostName $c.Address)) { return 'done' }
+    return 'todo'
+}
+
+function New-KbHvSeed {
+    $c = $script:KbHvConfig
+    $f = Get-KbHvFiles
+    $rec = Use-KbHvRecord
+    $secret = Get-KbSecret $f.TokenName
+    if (-not $secret) { throw "the K3s token is not in Credential Manager ($($f.TokenName))" }
+    $token = ConvertFrom-KbSecureString $secret
+    Register-KbSecret $token
+    $hk = New-KbHostKey -Name $c.Name
+    $seed = New-KbSeed -Config $c -PublicKey (New-KbSshKey).Public -Token $token -Target hyperv -HostKey $hk -RunId $rec.RunId
+    New-KbSeedIso -Files $seed -Path $f.Seed
+    Set-KbKnownHost -HostName $c.Address -PublicKey $hk.Public
+}
+
+function Test-KbHvVm {
+    $c = $script:KbHvConfig
+    $rec = Get-KbHvRecord
+    if ($rec -and $rec.VmName -and $rec.VmName -ne $c.Name) { return (New-KbUnknown "this install already made VM $($rec.VmName) on this PC; run with -Remove first to make $($c.Name)") }
+    $vm = Get-KbHvRecordedVm $rec
+    if (-not $vm) {
+        if (@(Get-VM -Name $c.Name -ErrorAction SilentlyContinue).Count) {
+            return (New-KbUnknown "a VM named $($c.Name) exists that this install did not make (no run record names it); nothing was touched")
+        }
+        if ($rec -and $rec.VmId) { return (New-KbUnknown "the VM this install made ($($rec.VmId)) is gone; run with -Remove to clear its record, then run again") }
+        return 'todo'
+    }
+    if (-not (Test-KbHvOwned $vm $rec)) { return (New-KbUnknown "VM $($vm.Name) ($($vm.Id)) does not carry this install's run id in its Notes; nothing was touched") }
+    if (-not $rec.VmComplete) { return 'todo' }
+    return 'done'
+}
+
+# Creates the VM, or finishes the recorded one: the Notes and the record come first, so an interrupted run is
+# picked up by its RunId and never builds a second VM.
+function New-KbHvVm {
+    $c = $script:KbHvConfig
+    $f = Get-KbHvFiles
+    $rec = Use-KbHvRecord
+    $vm = Get-KbHvRecordedVm $rec
+    if (-not $vm) {
+        if (-not (Test-Path -LiteralPath $f.Dir)) { New-Item -ItemType Directory -Force -Path $f.Dir | Out-Null }
+        $vm = New-VM -Name $c.Name -Generation 2 -MemoryStartupBytes ([int64]$c.MemoryGiB * 1GB) -NoVHD -SwitchName $c.Switch -Path (Get-KbPaths).VmRoot
+        Set-VM -VM $vm -Notes "$(Get-KbHvMarker $rec) - made by kit-bootstrap.ps1; -Remove deletes it"
+        $rec.VmId = "$($vm.Id)"
+        Save-KbRunRecord $rec
+    }
+    Set-VMProcessor -VM $vm -Count ([int]$c.Cpu)
+    Set-VMMemory -VM $vm -DynamicMemoryEnabled $false -StartupBytes ([int64]$c.MemoryGiB * 1GB)
+    Set-VM -VM $vm -CheckpointType Disabled -AutomaticCheckpointsEnabled $false -AutomaticStartAction Start -AutomaticStopAction ShutDown
+    Set-VMFirmware -VM $vm -EnableSecureBoot On -SecureBootTemplate 'MicrosoftUEFICertificateAuthority'
+    if (-not @(Get-VMHardDiskDrive -VM $vm).Count) {
+        if (-not (Test-Path -LiteralPath $f.Disk)) {
+            Copy-Item -LiteralPath $f.Base -Destination $f.NewDisk -Force
+            Resize-VHD -Path $f.NewDisk -SizeBytes ([int64]$c.DiskGiB * 1GB)
+            Move-Item -LiteralPath $f.NewDisk -Destination $f.Disk -Force
+        }
+        Add-VMHardDiskDrive -VM $vm -Path $f.Disk
+    }
+    if (-not $rec.Ready -and -not @(Get-VMDvdDrive -VM $vm | Where-Object { $_.Path -eq $f.Seed }).Count) {
+        Add-VMDvdDrive -VM $vm -Path $f.Seed
+    }
+    Set-VMFirmware -VM $vm -FirstBootDevice (@(Get-VMHardDiskDrive -VM $vm)[0])
+    $rec.VmComplete = $true
+    Save-KbRunRecord $rec
+}
+
+function Test-KbHvRunning {
+    $vm = Get-KbHvRecordedVm (Get-KbHvRecord)
+    if (-not $vm) { return 'todo' }   # the VM step before this one makes it, or stops the run
+    switch ([string]$vm.State) {
+        'Running' { return 'done' }
+        { $_ -in 'Off', 'Saved', 'Paused' } { return 'todo' }
+        default { return (New-KbUnknown "VM $($vm.Name) is $($vm.State)") }
+    }
+}
+
+function Wait-KbHvCluster {
+    $c = $script:KbHvConfig
+    $rec = Use-KbHvRecord
+    $w = Wait-KbCluster -HostName $c.Address -TimeoutMin ([int]$c.WaitMinutes)
+    if ($w.State -ne 'done') { throw $w.Reason }
+    $rec.Ready = $true
+    Save-KbRunRecord $rec
+}
+
+function Test-KbHvSeedGone {
+    $f = Get-KbHvFiles
+    $vm = Get-KbHvRecordedVm (Get-KbHvRecord)
+    if ($vm -and @(Get-VMDvdDrive -VM $vm | Where-Object { $_.Path -eq $f.Seed }).Count) { return 'todo' }
+    if (Test-Path -LiteralPath $f.Seed) { return 'todo' }
+    return 'done'
+}
+
+function Remove-KbHvSeed {
+    $f = Get-KbHvFiles
+    $vm = Get-KbHvRecordedVm (Get-KbHvRecord)
+    if ($vm) { foreach ($d in @(Get-VMDvdDrive -VM $vm | Where-Object { $_.Path -eq $f.Seed })) { Remove-VMDvdDrive -VMDvdDrive $d } }
+    if (Test-Path -LiteralPath $f.Seed) { Remove-Item -LiteralPath $f.Seed -Force }
+}
+
+function Test-KbHvKubeconfig {
+    $f = Get-KbHvFiles
+    if (-not (Test-KbKubeconfigFile -Path $f.Kubeconfig -Server $f.Server -Context $f.Context)) { return 'todo' }
+    $t = Test-KbKubeconfig -Path $f.Kubeconfig
+    if ($t.Ready) { return 'done' }
+    return (New-KbUnknown "kubectl get nodes from this PC: $($t.Reason)")
+}
+
+function Save-KbHvKubeconfig {
+    $c = $script:KbHvConfig
+    $f = Get-KbHvFiles
+    $raw = Read-KbKubeconfig -HostName $c.Address
+    Save-KbKubeconfig -Raw $raw -Server $f.Server -Context $f.Context -Path $f.Kubeconfig
+}
+
+function Test-KbHvUserEnv {
+    $f = Get-KbHvFiles
+    $bin = (Get-KbPaths).Bin.TrimEnd('\')
+    $path = @(([string](Get-KbUserEnv -Name 'Path')) -split ';' | ForEach-Object { $_.Trim().TrimEnd('\') })
+    $kube = @(([string](Get-KbUserEnv -Name 'KUBECONFIG')) -split ';' | ForEach-Object { $_.Trim() })
+    if (($path -contains $bin) -and ($kube -contains $f.Kubeconfig)) { return 'done' }
+    return 'todo'
+}
+
+function Set-KbHvUserEnv {
+    $null = Add-KbUserPath -Dir (Get-KbPaths).Bin
+    $null = Set-KbUserKubeconfig
+}
+
+# ---- The steps
+function Get-KbHvSteps([hashtable]$Config) {
+    $script:KbHvConfig = $Config
+    $c = $Config
+    return @(
+        (New-KbStep -Name 'Preflight' -Phase cluster -Check { Test-KbHvPreflight } -Do { })
+        (New-KbStep -Name 'Hyper-V' -Phase cluster -Restart -Check { Test-KbHvFeature } -Do { Enable-KbHvFeature })
+        (New-KbStep -Name "Switch $($c.Switch)" -Phase cluster -Check { Test-KbHvNat } -Do { Set-KbHvNat })
+        (New-KbStep -Name "Address $($c.Address)" -Phase cluster -Check { Test-KbHvAddress } -Do { })
+        (New-KbStep -Name 'kubectl' -Phase cluster -Check { if (Test-KbPinnedFile -Path (Get-KbHvFiles).Kubectl -Pin (Get-KbPins).kubectl) { 'done' } else { 'todo' } } -Do { $null = Save-KbDownload -Pin (Get-KbPins).kubectl -Name 'kubectl.exe' -Directory (Get-KbPaths).Bin })
+        (New-KbStep -Name 'qemu-img' -Phase cluster -Check { if (Test-KbQemuImg) { 'done' } else { 'todo' } } -Do { Install-KbQemuImg })
+        (New-KbStep -Name 'Ubuntu image' -Phase cluster -Check { Test-KbHvBaseImage } -Do { New-KbHvBaseImage })
+        (New-KbStep -Name 'SSH key' -Phase cluster -Check { $k = (Get-KbPaths).SshKey; if ((Test-Path -LiteralPath $k) -and (Test-Path -LiteralPath "$k.pub")) { 'done' } else { 'todo' } } -Do { $null = New-KbSshKey })
+        (New-KbStep -Name 'K3s token' -Phase cluster -Check { if (Get-KbSecret (Get-KbHvFiles).TokenName) { 'done' } else { 'todo' } } -Do { New-KbHvToken })
+        (New-KbStep -Name 'Seed' -Phase cluster -Check { Test-KbHvSeed } -Do { New-KbHvSeed })
+        (New-KbStep -Name "VM $($c.Name)" -Phase cluster -Check { Test-KbHvVm } -Do { New-KbHvVm })
+        (New-KbStep -Name 'VM running' -Phase cluster -Check { Test-KbHvRunning } -Do { Start-VM -VM (Get-KbHvRecordedVm (Get-KbHvRecord)) })
+        (New-KbStep -Name 'K3s Ready' -Phase cluster -Check { $r = Get-KbHvRecord; if ($r -and $r.Ready) { 'done' } else { 'todo' } } -Do { Wait-KbHvCluster })
+        (New-KbStep -Name 'Seed removed' -Phase cluster -Check { Test-KbHvSeedGone } -Do { Remove-KbHvSeed })
+        (New-KbStep -Name 'Kubeconfig' -Phase cluster -Check { Test-KbHvKubeconfig } -Do { Save-KbHvKubeconfig })
+        (New-KbStep -Name 'PATH and KUBECONFIG' -Phase cluster -Check { Test-KbHvUserEnv } -Do { Set-KbHvUserEnv })
+    )
+}
+
+# -Remove: only the VM whose Notes carry the record's RunId, then its folder, its known_hosts line, the kubeconfig,
+# the token and the record. kit-nat stays (other VMs may share it). Returns the exit code.
+function Remove-KbHvRun([hashtable]$Config) {
+    $script:KbHvConfig = $Config
+    $f = Get-KbHvFiles
+    $rec = Get-KbHvRecord
+    if (-not $rec) { Write-KbLine ok 'hyperv: nothing to remove (no run record on this PC)'; return 0 }
+    $vm = Get-KbHvRecordedVm $rec
+    if ($vm -and -not (Test-KbHvOwned $vm $rec)) {
+        Write-KbLine fail "VM $($vm.Name) ($($vm.Id)) does not carry this install's run id in its Notes; nothing was removed"
+        return 1
+    }
+    $name = if ($rec.VmName) { $rec.VmName } else { $Config.Name }
+    if ($vm) {
+        if ([string]$vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force }
+        Remove-VM -VM $vm -Force
+        Write-KbLine ok "VM $name removed"
+    }
+    $dir = Join-Path (Get-KbPaths).VmRoot $name
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force; Write-KbLine ok "$dir removed" }
+    $addr = if ($rec.Address) { $rec.Address } else { $Config.Address }
+    Remove-KbKnownHost -HostName $addr
+    if (Test-Path -LiteralPath $f.Kubeconfig) { Remove-Item -LiteralPath $f.Kubeconfig -Force }
+    $cur = [string](Get-KbUserEnv -Name 'KUBECONFIG')
+    if ($cur) {
+        $keep = @($cur -split ';' | Where-Object { $_ -and $_ -ne $f.Kubeconfig })
+        if (($keep -join ';') -ne $cur) { Set-KbUserEnv -Name 'KUBECONFIG' -Value ($keep -join ';') }
+    }
+    Invoke-KbCredDelete -Target $f.TokenName
+    Remove-KbMcp -Target 'hyperv' -Kubeconfig $f.Kubeconfig
+    Remove-Item -LiteralPath (Get-KbRunRecordPath 'hyperv' (Get-KbHvHostName)) -Force
+    Write-KbLine ok "hyperv: removed what this install made; kit-nat stays (other installs may share it)"
+    return 0
+}
+
+# The cluster steps, then the MCP phase on this target's kubeconfig.
+$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; Get-KbMcpSteps -Config $Config -Target 'hyperv' -Kubeconfig (Get-KbHvFiles).Kubeconfig }
+$script:KbRemovers['hyperv'] = { param($Config) Remove-KbHvRun $Config }
+
+# ---- src/20-Proxmox.ps1 ----
+# The Proxmox target: check-first steps from a Proxmox VE host to a Ready
+# single-node K3s VM on its bridge, -Remove and -Uninstall. Everything runs from the PC over the built-in OpenSSH
+# as root@<host>, with the kit's own ssh_config and known_hosts; no admin on the PC.
+# Ownership: one run record per VM, state\proxmox-<host>-<name>.json, plus one host record,
+# state\proxmox-<host>.host.json, for the two host changes (the key line and snippets on local). A VM is only ever
+# changed or deleted when its record, the kit-bootstrap tag, its name, run=<RunId> in its description and a VMID in
+# the range all match.
+# Steps read their settings from $script:KbPxConfig, which Get-KbPxSteps sets.
+
+if ($null -eq $script:KbRemovers) { $script:KbRemovers = @{} }
+if ($null -eq $script:KbUninstallers) { $script:KbUninstallers = @{} }
+
+# ---- The run's settings: the host, and the VM's name (kit-test- in front for -Throwaway).
+function Set-KbPxConfig([hashtable]$Config, [string]$ProxmoxHost) {
+    if (-not $ProxmoxHost) { $ProxmoxHost = [string]$Config.ProxmoxHost }
+    if ($ProxmoxHost -notmatch '^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$') { throw "-ProxmoxHost '$ProxmoxHost' is not a host name or IPv4 address" }
+    $c = @{}
+    foreach ($k in $Config.Keys) { $c[$k] = $Config[$k] }
+    $c.ProxmoxHost = $ProxmoxHost
+    $c.Throwaway = [bool]$Config.Throwaway
+    if ($c.Throwaway) { $c.Name = 'kit-test-' + [string]$Config.Name }
+    $script:KbPxConfig = $c
+    $script:KbPxNode = $null
+    $script:KbPxStorage = $null
+    return $c
+}
+
+# ---- SSH to root@<host>. Invoke-KbPxSsh is the one call tests stand in for.
+function Invoke-KbPxSsh {
+    param([Parameter(Mandatory)][string]$Command, [string]$InputText, [switch]$Interactive, [string[]]$Options = @(), [int]$TimeoutSec = 120)
+    return (Invoke-KbSsh -HostName $script:KbPxConfig.ProxmoxHost -User root -Command $Command -InputText $InputText -Interactive:$Interactive -Options $Options -TimeoutSec $TimeoutSec)
+}
+
+# A host command that must work: the host must already be in the kit's known_hosts (the key step puts it there), and
+# a non-zero exit throws with its error. -AllowFail returns the result instead.
+function Invoke-KbPx {
+    param([Parameter(Mandatory)][string]$Command, [string]$InputText, [switch]$AllowFail, [int]$TimeoutSec = 120)
+    $h = $script:KbPxConfig.ProxmoxHost
+    if (-not (Test-KbKnownHostName $h)) { throw "root@$h is not set up yet (the 'Key on $h' step does that first)" }
+    $r = Invoke-KbPxSsh -Command $Command -InputText $InputText -TimeoutSec $TimeoutSec
+    if ($AllowFail -or $r.Exit -eq 0) { return $r }
+    $first = ($Command -split '\s+')[0..1] -join ' '
+    throw "on ${h}: $first failed (exit $($r.Exit)): $(Hide-KbSecret (([string]$r.Err).Trim()))"
+}
+
+function ConvertFrom-KbPxJson([string]$Text, [string]$What) {
+    try { $o = $Text | ConvertFrom-Json } catch { throw "${What}: the host gave no JSON" }
+    return (ConvertTo-KbHashtable $o)
+}
+
+function Get-KbPxNode {
+    if (-not $script:KbPxNode) { $script:KbPxNode = ([string](Invoke-KbPx -Command 'hostname').Out).Trim() }
+    return $script:KbPxNode
+}
+
+function Assert-KbPxWord([string]$What, [string]$Value) {
+    if ($Value -match "['`"\s\\]") { throw "$What '$Value' holds a quote, a backslash or a space" }
+}
+
+# ---- Slots: a kept run and a throwaway run each have their own kubeconfig, MCP entry and token on the PC, so the
+# throwaway gate never overwrites a kept cluster's (B1 call; the plan's step file says why).
+function Get-KbPxFiles {
+    $c = $script:KbPxConfig
+    $slot = if ($c.Throwaway) { 'proxmox-test' } else { 'proxmox' }
+    $rec = Get-KbPxRecord
+    $vmid = if ($rec -and $rec.VmId) { [string]$rec.VmId } else { '' }
+    $addr = if ($rec -and $rec.Address) { [string]$rec.Address } else { '' }
+    return @{
+        Slot       = $slot
+        Kubeconfig = Join-Path (Get-KbPaths).Kube "pcb-kit-$slot.yaml"
+        Context    = "pcb-kit-$slot"
+        TokenName  = "pcb-kit/$slot/k3s-token"
+        Kubectl    = Join-Path (Get-KbPaths).Bin 'kubectl.exe'
+        Alias      = if ($vmid) { "kit-vm-$vmid.$($c.ProxmoxHost)" } else { '' }
+        Server     = if ($addr) { "https://${addr}:6443" } else { '' }
+    }
+}
+
+# ---- Run records
+function Get-KbPxRecord { return (Get-KbRunRecord 'proxmox' $script:KbPxConfig.ProxmoxHost $script:KbPxConfig.Name) }
+function Get-KbPxHostRecord { return (Get-KbRunRecord 'proxmox' $script:KbPxConfig.ProxmoxHost '.host') }
+
+# Every VM record on this PC (any host), each a hashtable.
+function Get-KbPxVmRecords {
+    $dir = (Get-KbPaths).State
+    if (-not (Test-Path -LiteralPath $dir)) { return @() }
+    $out = foreach ($f in @(Get-ChildItem -LiteralPath $dir -Filter 'proxmox-*.json' -File | Where-Object { $_.Name -notlike '*.host.json' })) {
+        try { $h = ConvertTo-KbHashtable ([IO.File]::ReadAllText($f.FullName) | ConvertFrom-Json) } catch { throw "run record $($f.FullName) is unreadable; it is left as it is" }
+        if ($h.Target -eq 'proxmox' -and $h.VmName) { $h }
+    }
+    return @($out)
+}
+
+function Use-KbPxRecord {
+    $c = $script:KbPxConfig
+    $r = Get-KbPxRecord
+    if ($r) { return $r }
+    foreach ($o in @(Get-KbPxVmRecords)) {
+        if ([bool]$o.Throwaway -eq [bool]$c.Throwaway -and -not ($o.Host -eq $c.ProxmoxHost -and $o.VmName -eq $c.Name)) {
+            $how = if ($c.Throwaway) { '-Throwaway -Remove' } else { "-Name $(($o.VmName)) -Remove" }
+            throw "this install already made VM $($o.VmName) on $($o.Host); run -Target proxmox -ProxmoxHost $($o.Host) $how first"
+        }
+    }
+    $r = @{ RunId = (New-KbRunId); Target = 'proxmox'; Host = $c.ProxmoxHost; RecordName = $c.Name; VmName = $c.Name; VmId = ''
+        Throwaway = [bool]$c.Throwaway; Address = ''; Created = [DateTime]::UtcNow.ToString('o'); HostChanges = @(); VmComplete = $false; Ready = $false }
+    Save-KbRunRecord $r
+    return $r
+}
+
+function Use-KbPxHostRecord {
+    $r = Get-KbPxHostRecord
+    if ($r) { return $r }
+    $r = @{ RunId = (New-KbRunId); Target = 'proxmox'; Host = $script:KbPxConfig.ProxmoxHost; RecordName = '.host'
+        Created = [DateTime]::UtcNow.ToString('o'); HostChanges = @() }
+    Save-KbRunRecord $r
+    return $r
+}
+
+function Add-KbPxHostChange([hashtable]$Change) {
+    $r = Use-KbPxHostRecord
+    $r.HostChanges = @($r.HostChanges | Where-Object { $_.Kind -ne $Change.Kind }) + $Change
+    Save-KbRunRecord $r
+}
+
+# OpenSSH's SHA256 fingerprint of "<type> <base64> [comment]".
+function Get-KbSshFingerprint([string]$PublicKey) {
+    $parts = @($PublicKey.Trim() -split '\s+')
+    if ($parts.Count -lt 2) { throw "'$PublicKey' is not '<type> <key>'" }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash([Convert]::FromBase64String($parts[1])) } finally { $sha.Dispose() }
+    return ('SHA256:' + [Convert]::ToBase64String($h).TrimEnd('='))
+}
+
+# ---- Step 2: the key on root@<host> (spec 5.6 step 1)
+function Test-KbPxKey {
+    $h = $script:KbPxConfig.ProxmoxHost
+    if (-not (Test-KbKnownHostName $h)) { return 'todo' }
+    $r = Invoke-KbPxSsh -Command 'true' -TimeoutSec 60    # a changed host key throws, naming known_hosts
+    if ($r.Exit -eq 0) { return 'done' }
+    if ([string]$r.Err -match 'Permission denied') { return 'todo' }
+    return (New-KbUnknown "ssh root@${h}: $((([string]$r.Err).Trim() -split "`r?`n")[-1])")
+}
+
+function Add-KbPxKey {
+    $h = $script:KbPxConfig.ProxmoxHost
+    $kh = (Get-KbPaths).KnownHosts
+    $pub = (New-KbSshKey).Public
+    Assert-KbPlainValue 'the public key' $pub
+    if (-not (Test-KbKnownHostName $h)) {
+        $r = Invoke-KbPxSsh -Command 'true' -Options @('StrictHostKeyChecking=accept-new') -TimeoutSec 60
+        $line = @(Get-KbKnownHostLines | Where-Object { ($_ -split '\s+')[0] -eq $h })
+        if (-not $line.Count) { throw "ssh root@${h}: no host key came back ($((([string]$r.Err).Trim() -split "`r?`n")[-1]))" }
+        foreach ($l in $line) {
+            $p = $l -split '\s+'
+            Write-KbLine info "${h}'s host key is $($p[1]) $(Get-KbSshFingerprint "$($p[1]) $($p[2])"), now pinned in $kh"
+        }
+        if ($r.Exit -eq 0) { return }    # the key was already there
+    }
+    Write-KbLine info "root@$h doesn't know this PC's key yet. Type the host's root password at ssh's prompt below: it goes to ssh only, and the bootstrap never sees or keeps it."
+    $add = "umask 077; mkdir -p /root/.ssh; touch /root/.ssh/authorized_keys; grep -qxF '$pub' /root/.ssh/authorized_keys || { [ -s /root/.ssh/authorized_keys ] && [ -n `"`$(tail -c1 /root/.ssh/authorized_keys)`" ] && echo >> /root/.ssh/authorized_keys; echo '$pub' >> /root/.ssh/authorized_keys; }"
+    $i = Invoke-KbPxSsh -Command $add -Interactive
+    if ($i.Exit -ne 0) { throw "ssh root@$h with the password ended with exit $($i.Exit); the key was not added" }
+    $r = Invoke-KbPxSsh -Command 'true' -TimeoutSec 60
+    if ($r.Exit -ne 0) { throw "root@$h still refuses the key after adding it: $((([string]$r.Err).Trim() -split "`r?`n")[-1])" }
+    Add-KbPxHostChange @{ Kind = 'authorized_keys'; File = '/root/.ssh/authorized_keys'; Line = $pub; Fingerprint = (Get-KbSshFingerprint $pub) }
+}
+
+# ---- Step 3: preflight (spec 5.6 step 2)
+function Get-KbPxStorage {
+    if ($script:KbPxStorage) { return $script:KbPxStorage }
+    $c = $script:KbPxConfig
+    $list = @((ConvertFrom-KbPxJson ([string](Invoke-KbPx -Command "pvesh get /nodes/$(Get-KbPxNode)/storage --content images --output-format json").Out) 'storage list'))
+    foreach ($want in @($c.ProxmoxStorage)) {
+        $s = @($list | Where-Object { $_ -is [hashtable] -and $_.storage -eq $want -and [int]$_.active -eq 1 -and ([string]$_.content -split ',') -contains 'images' })
+        if ($s.Count) { $script:KbPxStorage = $s[0]; return $s[0] }
+    }
+    return $null
+}
+
+function Test-KbPxPreflight {
+    $c = $script:KbPxConfig
+    $h = $c.ProxmoxHost
+    $v = ([string](Invoke-KbPx -Command 'pveversion').Out).Trim()
+    if ($v -notmatch 'pve-manager/(\d+)\.') { return (New-KbUnknown "pveversion on $h said '$v'; the bootstrap needs Proxmox VE 8 or 9") }
+    if ([int]$Matches[1] -notin 8, 9) { return (New-KbUnknown "$h runs Proxmox VE $($v -replace '^pve-manager/([^/ ]+).*$', '$1'); the bootstrap needs VE 8 or 9") }
+    $s = Get-KbPxStorage
+    if (-not $s) { return (New-KbUnknown "$h has no active storage $(@($c.ProxmoxStorage) -join ' or ') holding VM images") }
+    Assert-KbPxWord 'ProxmoxBridge' $c.ProxmoxBridge
+    if ((Invoke-KbPx -Command "test -d /sys/class/net/$($c.ProxmoxBridge)" -AllowFail).Exit -ne 0) { return (New-KbUnknown "$h has no bridge $($c.ProxmoxBridge)") }
+    $rec = Get-KbPxRecord
+    if (-not ($rec -and $rec.VmId)) {
+        $kb = [double](([string](Invoke-KbPx -Command "awk '/MemAvailable/ {print `$2}' /proc/meminfo").Out).Trim())
+        $ram = [math]::Floor($kb / 1MB)
+        if ($ram -lt [int]$c.MemoryGiB) { return (New-KbUnknown "the VM needs $($c.MemoryGiB) GiB of memory; $h has $ram GiB available") }
+        $disk = [math]::Floor([double]$s.avail / 1GB)
+        if ($disk -lt [int]$c.DiskGiB) { return (New-KbUnknown "the VM needs $($c.DiskGiB) GiB on $($s.storage); it has $disk GiB free") }
+    }
+    return 'done'
+}
+
+# ---- Step 4: snippets on local (the one host setting the bootstrap changes)
+function Get-KbPxLocal {
+    $r = Invoke-KbPx -Command 'pvesh get /storage/local --output-format json' -AllowFail
+    if ($r.Exit -ne 0) { throw "$($script:KbPxConfig.ProxmoxHost) has no storage 'local'" }
+    $l = ConvertFrom-KbPxJson ([string]$r.Out) 'storage local'
+    if (-not $l.path) { throw "storage 'local' on $($script:KbPxConfig.ProxmoxHost) has no path" }
+    return $l
+}
+
+function Test-KbPxSnippets {
+    if ((([string](Get-KbPxLocal).content) -split ',') -contains 'snippets') { return 'done' }
+    return 'todo'
+}
+
+function Add-KbPxSnippets {
+    $l = Get-KbPxLocal
+    $have = @(([string]$l.content -split ',') | Where-Object { $_ })
+    if ($have -contains 'snippets') { return }
+    Add-KbPxHostChange @{ Kind = 'snippets'; Storage = 'local'; Before = ($have -join ',') }
+    $null = Invoke-KbPx -Command "pvesm set local --content $((@($have) + 'snippets') -join ',')"
+    Write-KbLine info "added snippets to storage local's content on $($script:KbPxConfig.ProxmoxHost) (recorded; -Uninstall takes it out)"
+}
+
+# ---- Step 5: the image, fetched and checked on the host (spec 5.6 step 3)
+function Get-KbPxImagePath {
+    $pin = (Get-KbPins).ubuntu
+    $name = Split-Path -Leaf ([Uri]$pin.Url).AbsolutePath
+    return (([string](Get-KbPxLocal).path).TrimEnd('/') + "/template/kit/$name")
+}
+
+function Test-KbPxImage {
+    $p = Get-KbPxImagePath
+    $r = Invoke-KbPx -Command "sha256sum '$p'" -AllowFail -TimeoutSec 600
+    if ($r.Exit -eq 0 -and ([string]$r.Out).Trim() -match '^([0-9a-f]{64})\s' -and $Matches[1] -eq ([string](Get-KbPins).ubuntu.Sha256).ToLowerInvariant()) { return 'done' }
+    return 'todo'
+}
+
+function Save-KbPxImage {
+    $pin = (Get-KbPins).ubuntu
+    $want = ([string]$pin.Sha256).ToLowerInvariant()
+    $p = Get-KbPxImagePath
+    $dir = $p.Substring(0, $p.LastIndexOf('/'))
+    $name = $p.Substring($p.LastIndexOf('/') + 1)
+    $sh = @(
+        'set -u'
+        "cd '$dir' 2>/dev/null || { mkdir -p '$dir' && cd '$dir'; } || exit 2"
+        "rm -f '$name.part' kit-SHA256SUMS"
+        "curl -fsSL --retry 3 --connect-timeout 20 -o kit-SHA256SUMS '$($pin.SumsUrl)' || { echo 'SHA256SUMS: download failed' >&2; exit 3; }"
+        "sum=`$(grep -E '^[0-9a-fA-F]{64} [ *]$([regex]::Escape($name))`$' kit-SHA256SUMS | cut -c1-64 | tr 'A-F' 'a-f')"
+        'rm -f kit-SHA256SUMS'
+        "[ `"`$sum`" = '$want' ] || { echo `"Ubuntu SHA256SUMS says '`$sum' for $name, the pin says $want; nothing downloaded`" >&2; exit 4; }"
+        "curl -fsSL --retry 3 --connect-timeout 20 -o '$name.part' '$($pin.Url)' || { rm -f '$name.part'; echo 'the image download failed' >&2; exit 5; }"
+        "echo '$want  $name.part' | sha256sum -c --status || { rm -f '$name.part'; echo 'sha256 mismatch on the image; the file was deleted' >&2; exit 6; }"
+        "mv '$name.part' '$name'"
+    ) -join "`n"
+    $null = Invoke-KbPx -Command 'sh -s' -InputText ($sh + "`n") -TimeoutSec 3600
+}
+
+# ---- The cluster's VMs
+function Get-KbPxResources {
+    $o = (ConvertFrom-KbPxJson ([string](Invoke-KbPx -Command 'pvesh get /cluster/resources --type vm --output-format json').Out) 'cluster resources')
+    return @(@($o) | Where-Object { $_ -is [hashtable] })
+}
+
+function Get-KbPxVmConfig([string]$Node, [int]$Vmid) {
+    $r = Invoke-KbPx -Command "pvesh get /nodes/$Node/qemu/$Vmid/config --output-format json" -AllowFail
+    if ($r.Exit -ne 0) { return $null }
+    return (ConvertFrom-KbPxJson ([string]$r.Out) "VM $Vmid's config")
+}
+
+# '' when the VM is this record's; otherwise why not.
+function Test-KbPxOwned($Cfg, [hashtable]$Record, [int]$Vmid) {
+    $c = $script:KbPxConfig
+    if ($Vmid -lt [int]$c.VmidMin -or $Vmid -gt [int]$c.VmidMax) { return "VMID $Vmid is outside $($c.VmidMin)-$($c.VmidMax)" }
+    if (-not $Cfg) { return "VM $Vmid has no config" }
+    if (@(([string]$Cfg.tags) -split '[;, ]+') -notcontains 'kit-bootstrap') { return "VM $Vmid has no kit-bootstrap tag" }
+    if ([string]$Cfg.name -ne [string]$Record.VmName) { return "VM $Vmid is named '$($Cfg.name)', not $($Record.VmName)" }
+    if ([string]$Cfg.description -notmatch ('(^|\s)run=' + [regex]::Escape([string]$Record.RunId) + '(\s|$)')) { return "VM $Vmid's description doesn't carry this install's run id" }
+    return ''
+}
+
+function Get-KbPxFreeVmid {
+    $c = $script:KbPxConfig
+    $used = @(Get-KbPxResources | ForEach-Object { [int]$_.vmid })
+    for ($i = [int]$c.VmidMin; $i -le [int]$c.VmidMax; $i++) { if ($used -notcontains $i) { return $i } }
+    throw "every VMID in $($c.VmidMin)-$($c.VmidMax) is taken on $($c.ProxmoxHost); the bootstrap uses no other"
+}
+
+# ---- The seed as snippets on local, and the VM's network
+function Get-KbPxSnippets([int]$Vmid) {
+    $dir = ([string](Get-KbPxLocal).path).TrimEnd('/') + '/snippets'
+    $s = @{ Dir = $dir }
+    foreach ($k in 'user', 'network', 'meta') { $s[$k] = "$dir/kit-$Vmid-$k.yaml" }
+    $s.Cicustom = (@('user', 'network', 'meta') | ForEach-Object { "$_=local:snippets/kit-$Vmid-$_.yaml" }) -join ','
+    return $s
+}
+
+# -ProxmoxIp is Proxmox's own ipconfig0 form, <ip>/<prefix>,gw=<gateway>; $null for DHCP.
+function ConvertFrom-KbPxIp([string]$Text) {
+    if (-not $Text) { return $null }
+    if ($Text -notmatch '^(\d{1,3}(\.\d{1,3}){3})/(\d{1,2}),gw=(\d{1,3}(\.\d{1,3}){3})$') { throw "-ProxmoxIp '$Text' is not <ip>/<prefix>,gw=<gateway> (for example 192.168.1.50/24,gw=192.168.1.1)" }
+    foreach ($a in $Matches[1], $Matches[4]) { $null = [Net.IPAddress]::Parse($a) }
+    if ([int]$Matches[3] -lt 1 -or [int]$Matches[3] -gt 32) { throw "-ProxmoxIp '$Text' has prefix /$($Matches[3])" }
+    return @{ Ip = $Matches[1]; Prefix = [int]$Matches[3]; Gateway = $Matches[4] }
+}
+
+# Our own network-config (B1 call): match the virtio NIC by driver, not MAC, so a new MAC still gets a network once
+# cloud-init is off; DHCP's client id is the MAC, so a new MAC gets a new lease.
+function Get-KbPxNetworkConfig {
+    $c = $script:KbPxConfig
+    $ip = ConvertFrom-KbPxIp $c.ProxmoxIp
+    $l = @('version: 2', 'ethernets:', '  kit0:', '    match:', '      driver: virtio_net', '    dhcp6: false')
+    if ($ip) {
+        $dns = (@($c.Dns) | ForEach-Object { [string]$_ }) -join ', '
+        $l += @('    dhcp4: false', "    addresses: [$($ip.Ip)/$($ip.Prefix)]", '    routes:', '      - to: default', "        via: $($ip.Gateway)", '    nameservers:', "      addresses: [$dns]")
+    } else {
+        $l += @('    dhcp4: true', '    dhcp-identifier: mac')
+    }
+    return (($l -join "`n") + "`n")
+}
+
+function Get-KbPxIpconfig0 {
+    $ip = ConvertFrom-KbPxIp $script:KbPxConfig.ProxmoxIp
+    if ($ip) { return "ip=$($ip.Ip)/$($ip.Prefix),gw=$($ip.Gateway)" }
+    return 'ip=dhcp'
+}
+
+function Get-KbPxNet0 {
+    $c = $script:KbPxConfig
+    Assert-KbPxWord 'ProxmoxBridge' $c.ProxmoxBridge
+    $n = "virtio,bridge=$($c.ProxmoxBridge)"
+    if ("$($c.ProxmoxVlan)") {
+        $t = 0
+        if (-not [int]::TryParse("$($c.ProxmoxVlan)", [ref]$t) -or $t -lt 1 -or $t -gt 4094) { throw "ProxmoxVlan '$($c.ProxmoxVlan)' is not a VLAN id (1-4094)" }
+        $n += ",tag=$t"
+    }
+    return $n
+}
+
+function Test-KbPxSnippetFiles([int]$Vmid) {
+    $s = Get-KbPxSnippets $Vmid
+    foreach ($k in 'user', 'network', 'meta') { if ((Invoke-KbPx -Command "test -f '$($s[$k])'" -AllowFail).Exit -ne 0) { return $false } }
+    return $true
+}
+
+# The three snippets, root-only (umask 077), their text on ssh's stdin, never on a command line. The VM's host key
+# is pinned under its alias, so the address can change and a changed key is still refused.
+function Write-KbPxSeed([hashtable]$Record) {
+    $c = $script:KbPxConfig
+    $f = Get-KbPxFiles
+    $secret = Get-KbSecret $f.TokenName
+    if (-not $secret) { throw "the K3s token is not in Credential Manager ($($f.TokenName))" }
+    $token = ConvertFrom-KbSecureString $secret
+    Register-KbSecret $token
+    $ip = ConvertFrom-KbPxIp $c.ProxmoxIp
+    $seedConfig = @{}
+    foreach ($k in $c.Keys) { $seedConfig[$k] = $c[$k] }
+    $seedConfig.ProxmoxIp = if ($ip) { $ip.Ip } else { '' }
+    $hk = New-KbHostKey -Name $c.Name
+    $seed = New-KbSeed -Config $seedConfig -PublicKey (New-KbSshKey).Public -Token $token -Target proxmox -HostKey $hk -RunId $Record.RunId
+    $s = Get-KbPxSnippets ([int]$Record.VmId)
+    $text = @{ user = $seed['user-data']; network = (Get-KbPxNetworkConfig); meta = $seed['meta-data'] }
+    foreach ($k in 'user', 'network', 'meta') {
+        $null = Invoke-KbPx -Command "umask 077; mkdir -p '$($s.Dir)'; cat > '$($s[$k])'" -InputText (([string]$text[$k]) -replace "`r`n", "`n")
+    }
+    Set-KbKnownHost -HostName $f.Alias -PublicKey $hk.Public
+}
+
+# ---- Step 7: the VM (spec 5.6 step 4)
+function Test-KbPxVm {
+    $c = $script:KbPxConfig
+    $rec = Get-KbPxRecord
+    $res = @(Get-KbPxResources)
+    if ($rec -and $rec.VmId) {
+        $r = @($res | Where-Object { [int]$_.vmid -eq [int]$rec.VmId })
+        if (-not $r.Count) { return (New-KbUnknown "the VM this install made (VMID $($rec.VmId)) is gone from $($c.ProxmoxHost); run with -Remove to clear its record, then run again") }
+        $why = Test-KbPxOwned (Get-KbPxVmConfig $r[0].node ([int]$rec.VmId)) $rec ([int]$rec.VmId)
+        if ($why) { return (New-KbUnknown "$why; nothing was touched") }
+        if ($rec.VmComplete) { return 'done' }
+        return 'todo'
+    }
+    foreach ($n in @($res | Where-Object { [string]$_.name -eq $c.Name })) {
+        $mine = $rec -and -not (Test-KbPxOwned (Get-KbPxVmConfig $n.node ([int]$n.vmid)) $rec ([int]$n.vmid))
+        if (-not $mine) { return (New-KbUnknown "a VM named $($c.Name) exists on $($c.ProxmoxHost) (VMID $($n.vmid)) that this install did not make (no run record names it); nothing was touched") }
+    }
+    return 'todo'
+}
+
+function Get-KbPxSizeMiB([string]$Disk) {
+    if ($Disk -notmatch '(^|,)size=(\d+(\.\d+)?)([KMGT])') { return 0 }
+    $mult = @{ K = 1 / 1024; M = 1; G = 1024; T = 1048576 }[$Matches[4]]
+    return [double]$Matches[2] * $mult
+}
+
+# Creates the VM, or finishes the recorded one. The record (with its RunId) exists before qm create, and the VMID is
+# saved right after it, so an interrupted run is picked up by its VMID and never builds a second VM.
+function New-KbPxVm {
+    $c = $script:KbPxConfig
+    $rec = Use-KbPxRecord
+    Assert-KbPlainValue 'VM name' $c.Name
+    $st = Get-KbPxStorage
+    if (-not $st) { throw "no storage for the VM's disk on $($c.ProxmoxHost)" }
+    $sname = [string]$st.storage
+    if (-not $rec.VmId) {
+        $adopt = @(Get-KbPxResources | Where-Object { [string]$_.name -eq $c.Name } | Where-Object { -not (Test-KbPxOwned (Get-KbPxVmConfig $_.node ([int]$_.vmid)) $rec ([int]$_.vmid)) })
+        if ($adopt.Count) {
+            $rec.VmId = [int]$adopt[0].vmid
+        } else {
+            $vmid = Get-KbPxFreeVmid
+            $null = Invoke-KbPx -Command ("qm create $vmid --name $($c.Name) --tags kit-bootstrap --description run=$($rec.RunId) --ostype l26 " +
+                "--cores $([int]$c.Cpu) --memory $([int]$c.MemoryGiB * 1024) --balloon 0 --net0 $(Get-KbPxNet0) --agent 1 --scsihw virtio-scsi-single")
+            $rec.VmId = $vmid
+        }
+        Save-KbRunRecord $rec
+    }
+    $vmid = [int]$rec.VmId
+    $cfg = Get-KbPxVmConfig (Get-KbPxNode) $vmid
+    $why = Test-KbPxOwned $cfg $rec $vmid
+    if ($why) { throw "$why; nothing was touched" }
+    if (-not $rec.Ready -and (-not (Test-KbPxSnippetFiles $vmid) -or -not (Test-KbKnownHostName (Get-KbPxFiles).Alias))) { Write-KbPxSeed $rec }
+    if (-not $cfg.scsi0) {
+        $null = Invoke-KbPx -Command "qm set $vmid --scsi0 ${sname}:0,import-from=$(Get-KbPxImagePath),discard=on" -TimeoutSec 1800
+        $cfg = Get-KbPxVmConfig (Get-KbPxNode) $vmid
+    }
+    if ((Get-KbPxSizeMiB ([string]$cfg.scsi0)) -lt [int]$c.DiskGiB * 1024) { $null = Invoke-KbPx -Command "qm disk resize $vmid scsi0 $([int]$c.DiskGiB)G" }
+    if (-not $cfg.ide2) { $null = Invoke-KbPx -Command "qm set $vmid --ide2 ${sname}:cloudinit" }
+    $s = Get-KbPxSnippets $vmid
+    $null = Invoke-KbPx -Command "qm set $vmid --cicustom $($s.Cicustom) --ipconfig0 $(Get-KbPxIpconfig0) --boot order=scsi0"
+    $rec.VmComplete = $true
+    Save-KbRunRecord $rec
+}
+
+# ---- Steps 8 and 9: running, and the address (spec 5.6 step 5)
+function Get-KbPxStatus([int]$Vmid) {
+    $o = ([string](Invoke-KbPx -Command "qm status $Vmid").Out).Trim()
+    if ($o -match '^status:\s*(\S+)') { return $Matches[1] }
+    return $o
+}
+
+function Test-KbPxRunning {
+    $rec = Get-KbPxRecord
+    if (-not ($rec -and $rec.VmId)) { return 'todo' }
+    $s = Get-KbPxStatus ([int]$rec.VmId)
+    if ($s -eq 'running') { return 'done' }
+    if ($s -eq 'stopped') { return 'todo' }
+    return (New-KbUnknown "VM $($rec.VmId) is $s")
+}
+
+# The guest agent's IPv4 on the interface whose MAC is net0's; '' when the agent doesn't answer yet.
+function Get-KbPxAddress([int]$Vmid) {
+    $cfg = Get-KbPxVmConfig (Get-KbPxNode) $Vmid
+    if (-not $cfg -or [string]$cfg.net0 -notmatch '=([0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5})') { return '' }
+    $mac = $Matches[1].ToLowerInvariant()
+    $r = Invoke-KbPx -Command "qm guest cmd $Vmid network-get-interfaces" -AllowFail -TimeoutSec 60
+    if ($r.Exit -ne 0) { return '' }
+    try { $ifs = @(([string]$r.Out | ConvertFrom-Json)) } catch { return '' }
+    foreach ($i in $ifs) {
+        if (([string]$i.'hardware-address').ToLowerInvariant() -ne $mac) { continue }
+        foreach ($a in @($i.'ip-addresses')) {
+            if ([string]$a.'ip-address-type' -eq 'ipv4' -and [string]$a.'ip-address' -notmatch '^(127|169\.254)\.') { return [string]$a.'ip-address' }
+        }
+    }
+    return ''
+}
+
+function Get-KbPxWantedAddress([int]$Vmid) {
+    $ip = ConvertFrom-KbPxIp $script:KbPxConfig.ProxmoxIp
+    if ($ip) { return $ip.Ip }
+    return (Get-KbPxAddress $Vmid)
+}
+
+function Test-KbPxAddressStep {
+    $rec = Get-KbPxRecord
+    if (-not ($rec -and $rec.VmId)) { return 'todo' }
+    $a = Get-KbPxWantedAddress ([int]$rec.VmId)
+    if ($a -and $a -eq [string]$rec.Address) { return 'done' }
+    return 'todo'
+}
+
+function Set-KbPxAddress {
+    $c = $script:KbPxConfig
+    $rec = Use-KbPxRecord
+    $deadline = [DateTime]::UtcNow.AddMinutes([int]$c.WaitMinutes)
+    while (-not ($a = Get-KbPxWantedAddress ([int]$rec.VmId))) {
+        if ([DateTime]::UtcNow -ge $deadline) { throw "VM $($rec.VmId)'s guest agent gave no IPv4 address in $($c.WaitMinutes) minutes" }
+        Wait-KbSleep 5
+    }
+    if ($rec.Address -and $rec.Address -ne $a) { Write-KbLine info "VM $($c.Name)'s address changed from $($rec.Address) to $a" }
+    $rec.Address = $a
+    Save-KbRunRecord $rec
+}
+
+# ---- Steps 10 to 12: K3s Ready, the kubeconfig, PATH and KUBECONFIG
+function Wait-KbPxCluster {
+    $c = $script:KbPxConfig
+    $rec = Use-KbPxRecord
+    $w = Wait-KbCluster -HostName $rec.Address -TimeoutMin ([int]$c.WaitMinutes) -Options @("HostKeyAlias=$((Get-KbPxFiles).Alias)")
+    if ($w.State -ne 'done') { throw $w.Reason }
+    $rec.Ready = $true
+    Save-KbRunRecord $rec
+}
+
+function Test-KbPxKubeconfig {
+    $f = Get-KbPxFiles
+    if (-not $f.Server -or -not (Test-KbKubeconfigFile -Path $f.Kubeconfig -Server $f.Server -Context $f.Context)) { return 'todo' }
+    # Right after a reboot (for example after a new MAC) the API refuses or answers ServiceUnavailable for a while, and
+    # after an address change K3s serves its old certificate for a few seconds before it adds the new address. Those
+    # are waited out, up to WaitMinutes. Anything else (a certificate from another authority) stops at once.
+    $deadline = [DateTime]::UtcNow.AddMinutes([int]$script:KbPxConfig.WaitMinutes)
+    while ($true) {
+        $t = Test-KbKubeconfig -Path $f.Kubeconfig
+        if ($t.Ready) { return 'done' }
+        $addr = ([string]$f.Server -replace '^https://', '') -replace ':6443$', ''
+        $booting = [string]$t.Reason -match 'actively refused|connection refused|unable to handle the request|ServiceUnavailable|TLS handshake timeout|i/o timeout|not Ready|no nodes' -or
+            [string]$t.Reason -match ('certificate is valid for .*, not ' + [regex]::Escape($addr) + '\b')
+        if (-not $booting -or [DateTime]::UtcNow -ge $deadline) { return (New-KbUnknown "kubectl get nodes from this PC: $($t.Reason)") }
+        Wait-KbSleep 10
+    }
+}
+
+# A kubeconfig this run already saved only has its server: rewritten (an address change, spec 5.6); otherwise it is
+# read from the VM.
+function Save-KbPxKubeconfig {
+    $f = Get-KbPxFiles
+    $rec = Get-KbPxRecord
+    if ((Test-Path -LiteralPath $f.Kubeconfig) -and (Test-KbKubeconfigFile -Path $f.Kubeconfig -Server (([regex]::Match([IO.File]::ReadAllText($f.Kubeconfig), '(?m)^\s*server:\s*(\S+)')).Groups[1].Value) -Context $f.Context)) {
+        Save-KbKubeconfig -Raw ([IO.File]::ReadAllText($f.Kubeconfig)) -Server $f.Server -Context $f.Context -Path $f.Kubeconfig
+        Write-KbLine info "$($f.Kubeconfig) now points at $($f.Server)"
+        return
+    }
+    $raw = Read-KbKubeconfig -HostName $rec.Address -Options @("HostKeyAlias=$($f.Alias)")
+    Save-KbKubeconfig -Raw $raw -Server $f.Server -Context $f.Context -Path $f.Kubeconfig
+}
+
+function Test-KbPxUserEnv {
+    $f = Get-KbPxFiles
+    $bin = (Get-KbPaths).Bin.TrimEnd('\')
+    $path = @(([string](Get-KbUserEnv -Name 'Path')) -split ';' | ForEach-Object { $_.Trim().TrimEnd('\') })
+    $kube = @(([string](Get-KbUserEnv -Name 'KUBECONFIG')) -split ';' | ForEach-Object { $_.Trim() })
+    if (($path -contains $bin) -and ($kube -contains $f.Kubeconfig)) { return 'done' }
+    return 'todo'
+}
+
+# ---- The steps
+function Get-KbPxSteps([hashtable]$Config, [string]$ProxmoxHost) {
+    $c = Set-KbPxConfig $Config $ProxmoxHost
+    $h = $c.ProxmoxHost
+    return @(
+        (New-KbStep -Name 'SSH key' -Phase cluster -Check { $k = (Get-KbPaths).SshKey; if ((Test-Path -LiteralPath $k) -and (Test-Path -LiteralPath "$k.pub")) { 'done' } else { 'todo' } } -Do { $null = New-KbSshKey })
+        (New-KbStep -Name "Key on $h" -Phase cluster -Check { Test-KbPxKey } -Do { Add-KbPxKey })
+        (New-KbStep -Name "Preflight $h" -Phase cluster -Check { Test-KbPxPreflight } -Do { })
+        (New-KbStep -Name 'Snippets on local' -Phase cluster -Check { Test-KbPxSnippets } -Do { Add-KbPxSnippets })
+        (New-KbStep -Name "Ubuntu image on $h" -Phase cluster -Check { Test-KbPxImage } -Do { Save-KbPxImage })
+        (New-KbStep -Name 'kubectl' -Phase cluster -Check { if (Test-KbPinnedFile -Path (Get-KbPxFiles).Kubectl -Pin (Get-KbPins).kubectl) { 'done' } else { 'todo' } } -Do { $null = Save-KbDownload -Pin (Get-KbPins).kubectl -Name 'kubectl.exe' -Directory (Get-KbPaths).Bin })
+        (New-KbStep -Name 'K3s token' -Phase cluster -Check { if (Get-KbSecret (Get-KbPxFiles).TokenName) { 'done' } else { 'todo' } } -Do { New-KbHvToken -Name (Get-KbPxFiles).TokenName })
+        (New-KbStep -Name "VM $($c.Name)" -Phase cluster -Check { Test-KbPxVm } -Do { New-KbPxVm })
+        (New-KbStep -Name 'VM running' -Phase cluster -Check { Test-KbPxRunning } -Do { $null = Invoke-KbPx -Command "qm start $((Get-KbPxRecord).VmId)" })
+        (New-KbStep -Name 'Address' -Phase cluster -Check { Test-KbPxAddressStep } -Do { Set-KbPxAddress })
+        (New-KbStep -Name 'K3s Ready' -Phase cluster -Check { $r = Get-KbPxRecord; if ($r -and $r.Ready) { 'done' } else { 'todo' } } -Do { Wait-KbPxCluster })
+        (New-KbStep -Name 'Kubeconfig' -Phase cluster -Check { Test-KbPxKubeconfig } -Do { Save-KbPxKubeconfig })
+        (New-KbStep -Name 'PATH and KUBECONFIG' -Phase cluster -Check { Test-KbPxUserEnv } -Do { $null = Add-KbUserPath -Dir (Get-KbPaths).Bin; $null = Set-KbUserKubeconfig })
+    )
+}
+
+# ---- -Remove: the VM this host's record names, kept or throwaway, only after the host shows
+# its tag, name, RunId and range all match; then its snippets, and on the PC its known_hosts line, kubeconfig, token,
+# MCP entries and the record. The host record stays. Returns the exit code.
+function Remove-KbPxRun([hashtable]$Config) {
+    $c = Set-KbPxConfig $Config ''
+    $f = Get-KbPxFiles
+    $rec = Get-KbPxRecord
+    if (-not $rec) { Write-KbLine ok "proxmox: nothing to remove (no run record for $($c.Name) on $($c.ProxmoxHost))"; return 0 }
+    if ($rec.VmId) {
+        $vmid = [int]$rec.VmId
+        $r = @(Get-KbPxResources | Where-Object { [int]$_.vmid -eq $vmid })
+        if ($r.Count) {
+            $why = Test-KbPxOwned (Get-KbPxVmConfig $r[0].node $vmid) $rec $vmid
+            if ($why) { Write-KbLine fail "$why; nothing was removed"; return 1 }
+            if ((Get-KbPxStatus $vmid) -ne 'stopped') { $null = Invoke-KbPx -Command "qm stop $vmid" -TimeoutSec 300 }
+            $null = Invoke-KbPx -Command "qm destroy $vmid --purge" -TimeoutSec 600
+            Write-KbLine ok "VM $($rec.VmName) ($vmid) removed from $($c.ProxmoxHost)"
+        } else { Write-KbLine info "VM $($rec.VmName) ($vmid) is already gone from $($c.ProxmoxHost)" }
+        $s = Get-KbPxSnippets $vmid
+        $null = Invoke-KbPx -Command "rm -f '$($s.user)' '$($s.network)' '$($s.meta)'"
+        Write-KbLine ok "its snippets removed"
+        Remove-KbKnownHost -HostName $f.Alias
+    }
+    if (Test-Path -LiteralPath $f.Kubeconfig) { Remove-Item -LiteralPath $f.Kubeconfig -Force }
+    $cur = [string](Get-KbUserEnv -Name 'KUBECONFIG')
+    if ($cur) {
+        $keep = @($cur -split ';' | Where-Object { $_ -and $_ -ne $f.Kubeconfig })
+        if (($keep -join ';') -ne $cur) { Set-KbUserEnv -Name 'KUBECONFIG' -Value ($keep -join ';') }
+    }
+    Invoke-KbCredDelete -Target $f.TokenName
+    Remove-KbMcp -Target $f.Slot -Kubeconfig $f.Kubeconfig
+    Remove-Item -LiteralPath (Get-KbRunRecordPath 'proxmox' $c.ProxmoxHost $c.Name) -Force
+    Write-KbLine ok "proxmox: removed what this install made for $($c.Name); the host changes stay (-Uninstall reverts them)"
+    return 0
+}
+
+# ---- -Uninstall: refused while any VM record for the host remains. Otherwise snippets
+# comes out of local's content (only if this install added it), then the exact key line, then the record.
+function Uninstall-KbPxHostChanges([hashtable]$Config) {
+    $c = Set-KbPxConfig $Config ''
+    $h = $c.ProxmoxHost
+    $vms = @(Get-KbPxVmRecords | Where-Object { $_.Host -eq $h })
+    if ($vms.Count) {
+        $names = ($vms | ForEach-Object { $_.VmName }) -join ', '
+        Write-KbLine fail "$h still has VMs this install made ($names): run -Remove for each first; nothing was changed"
+        return 1
+    }
+    $rec = Get-KbPxHostRecord
+    if (-not $rec) { Write-KbLine ok "proxmox: nothing to uninstall on $h (no host record)"; return 0 }
+    $snip = @($rec.HostChanges | Where-Object { $_.Kind -eq 'snippets' })
+    if ($snip.Count) {
+        $have = @(([string](Get-KbPxLocal).content -split ',') | Where-Object { $_ })
+        if ($have -contains 'snippets') {
+            $null = Invoke-KbPx -Command "pvesm set local --content $(@($have | Where-Object { $_ -ne 'snippets' }) -join ',')"
+            Write-KbLine ok "snippets taken out of storage local's content on $h"
+        }
+    }
+    foreach ($k in @($rec.HostChanges | Where-Object { $_.Kind -eq 'authorized_keys' })) {
+        Assert-KbPlainValue 'the recorded key line' $k.Line
+        $sh = @(
+            'set -eu'
+            'f=/root/.ssh/authorized_keys'
+            '[ -f "$f" ] || exit 0'
+            't=$(mktemp)'
+            "grep -vxF -- '$($k.Line)' `"`$f`" > `"`$t`" || true"
+            'cat "$t" > "$f"'
+            'rm -f "$t"'
+        ) -join "`n"
+        $null = Invoke-KbPx -Command 'sh -s' -InputText ($sh + "`n")
+        Write-KbLine ok "this PC's key ($($k.Fingerprint)) taken out of root@${h}'s authorized_keys"
+    }
+    Remove-KbKnownHost -HostName $h
+    Remove-Item -LiteralPath (Get-KbRunRecordPath 'proxmox' $h '.host') -Force
+    Write-KbLine ok "proxmox: $h is back as it was before this install"
+    return 0
+}
+
+# The cluster steps, then the MCP phase on this slot's kubeconfig.
+$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
+$script:KbRemovers['proxmox'] = { param($Config) Remove-KbPxRun $Config }
+$script:KbUninstallers['proxmox'] = { param($Config) Uninstall-KbPxHostChanges $Config }
+
+# ---- src/30-Mcp.ps1 ----
+# The Kubernetes MCP server and the two Claude clients. Every step is phase mcp:
+# it runs once the cluster is Ready, and its pending or unknown counts as a failure but never undoes the cluster.
+# - The pinned kubernetes-mcp-server v0.1.3 takes no runtime flags, only TOML: a file per
+#   target, k8s-<target>.toml, names that target's kubeconfig and turns multi-cluster off. Both clients run
+#   "<exe> --config <that file>".
+# - Claude Code: claude from PATH, else %USERPROFILE%\.local\bin (question 3). Its entry is read from .claude.json and
+#   written only by "claude mcp add --scope user"; a different entry is reported, never replaced.
+# - Claude Desktop: every config folder found (none at all is skipped). A dated backup before each
+#   write; an unreadable or invalid file, or keys that differ only in case, is left untouched.
+# - JSON is read with .NET's JavaScriptSerializer, never ConvertFrom-Json: its dictionaries are case-sensitive, so
+#   a case-only duplicate is seen and reported instead of failing the parse.
+
+# ---- JSON
+function Initialize-KbJson {
+    if (-not ('System.Web.Script.Serialization.JavaScriptSerializer' -as [type])) { Add-Type -AssemblyName System.Web.Extensions }
+}
+
+# Objects come back as Dictionary[string,object], arrays as object[]. Throws on invalid JSON.
+function ConvertFrom-KbJson([string]$Text) {
+    Initialize-KbJson
+    $js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $js.MaxJsonLength = [int]::MaxValue
+    $js.RecursionLimit = 1000
+    return , $js.DeserializeObject($Text)
+}
+
+function ConvertTo-KbJsonString([string]$s) {
+    $sb = New-Object Text.StringBuilder
+    [void]$sb.Append('"')
+    foreach ($ch in $s.ToCharArray()) {
+        switch ($ch) {
+            '"' { [void]$sb.Append('\"') }
+            '\' { [void]$sb.Append('\\') }
+            "`n" { [void]$sb.Append('\n') }
+            "`r" { [void]$sb.Append('\r') }
+            "`t" { [void]$sb.Append('\t') }
+            default {
+                if ([int]$ch -lt 0x20) { [void]$sb.Append(('\u{0:x4}' -f [int]$ch)) } else { [void]$sb.Append($ch) }
+            }
+        }
+    }
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+# JSON text, two-space indented (or one line with -Compress). Dictionaries keep their key order.
+function ConvertTo-KbJson($Value, [switch]$Compress, [int]$Indent = 0) {
+    $nl = if ($Compress) { '' } else { "`n" }
+    $pad = if ($Compress) { '' } else { '  ' * ($Indent + 1) }
+    $end = if ($Compress) { '' } else { '  ' * $Indent }
+    $sep = if ($Compress) { ':' } else { ': ' }
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [bool]) { return $(if ($Value) { 'true' } else { 'false' }) }
+    if ($Value -is [string] -or $Value -is [char]) { return (ConvertTo-KbJsonString ([string]$Value)) }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal] -or $Value -is [single]) {
+        return ([IFormattable]$Value).ToString($null, [Globalization.CultureInfo]::InvariantCulture)
+    }
+    if ($Value -is [Collections.IDictionary]) {
+        if ($Value.Count -eq 0) { return '{}' }
+        $parts = foreach ($k in @($Value.Keys)) { $pad + (ConvertTo-KbJsonString ([string]$k)) + $sep + (ConvertTo-KbJson $Value[$k] -Compress:$Compress -Indent ($Indent + 1)) }
+        return '{' + $nl + (@($parts) -join (',' + $nl)) + $nl + $end + '}'
+    }
+    if ($Value -is [Collections.IEnumerable]) {
+        $items = @($Value)
+        if ($items.Count -eq 0) { return '[]' }
+        $parts = foreach ($i in $items) { $pad + (ConvertTo-KbJson $i -Compress:$Compress -Indent ($Indent + 1)) }
+        return '[' + $nl + (@($parts) -join (',' + $nl)) + $nl + $end + ']'
+    }
+    return (ConvertTo-KbJsonString ([string]$Value))
+}
+
+# The first key, anywhere in the document, that has a twin differing only in case; $null when there's none.
+function Find-KbCaseDuplicateKey($Value) {
+    if ($Value -is [Collections.IDictionary]) {
+        $seen = @{}
+        foreach ($k in @($Value.Keys)) {
+            $low = ([string]$k).ToLowerInvariant()
+            if ($seen.ContainsKey($low)) { return [string]$k }
+            $seen[$low] = $true
+            $d = Find-KbCaseDuplicateKey $Value[$k]
+            if ($d) { return $d }
+        }
+    } elseif ($Value -is [Collections.IEnumerable] -and $Value -isnot [string]) {
+        foreach ($i in @($Value)) { $d = Find-KbCaseDuplicateKey $i; if ($d) { return $d } }
+    }
+    return $null
+}
+
+# A JSON file as @{ State = 'missing'|'ok'|'bad'; Data; Reason }. Nothing is written.
+function Read-KbJsonFile([string]$Path, [switch]$CheckCase) {
+    if (-not (Test-Path -LiteralPath $Path)) { return @{ State = 'missing'; Data = $null; Reason = '' } }
+    try { $text = [IO.File]::ReadAllText($Path) } catch {
+        return @{ State = 'bad'; Data = $null; Reason = "$Path could not be read ($($_.Exception.Message)); nothing was written" }
+    }
+    if (-not $text.Trim()) { return @{ State = 'ok'; Data = (New-Object 'System.Collections.Generic.Dictionary[string,object]'); Reason = '' } }
+    try { $data = ConvertFrom-KbJson $text } catch {
+        return @{ State = 'bad'; Data = $null; Reason = "$Path is not valid JSON; it was left untouched" }
+    }
+    if ($data -isnot [Collections.IDictionary]) { return @{ State = 'bad'; Data = $null; Reason = "$Path is not a JSON object; it was left untouched" } }
+    if ($CheckCase) {
+        $dup = Find-KbCaseDuplicateKey $data
+        if ($dup) { return @{ State = 'bad'; Data = $null; Reason = "$Path has keys that differ only in case ($dup); it was left untouched" } }
+    }
+    return @{ State = 'ok'; Data = $data; Reason = '' }
+}
+
+# UTF-8 without a BOM, through a temporary file, so a failed write never leaves half a config.
+function Write-KbTextFile([string]$Path, [string]$Text) {
+    $dir = Split-Path -Parent $Path
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    $tmp = "$Path.kit-tmp"
+    [IO.File]::WriteAllText($tmp, $Text, (New-Object Text.UTF8Encoding $false))
+    if (Test-Path -LiteralPath $Path) { [IO.File]::Copy($tmp, $Path, $true); Remove-Item -LiteralPath $tmp -Force }
+    else { Move-Item -LiteralPath $tmp -Destination $Path }
+}
+
+# ---- Files and the entry both clients get
+function Get-KbMcpFiles([string]$Target, [string]$Kubeconfig) {
+    $p = Get-KbPaths
+    $name = "k8s-$Target"
+    $exe = Join-Path $p.Bin 'kubernetes-mcp-server.exe'
+    $toml = Join-Path $p.Root "mcp\$name.toml"
+    return @{ Name = $name; Exe = $exe; Toml = $toml; Kubeconfig = $Kubeconfig; Args = @('--config', $toml) }
+}
+
+function Get-KbMcpTomlText([string]$Kubeconfig) {
+    $esc = $Kubeconfig.Replace('\', '\\').Replace('"', '\"')
+    return (@(
+        '# Written by kit-bootstrap. kubernetes-mcp-server v0.1.3 reads its settings only from TOML:'
+        '# this target''s kubeconfig and nothing else (multi-cluster off). A rerun rewrites it when it differs.'
+        "kubeconfig = `"$esc`""
+        'cluster_provider_strategy = "disabled"'
+    ) -join "`n") + "`n"
+}
+
+# Same command (paths compared case-insensitively) and the same arguments in order.
+function Test-KbSameEntry($Entry, [hashtable]$Files) {
+    if ($Entry -isnot [Collections.IDictionary]) { return $false }
+    if (-not ([string]$Entry['command'] -ieq $Files.Exe)) { return $false }
+    $have = @($Entry['args'] | ForEach-Object { [string]$_ })
+    if ($have.Count -ne $Files.Args.Count) { return $false }
+    for ($i = 0; $i -lt $have.Count; $i++) { if ($have[$i] -ne $Files.Args[$i]) { return $false } }
+    return $true
+}
+
+# The entry named $Name in a mcpServers dictionary: @{ State = 'absent'|'same'|'different'|'case'; Key; Command }.
+function Get-KbEntryState($Servers, [hashtable]$Files) {
+    if ($null -eq $Servers) { return @{ State = 'absent' } }
+    if ($Servers.ContainsKey($Files.Name)) {
+        $e = $Servers[$Files.Name]
+        if (Test-KbSameEntry $e $Files) { return @{ State = 'same' } }
+        $cmd = if ($e -is [Collections.IDictionary]) { [string]$e['command'] } else { '?' }
+        return @{ State = 'different'; Command = $cmd }
+    }
+    $twin = @($Servers.Keys | Where-Object { [string]$_ -ieq $Files.Name })
+    if ($twin.Count) { return @{ State = 'case'; Key = [string]$twin[0] } }
+    return @{ State = 'absent' }
+}
+
+function New-KbPending([string]$Reason) { return @{ State = 'pending'; Reason = $Reason } }
+
+# ---- Claude Code
+function Get-KbClaudeOnPath {
+    $c = @(Get-Command -Name 'claude' -CommandType Application -ErrorAction SilentlyContinue | Where-Object { $_.Source -like '*.exe' })
+    if ($c.Count) { return [string]$c[0].Source }
+    return $null
+}
+
+# claude.exe from PATH, else the native installer's %USERPROFILE%\.local\bin; $null when it's in neither.
+function Find-KbClaude {
+    $p = Get-KbClaudeOnPath
+    if ($p) { return $p }
+    $local = Join-Path $env:USERPROFILE '.local\bin\claude.exe'
+    if (Test-Path -LiteralPath $local) { return $local }
+    return $null
+}
+
+function Invoke-KbClaude([string[]]$ArgumentList) {
+    $exe = Find-KbClaude
+    if (-not $exe) { throw 'Claude Code (claude.exe) was not found' }
+    return (Invoke-KbProcess -FilePath $exe -ArgumentList $ArgumentList -TimeoutSec 180)
+}
+
+function Get-KbClaudeCodeConfigPath {
+    if ($env:CLAUDE_CONFIG_DIR) { return (Join-Path $env:CLAUDE_CONFIG_DIR '.claude.json') }
+    return (Join-Path $env:USERPROFILE '.claude.json')
+}
+
+function Get-KbClaudeAddLine([hashtable]$Files) {
+    return "claude mcp add --scope user $($Files.Name) -- `"$($Files.Exe)`" --config `"$($Files.Toml)`""
+}
+
+# The user-scope entry: @{ State = 'absent'|'same'|'different'|'case'|'bad'; ... }.
+function Get-KbClaudeCodeEntry([hashtable]$Files) {
+    $path = Get-KbClaudeCodeConfigPath
+    $j = Read-KbJsonFile -Path $path
+    if ($j.State -eq 'missing') { return @{ State = 'absent' } }
+    if ($j.State -eq 'bad') { return @{ State = 'bad'; Reason = $j.Reason } }
+    $servers = if ($j.Data.ContainsKey('mcpServers')) { $j.Data['mcpServers'] } else { $null }
+    if ($null -ne $servers -and $servers -isnot [Collections.IDictionary]) { return @{ State = 'bad'; Reason = "$path has an mcpServers that is not an object" } }
+    return (Get-KbEntryState $servers $Files)
+}
+
+function Test-KbClaudeCode([hashtable]$Files) {
+    if (-not (Find-KbClaude)) {
+        return (New-KbPending "Claude Code isn't on PATH or in %USERPROFILE%\.local\bin. Install it, then run: $(Get-KbClaudeAddLine $Files)")
+    }
+    $e = Get-KbClaudeCodeEntry $Files
+    switch ($e.State) {
+        'absent' { return 'todo' }
+        'bad' { return (New-KbPending $e.Reason) }
+        'case' { return (New-KbPending "Claude Code has $($e.Key), which differs from $($Files.Name) only in case; nothing was added") }
+        'different' { return (New-KbPending "$($Files.Name) in Claude Code runs $($e.Command), not this install's server; it was left as it is. To use this one: claude mcp remove $($Files.Name) -s user, then run the bootstrap again") }
+    }
+    $r = Invoke-KbClaude @('mcp', 'get', $Files.Name)
+    $status = @(([string]$r.Out) -split "`r?`n" | Where-Object { $_ -match '^\s*Status:' } | ForEach-Object { $_.Trim() })
+    if ($r.Exit -eq 0 -and $status.Count -and $status[0] -match '\bConnected\b' -and $status[0] -notmatch '(?i)fail') { return 'done' }
+    $why = if ($status.Count) { $status[0] } else { "exit $($r.Exit) $(([string]$r.Err).Trim())" }
+    return (New-KbPending "claude mcp get $($Files.Name): $(Hide-KbSecret $why)")
+}
+
+function Add-KbClaudeCode([hashtable]$Files) {
+    $r = Invoke-KbClaude (@('mcp', 'add', '--scope', 'user', $Files.Name, '--', $Files.Exe) + $Files.Args)
+    if ($r.Exit -ne 0) { throw "claude mcp add failed (exit $($r.Exit)): $(Hide-KbSecret (([string]$r.Err) + ([string]$r.Out)).Trim())" }
+}
+
+# ---- Claude Desktop
+# Its config folders: classic %APPDATA%\Claude, the MSIX package's virtualized LocalCache\Roaming\Claude, and the
+# current MSIX build's %LOCALAPPDATA%\Claude-Data\claude_<package id>. A folder holding a .user-data-left.* marker
+# has had its data moved and is not read by Desktop, so it's skipped. One config file per folder found.
+function Get-KbDesktopConfigPaths {
+    $dirs = New-Object System.Collections.Generic.List[string]
+    if ($env:APPDATA) { $dirs.Add((Join-Path $env:APPDATA 'Claude')) }
+    if ($env:LOCALAPPDATA) {
+        $pk = Join-Path $env:LOCALAPPDATA 'Packages'
+        if (Test-Path -LiteralPath $pk) {
+            foreach ($d in @(Get-ChildItem -LiteralPath $pk -Directory -Filter 'Claude_*' -ErrorAction SilentlyContinue)) { $dirs.Add((Join-Path $d.FullName 'LocalCache\Roaming\Claude')) }
+        }
+        $data = Join-Path $env:LOCALAPPDATA 'Claude-Data'
+        if (Test-Path -LiteralPath $data) {
+            foreach ($d in @(Get-ChildItem -LiteralPath $data -Directory -Filter 'claude_*' -ErrorAction SilentlyContinue)) { $dirs.Add($d.FullName) }
+        }
+    }
+    $out = foreach ($d in $dirs) {
+        if (-not (Test-Path -LiteralPath $d -PathType Container)) { continue }
+        if (@(Get-ChildItem -LiteralPath $d -Force -File -Filter '.user-data-left.*' -ErrorAction SilentlyContinue).Count) { continue }
+        Join-Path $d 'claude_desktop_config.json'
+    }
+    return @($out)
+}
+
+function Get-KbClaudeProcessPaths { return @(Get-Process -Name 'claude' -ErrorAction SilentlyContinue | ForEach-Object { [string]$_.Path }) }
+
+# Desktop, not Claude Code (both are claude.exe): the packaged app or the classic install's folder.
+function Test-KbDesktopRunning {
+    return [bool](@(Get-KbClaudeProcessPaths | Where-Object { $_ -match '\\WindowsApps\\Claude_|\\AnthropicClaude\\' }).Count)
+}
+
+function Get-KbDesktopLogPaths([string]$ConfigPath, [string]$Name) {
+    $leaf = "mcp-server-$Name.log"
+    $paths = @(Join-Path (Join-Path (Split-Path -Parent $ConfigPath) 'logs') $leaf)
+    if ($env:LOCALAPPDATA) { $paths += (Join-Path $env:LOCALAPPDATA "Claude\Logs\$leaf") }
+    return $paths
+}
+
+# Desktop has loaded the server since the config last changed: a log line stamped after that change shows a
+# tools/list reply, either as JSON with "tools":[ or as a server message whose id= answers a tools/list request.
+function Test-KbDesktopLoaded([string]$ConfigPath, [string]$Name) {
+    $since = (Get-Item -LiteralPath $ConfigPath).LastWriteTimeUtc
+    foreach ($log in (Get-KbDesktopLogPaths $ConfigPath $Name)) {
+        if (-not (Test-Path -LiteralPath $log)) { continue }
+        $ids = @{}
+        # Desktop keeps the log open for writing; ReadAllLines refuses such a file, so share it.
+        try {
+            $fs = New-Object IO.FileStream($log, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+            try { $sr = New-Object IO.StreamReader($fs); $lines = @($sr.ReadToEnd() -split "`r?`n") } finally { $fs.Dispose() }
+        } catch { continue }
+        foreach ($l in $lines) {
+            if ($l -notmatch '^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z)') { continue }
+            $t = [DateTime]::Parse($Matches[1], [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal -bor [Globalization.DateTimeStyles]::AssumeUniversal)
+            if ($t -lt $since) { continue }
+            if ($l -match '"tools"\s*:\s*\[') { return $true }
+            if ($l -match 'method="tools/list"\s+id=(\S+)') { $ids[$Matches[1]] = $true; continue }
+            if ($l -match 'Message from server.*\bid=(\S+)' -and $ids.ContainsKey($Matches[1])) { return $true }
+        }
+    }
+    return $false
+}
+
+# One config's state: @{ State = 'todo'|'done'|'pending'; Reason; Data }.
+function Get-KbDesktopState([string]$Path, [hashtable]$Files) {
+    $j = Read-KbJsonFile -Path $Path -CheckCase
+    if ($j.State -eq 'missing') { return @{ State = 'todo'; Data = $null } }
+    if ($j.State -eq 'bad') { return @{ State = 'pending'; Reason = $j.Reason } }
+    $servers = if ($j.Data.ContainsKey('mcpServers')) { $j.Data['mcpServers'] } else { $null }
+    if ($null -ne $servers -and $servers -isnot [Collections.IDictionary]) { return @{ State = 'pending'; Reason = "$Path has an mcpServers that is not an object; it was left untouched" } }
+    $e = Get-KbEntryState $servers $Files
+    switch ($e.State) {
+        'absent' { return @{ State = 'todo'; Data = $j.Data } }
+        'case' { return @{ State = 'pending'; Reason = "$Path has $($e.Key), which differs from $($Files.Name) only in case; it was left untouched" } }
+        'different' { return @{ State = 'pending'; Reason = "$($Files.Name) in $Path runs $($e.Command), not this install's server; it was left as it is" } }
+    }
+    if (Test-KbDesktopLoaded $Path $Files.Name) { return @{ State = 'done' } }
+    return @{ State = 'pending'; Reason = "restart Claude Desktop to load $($Files.Name) ($Path)" }
+}
+
+function Test-KbDesktop([hashtable]$Files) {
+    $paths = @(Get-KbDesktopConfigPaths)
+    if (-not $paths.Count) { return @{ State = 'skipped'; Reason = 'not installed, skipped' } }
+    $states = @(foreach ($p in $paths) { Get-KbDesktopState $p $Files })
+    $pending = @($states | Where-Object { $_.State -eq 'pending' } | ForEach-Object { $_.Reason })
+    if ($pending.Count) { return (New-KbPending ($pending -join '; ')) }
+    if (@($states | Where-Object { $_.State -eq 'todo' }).Count) { return 'todo' }
+    return 'done'
+}
+
+function Save-KbDesktopBackup([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    $bak = "$Path.$([DateTime]::Now.ToString('yyyyMMdd-HHmmss')).bak"
+    Copy-Item -LiteralPath $Path -Destination $bak -Force
+}
+
+function Set-KbDesktop([hashtable]$Files) {
+    foreach ($p in @(Get-KbDesktopConfigPaths)) {
+        $s = Get-KbDesktopState $p $Files
+        if ($s.State -ne 'todo') { continue }
+        $doc = if ($null -ne $s.Data) { $s.Data } else { New-Object 'System.Collections.Generic.Dictionary[string,object]' }
+        if (-not $doc.ContainsKey('mcpServers')) { $doc['mcpServers'] = New-Object 'System.Collections.Generic.Dictionary[string,object]' }
+        $doc['mcpServers'][$Files.Name] = [ordered]@{ command = $Files.Exe; args = @($Files.Args) }
+        Save-KbDesktopBackup $p
+        Write-KbTextFile -Path $p -Text ((ConvertTo-KbJson $doc) + "`n")
+        Write-KbLine info "$($Files.Name) added to $p"
+    }
+    if (Test-KbDesktopRunning) { Write-KbLine warn "Claude Desktop is running: restart it to load $($Files.Name). The bootstrap never restarts it." }
+}
+
+# ---- The pod check over stdio
+function Get-KbKubeSystemPods([string]$Kubeconfig) {
+    $r = Invoke-KbProcess -FilePath (Join-Path (Get-KbPaths).Bin 'kubectl.exe') -ArgumentList @('--kubeconfig', $Kubeconfig, 'get', 'pods', '-n', 'kube-system', '-o', 'name', '--request-timeout=20s') -TimeoutSec 60
+    if ($r.Exit -ne 0) { throw "kubectl get pods -n kube-system failed: $(Hide-KbSecret ([string]$r.Err).Trim())" }
+    return @(([string]$r.Out) -split "`r?`n" | Where-Object { $_ } | ForEach-Object { ($_ -replace '^pod/', '').Trim() })
+}
+
+# The kubeconfig's keys, certificates and tokens are scrubbed from anything the server says.
+function Register-KbKubeconfigSecrets([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return }
+    foreach ($l in [IO.File]::ReadAllLines($Path)) {
+        if ($l -match '^\s*(client-key-data|client-certificate-data|token|password):\s*(\S+)') { Register-KbSecret $Matches[2] }
+    }
+}
+
+# Starts the server with its TOML, then initialize, tools/list and pods_list_in_namespace on kube-system.
+# Ok only when the reply names at least one pod that kubectl, with the same kubeconfig, lists in kube-system:
+# that proves the server reached this kubeconfig's own cluster. -ArgumentList replaces "--config <file>" (tests).
+function Test-KbMcp {
+    param([Parameter(Mandatory)][string]$Exe, [Parameter(Mandatory)][string]$Kubeconfig, [string]$ConfigPath, [string[]]$ArgumentList, [int]$TimeoutSec = 60)
+    if (-not $ArgumentList) { $ArgumentList = @('--config', $ConfigPath) }
+    Register-KbKubeconfigSecrets $Kubeconfig
+    $res = @{ Ok = $false; Tools = @(); Pods = @(); Reason = '' }
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = Join-KbCommandLine @($ArgumentList)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+    $psi.StandardErrorEncoding = New-Object Text.UTF8Encoding $false
+    try { $p = Start-KbStdioProcess $psi } catch { $res.Reason = "the MCP server would not start: $(Hide-KbSecret $_.Exception.Message)"; return $res }
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $in = New-Object IO.StreamWriter($p.StandardInput.BaseStream, (New-Object Text.UTF8Encoding $false))
+    $in.AutoFlush = $true
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    $exited = {
+        try { $null = $p.WaitForExit(3000) } catch { }
+        $code = try { $p.ExitCode } catch { '?' }
+        $err = if ($errTask.Wait(2000)) { [string]$errTask.Result } else { '' }
+        $tail = @($err -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -Last 5) -join ' / '
+        $why = if ($tail) { ": $tail" } else { '' }
+        "the MCP server exited early (exit $code)$why"
+    }
+    $send = { param($obj) $in.WriteLine((ConvertTo-KbJson $obj -Compress)) }
+    $reply = {
+        param([int]$Id)
+        while ($true) {
+            $left = [int]($deadline - [DateTime]::UtcNow).TotalMilliseconds
+            if ($left -le 0) { throw 'kb-timeout' }
+            $t = $p.StandardOutput.ReadLineAsync()
+            if (-not $t.Wait($left)) { throw 'kb-timeout' }
+            $line = $t.Result
+            if ($null -eq $line) { throw 'kb-exited' }
+            if (-not $line.Trim()) { continue }
+            try { $m = ConvertFrom-KbJson $line } catch { continue }
+            if ($m -is [Collections.IDictionary] -and $m.ContainsKey('id') -and "$($m['id'])" -eq "$Id") {
+                if ($m.ContainsKey('error')) { throw ('kb-error ' + [string]$m['error']['message']) }
+                return $m['result']
+            }
+        }
+    }
+    try {
+        & $send ([ordered]@{ jsonrpc = '2.0'; id = 1; method = 'initialize'; params = [ordered]@{ protocolVersion = '2025-06-18'; capabilities = @{}; clientInfo = [ordered]@{ name = 'kit-bootstrap'; version = '1' } } })
+        $null = & $reply 1
+        & $send ([ordered]@{ jsonrpc = '2.0'; method = 'notifications/initialized' })
+        & $send ([ordered]@{ jsonrpc = '2.0'; id = 2; method = 'tools/list'; params = @{} })
+        $tl = & $reply 2
+        $res.Tools = @($tl['tools'] | ForEach-Object { [string]$_['name'] })
+        if ($res.Tools -notcontains 'pods_list_in_namespace') { $res.Reason = "the MCP server lists no pods_list_in_namespace tool (it has $($res.Tools.Count) tools)"; return $res }
+        & $send ([ordered]@{ jsonrpc = '2.0'; id = 3; method = 'tools/call'; params = [ordered]@{ name = 'pods_list_in_namespace'; arguments = [ordered]@{ namespace = 'kube-system' } } })
+        $call = & $reply 3
+        $text = (@($call['content'] | Where-Object { $_ -is [Collections.IDictionary] -and $_['type'] -eq 'text' } | ForEach-Object { [string]$_['text'] }) -join "`n")
+        if ($call.ContainsKey('isError') -and $call['isError']) { $res.Reason = "pods_list_in_namespace failed: $(Hide-KbSecret $text)"; return $res }
+        $known = @(Get-KbKubeSystemPods $Kubeconfig)
+        $res.Pods = @($known | Where-Object { $text -match ('(?<![\w.-])' + [regex]::Escape($_) + '(?![\w.-])') })
+        if ($res.Pods.Count) { $res.Ok = $true }
+        else { $res.Reason = "the MCP server's kube-system pod list has none of the $($known.Count) pods kubectl lists there with $Kubeconfig" }
+    } catch {
+        $msg = [string]$_.Exception.Message
+        $res.Reason = if ($msg -eq 'kb-exited' -or $p.HasExited) { & $exited }
+        elseif ($msg -eq 'kb-timeout') { "the MCP server did not answer in $TimeoutSec seconds" }
+        elseif ($msg -like 'kb-error *') { "the MCP server answered with an error: $($msg.Substring(9))" }
+        else { $msg }
+        $res.Reason = Hide-KbSecret $res.Reason
+    } finally {
+        try { $in.Close() } catch { }
+        try { if (-not $p.WaitForExit(5000)) { $p.Kill() } } catch { }
+        $p.Dispose()
+    }
+    return $res
+}
+
+function Test-KbMcpPods([hashtable]$Files) {
+    if (-not (Test-Path -LiteralPath $Files.Exe) -or -not (Test-Path -LiteralPath $Files.Toml)) { return (New-KbPending 'the MCP server or its TOML file is not in place yet') }
+    $r = Test-KbMcp -Exe $Files.Exe -Kubeconfig $Files.Kubeconfig -ConfigPath $Files.Toml
+    if ($r.Ok) { return 'done' }
+    return (New-KbPending $r.Reason)
+}
+
+# ---- The steps
+# One target per run, so the steps read its files from $script:KbMcp (no closures: a closure's scriptblock
+# can't see the built file's script-scope functions).
+function Test-KbMcpBinary {
+    $f = $script:KbMcp
+    $pin = (Get-KbPins).'kubernetes-mcp-server'
+    if ((Test-Path -LiteralPath $f.Exe) -and (Get-KbSha256 $f.Exe) -eq ([string]$pin.Sha256).ToLowerInvariant()) { return 'done' }
+    return 'todo'
+}
+
+function Test-KbMcpToml {
+    $f = $script:KbMcp
+    if ((Test-Path -LiteralPath $f.Toml) -and [IO.File]::ReadAllText($f.Toml) -eq (Get-KbMcpTomlText $f.Kubeconfig)) { return 'done' }
+    return 'todo'
+}
+
+function Get-KbMcpSteps([hashtable]$Config, [string]$Target, [string]$Kubeconfig) {
+    $script:KbMcp = Get-KbMcpFiles -Target $Target -Kubeconfig $Kubeconfig
+    $n = $script:KbMcp.Name
+    return @(
+        (New-KbStep -Name 'MCP server' -Phase mcp -Check { Test-KbMcpBinary } -Do { $null = Save-KbDownload -Pin (Get-KbPins).'kubernetes-mcp-server' -Name 'kubernetes-mcp-server.exe' -Directory (Get-KbPaths).Bin })
+        (New-KbStep -Name "MCP config $n.toml" -Phase mcp -Check { Test-KbMcpToml } -Do { Write-KbTextFile -Path $script:KbMcp.Toml -Text (Get-KbMcpTomlText $script:KbMcp.Kubeconfig) })
+        (New-KbStep -Name 'MCP pod check' -Phase mcp -Check { Test-KbMcpPods $script:KbMcp } -Do { })
+        (New-KbStep -Name "Claude Code $n" -Phase mcp -Check { Test-KbClaudeCode $script:KbMcp } -Do { Add-KbClaudeCode $script:KbMcp })
+        (New-KbStep -Name "Claude Desktop $n" -Phase mcp -Check { Test-KbDesktop $script:KbMcp } -Do { Set-KbDesktop $script:KbMcp })
+    )
+}
+
+# -Remove: the TOML file, and each client's entry only while it still runs this install's command. The binary
+# stays (the bin folder is shared, like kubectl).
+function Remove-KbMcp([string]$Target, [string]$Kubeconfig) {
+    $f = Get-KbMcpFiles -Target $Target -Kubeconfig $Kubeconfig
+    if (Test-Path -LiteralPath $f.Toml) { Remove-Item -LiteralPath $f.Toml -Force; Write-KbLine ok "$($f.Toml) removed" }
+    if (Find-KbClaude) {
+        $e = Get-KbClaudeCodeEntry $f
+        if ($e.State -eq 'same') {
+            $r = Invoke-KbClaude @('mcp', 'remove', $f.Name, '-s', 'user')
+            if ($r.Exit -eq 0) { Write-KbLine ok "$($f.Name) removed from Claude Code" } else { Write-KbLine warn "claude mcp remove $($f.Name) failed (exit $($r.Exit)); remove it by hand" }
+        } elseif ($e.State -eq 'different') { Write-KbLine info "$($f.Name) in Claude Code runs another command; left as it is" }
+    }
+    foreach ($p in @(Get-KbDesktopConfigPaths)) {
+        $j = Read-KbJsonFile -Path $p -CheckCase
+        if ($j.State -ne 'ok' -or -not $j.Data.ContainsKey('mcpServers') -or $j.Data['mcpServers'] -isnot [Collections.IDictionary]) { continue }
+        $servers = $j.Data['mcpServers']
+        if (-not $servers.ContainsKey($f.Name)) { continue }
+        if (-not (Test-KbSameEntry $servers[$f.Name] $f)) { Write-KbLine info "$($f.Name) in $p runs another command; left as it is"; continue }
+        $null = $servers.Remove($f.Name)
+        Save-KbDesktopBackup $p
+        Write-KbTextFile -Path $p -Text ((ConvertTo-KbJson $j.Data) + "`n")
+        Write-KbLine ok "$($f.Name) removed from $p"
+    }
+}
+
+# ---- src/99-Main.ps1 ----
+# The run, from the script's bound parameters to its exit code. build.ps1 ends
+# the built file with the call; from source, tests call Invoke-KbMain directly. A3 and B1 add their targets to
+# $script:KbTargets; until then a real run of a target with no steps fails, and -WhatIf only says so.
+
+function Read-KbHost([string]$Prompt) { return (Read-Host $Prompt) }
+
+function Invoke-KbMain([hashtable]$Bound = @{}) {
+    try {
+        $script:KbBound = $Bound
+        if (-not $script:KbLogPath) { $script:KbLogPath = (Get-KbPaths).Log }
+        $target = [string]$Bound['Target']
+        $whatIf = [bool]$Bound['WhatIf']
+        $mode = if ($whatIf) { 'WhatIf' } else { 'run' }
+        $rest = @((ConvertTo-KbArgumentList $Bound) | Where-Object { $_ -ne '-WhatIf' })
+        if ($rest.Count -ge 2 -and $rest[0] -eq '-Target') { $rest = @($rest | Select-Object -Skip 2) }
+        $extra = if ($rest.Count) { ' ' + ($rest -join ' ') } else { '' }
+        Write-KbLine info "kit-bootstrap: Target=$target Mode=$mode$extra"
+
+        if (-not $target) { Write-KbLine fail 'Say which target: -Target hyperv or -Target proxmox'; return 1 }
+        if ($target -eq 'proxmox' -and -not $Bound['ProxmoxHost']) { Write-KbLine fail '-Target proxmox needs -ProxmoxHost <name or IP>'; return 1 }
+
+        # Hyper-V needs admin; the Proxmox target runs over SSH as the user. -WhatIf only looks.
+        if ($target -eq 'hyperv' -and -not $whatIf) {
+            if (Invoke-KbElevated (ConvertTo-KbArgumentList $Bound)) { return [int]$script:KbElevatedExit }
+        }
+
+        $over = @{}
+        foreach ($k in 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'ProxmoxIp') { if ($Bound.ContainsKey($k)) { $over[$k] = $Bound[$k] } }
+        $config = Get-KbConfig $over
+        # The Proxmox target's host and -Throwaway ride in the config; Hyper-V ignores them.
+        $config.ProxmoxHost = [string]$Bound['ProxmoxHost']
+        $config.Throwaway = [bool]$Bound['Throwaway']
+
+        # -Uninstall: the target's uninstaller reverts only the host changes its record lists.
+        if ($Bound['Uninstall']) {
+            if ($null -eq $script:KbUninstallers -or -not $script:KbUninstallers.ContainsKey($target)) { Write-KbLine fail "${target}: -Uninstall is for -Target proxmox (it reverts the host changes); nothing was changed"; return 1 }
+            if ($whatIf) { Write-KbLine info "${target}: -Uninstall would revert the host changes this install's host record lists"; return 0 }
+            return [int]@(& $script:KbUninstallers[$target] $config)[-1]
+        }
+
+        # -Remove: the target's remover deletes only what this install's run record names.
+        if ($Bound['Remove']) {
+            if ($null -eq $script:KbRemovers -or -not $script:KbRemovers.ContainsKey($target)) { Write-KbLine fail "${target}: this build can't remove yet; nothing was changed"; return 1 }
+            if ($whatIf) { Write-KbLine info "${target}: -Remove would delete what this install's run record names"; return 0 }
+            return [int]@(& $script:KbRemovers[$target] $config)[-1]
+        }
+
+        $steps = @(Get-KbTargetSteps $target $config)
+        if (-not $steps.Count) {
+            if ($whatIf) { Write-KbLine warn "${target}: this build has no steps for it yet"; return 0 }
+            Write-KbLine fail "${target}: this build has no steps for it yet; nothing was changed"
+            return 1
+        }
+
+        $r = Invoke-KbSteps -Steps $steps -WhatIf:$whatIf
+        if ($r.Restart) {
+            Register-KbResume (ConvertTo-KbArgumentList $Bound)
+            Write-KbLine info 'Windows needs a restart. The bootstrap carries on by itself after you sign in again.'
+            $ans = Read-KbHost 'Restart now? (Y/n)'
+            if ($ans -notmatch '^\s*[nN]') { Restart-Computer -Force }
+            else { Write-KbLine warn 'Not restarted. Restart when you are ready; the run carries on after you sign in.' }
+            return [int]$r.Failed
+        }
+        if ($Bound['Resume'] -and -not $whatIf) { Unregister-KbResume }
+        return [int]$r.Failed
+    } catch {
+        Write-KbLine fail "kit-bootstrap stopped: $(Hide-KbSecret $_.Exception.Message)"
+        return 1
+    }
+}
+
+# ---- the run ----
+$script:KbScriptPath = $PSCommandPath
+$kbBound = @{}
+foreach ($kbKey in $PSBoundParameters.Keys) { $kbBound[$kbKey] = $PSBoundParameters[$kbKey] }
+$kbExit = @(Invoke-KbMain -Bound $kbBound)
+exit ([int]$kbExit[-1])

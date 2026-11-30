@@ -1,0 +1,32 @@
+name: Release bootstrap
+
+# The bootstrap component's release. Each publish pushes a commit and a tag bootstrap-v<n> here with a deploy key,
+# which can't make a Release. On that tag this workflow, with this repo's own token, checks the files against
+# SHA256SUMS, makes or updates the Release, uploads the files, and writes the paste with the uploaded file's hash
+# into infrastructure/bootstrap/README.md on main.
+on:
+  push:
+    tags: ['bootstrap-v*']
+
+concurrency:
+  group: release-bootstrap
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Tests
+        run: bash infrastructure/bootstrap/tests/check-sums.sh
+      - name: Release, upload, hash, README
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/scripts/release.sh "$GITHUB_REF_NAME"
