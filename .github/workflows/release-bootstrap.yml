@@ -4,9 +4,18 @@ name: Release bootstrap
 # which can't make a Release. On that tag this workflow, with this repo's own token, checks the files against
 # SHA256SUMS, makes or updates the Release, uploads the files, and writes the paste with the uploaded file's hash
 # into infrastructure/bootstrap/README.md on main.
+# A tag pushed together with the workflow that handles it starts no run, so a push to main also releases the newest
+# bootstrap tag (a no-op when it's done), and a run by hand releases the tag it's given, or the newest one.
 on:
   push:
     tags: ['bootstrap-v*']
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'The tag to release, bootstrap-v<n>; empty for the newest'
+        required: false
+        default: ''
 
 concurrency:
   group: release-bootstrap
@@ -29,4 +38,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: bash .github/scripts/release.sh "$GITHUB_REF_NAME"
+          # A tag push releases that tag; a main push or a run by hand with no tag, the newest one.
+          RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || 'bootstrap' }}
+        run: bash .github/scripts/release.sh "$RELEASE_TAG"

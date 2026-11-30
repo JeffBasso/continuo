@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# release.sh <name>-v<n>: one component's release step, run by .github/workflows/release-<name>.yml on that
-# component's tag, in a checkout of this repo, with this repo's own token in GH_TOKEN. The component is the one folder
+# release.sh <name>-v<n> | <name>: one component's release step, run by .github/workflows/release-<name>.yml on that
+# component's tag, in a checkout of this repo, with this repo's own token in GH_TOKEN. A bare <name> (a main push, or
+# a run by hand with no tag) releases that component's newest tag, which catches up a tag whose push started no run. The component is the one folder
 # <layer>/<name> with a src/ (component names are unique across the repo). Every step checks first, so a rerun is safe:
 #   1. reads the component's src/ files and README.md.tmpl from the tagged commit, and checks each file against
 #      src/SHA256SUMS;
@@ -15,7 +16,18 @@ say()  { printf '%s %s\n' "$1" "$2"; }
 die()  { say '✖' "$*" >&2; exit 1; }
 
 TAG="${1:-}"
-[[ "$TAG" =~ ^([a-z][a-z0-9-]*)-v[0-9]+$ ]] || { say '✖' "release.sh: the tag must be <component>-v<number>, not '$TAG'" >&2; exit 2; }
+# A bare component name (the workflow's catch-up on a main push) means that component's newest tag, so a tag whose
+# own push started no run still gets its Release. With no tag yet there is nothing to release.
+if [[ "$TAG" =~ ^[a-z][a-z0-9-]*$ && ! "$TAG" =~ -v[0-9]+$ ]]; then
+  NAME="$TAG"; found=0
+  for layer in infrastructure apps platform plugins; do [ -d "$layer/$NAME/src" ] && found=1; done
+  [ "$found" -eq 1 ] || die "no component $NAME (<layer>/$NAME/src) in this checkout"
+  newest="$(git tag -l "$NAME-v*" | grep -E "^$NAME-v[0-9]+\$" | sed "s/^$NAME-v//" | sort -n | tail -n 1 || true)"
+  [ -n "$newest" ] || { say '✔' "$NAME: no $NAME-v<n> tag yet, nothing to release"; exit 0; }
+  TAG="$NAME-v$newest"
+  say '✔' "$NAME: its newest tag is $TAG"
+fi
+[[ "$TAG" =~ ^([a-z][a-z0-9-]*)-v[0-9]+$ ]] || { say '✖' "release.sh: the tag must be <component>-v<number> or a component name, not '$TAG'" >&2; exit 2; }
 NAME="${BASH_REMATCH[1]}"
 ref="refs/tags/$TAG"
 git rev-parse -q --verify "$ref^{commit}" >/dev/null || die "no tag $TAG in this checkout"
