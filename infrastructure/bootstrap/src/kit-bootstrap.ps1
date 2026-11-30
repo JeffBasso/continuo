@@ -1004,7 +1004,7 @@ function New-KbSeedIso {
 # so a path with a space reaches the tool whole and 5.1 never turns a tool's stderr into an error record.
 # ssh always runs with -F <the kit's ssh_config>: its own key, its own known_hosts with strict checking (the VM's
 # host key comes from the seed, so there is no trust on first use), and never the user's ~/.ssh/config.
-# Every native call starts through Start-KbStdioProcess, so its stdin is UTF-8 with no byte-order mark (#745).
+# Every native call starts through Start-KbStdioProcess, so its stdin is UTF-8 with no byte-order mark.
 
 function Wait-KbSleep([int]$Seconds) { Start-Sleep -Seconds $Seconds }
 
