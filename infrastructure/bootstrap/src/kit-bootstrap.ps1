@@ -292,6 +292,8 @@ function New-KbStep {
     return [pscustomobject]@{ Name = $Name; Phase = $Phase; Check = $Check; Do = $Do; Restart = [bool]$Restart }
 }
 
+function New-KbUnknown([string]$Reason) { return @{ State = 'unknown'; Reason = $Reason } }
+
 # A Check's result as @{ State; Reason }. A Check that throws, or returns anything else, is unknown.
 function Get-KbCheckState($Step) {
     try {
@@ -1229,6 +1231,31 @@ function Test-KbKubeconfig {
     return @{ Ready = $true; Nodes = $names; Reason = '' }
 }
 
+# 'done' once that kubeconfig's nodes are Ready. Right after a reboot the VM's network isn't up yet, then the API
+# refuses or answers ServiceUnavailable for a while: those are waited out, up to $TimeoutMin. Anything else is unknown
+# at once. With no network kubectl retries for longer than its time limit, so being stopped there is a wait too.
+# -Server: the address may be new, and K3s serves its old certificate for a few seconds before it adds it.
+function Wait-KbKubeconfigReady {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][int]$TimeoutMin, [string]$Server)
+    $booting = 'actively refused|connection refused|unable to handle the request|ServiceUnavailable|TLS handshake timeout|i/o timeout|not Ready|no nodes' +
+        '|A connection attempt failed|no route to host|unreachable (host|network)|context deadline exceeded|Client\.Timeout exceeded|did not finish in'
+    if ($Server) {
+        $addr = $Server -replace '^https://|:6443$', ''
+        $booting += '|certificate is valid for .*, not ' + [regex]::Escape($addr) + '\b'
+    }
+    $deadline = [DateTime]::UtcNow.AddMinutes($TimeoutMin)
+    while ($true) {
+        try { $t = Test-KbKubeconfig -Path $Path }
+        catch {
+            if ($_.Exception.Message -notmatch 'did not finish in') { throw }
+            $t = @{ Ready = $false; Reason = $_.Exception.Message }
+        }
+        if ($t.Ready) { return 'done' }
+        if ([string]$t.Reason -notmatch $booting -or [DateTime]::UtcNow -ge $deadline) { return (New-KbUnknown "kubectl get nodes from this PC: $($t.Reason)") }
+        Wait-KbSleep 10
+    }
+}
+
 # ---- src/10-HyperV.ps1 ----
 # The Hyper-V target: check-first steps from a raw Windows PC to a
 # Ready single-node K3s VM on kit-nat, and -Remove. Ownership is the run record (state\hyperv-<PC>.json) plus the
@@ -1336,8 +1363,6 @@ function Get-KbHvFiles {
         TokenName  = 'pcb-kit/hyperv/k3s-token'
     }
 }
-
-function New-KbUnknown([string]$Reason) { return @{ State = 'unknown'; Reason = $Reason } }
 
 # ---- Step bodies
 function Test-KbHvPreflight {
@@ -1601,9 +1626,7 @@ function Remove-KbHvSeed {
 function Test-KbHvKubeconfig {
     $f = Get-KbHvFiles
     if (-not (Test-KbKubeconfigFile -Path $f.Kubeconfig -Server $f.Server -Context $f.Context)) { return 'todo' }
-    $t = Test-KbKubeconfig -Path $f.Kubeconfig
-    if ($t.Ready) { return 'done' }
-    return (New-KbUnknown "kubectl get nodes from this PC: $($t.Reason)")
+    return (Wait-KbKubeconfigReady -Path $f.Kubeconfig -TimeoutMin ([int]$script:KbHvConfig.WaitMinutes))
 }
 
 function Save-KbHvKubeconfig {
@@ -2196,19 +2219,7 @@ function Wait-KbPxCluster {
 function Test-KbPxKubeconfig {
     $f = Get-KbPxFiles
     if (-not $f.Server -or -not (Test-KbKubeconfigFile -Path $f.Kubeconfig -Server $f.Server -Context $f.Context)) { return 'todo' }
-    # Right after a reboot (for example after a new MAC) the API refuses or answers ServiceUnavailable for a while, and
-    # after an address change K3s serves its old certificate for a few seconds before it adds the new address. Those
-    # are waited out, up to WaitMinutes. Anything else (a certificate from another authority) stops at once.
-    $deadline = [DateTime]::UtcNow.AddMinutes([int]$script:KbPxConfig.WaitMinutes)
-    while ($true) {
-        $t = Test-KbKubeconfig -Path $f.Kubeconfig
-        if ($t.Ready) { return 'done' }
-        $addr = ([string]$f.Server -replace '^https://', '') -replace ':6443$', ''
-        $booting = [string]$t.Reason -match 'actively refused|connection refused|unable to handle the request|ServiceUnavailable|TLS handshake timeout|i/o timeout|not Ready|no nodes' -or
-            [string]$t.Reason -match ('certificate is valid for .*, not ' + [regex]::Escape($addr) + '\b')
-        if (-not $booting -or [DateTime]::UtcNow -ge $deadline) { return (New-KbUnknown "kubectl get nodes from this PC: $($t.Reason)") }
-        Wait-KbSleep 10
-    }
+    return (Wait-KbKubeconfigReady -Path $f.Kubeconfig -TimeoutMin ([int]$script:KbPxConfig.WaitMinutes) -Server $f.Server)
 }
 
 # A kubeconfig this run already saved only has its server: rewritten (an address change, spec 5.6); otherwise it is
