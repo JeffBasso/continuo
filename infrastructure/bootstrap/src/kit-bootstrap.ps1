@@ -134,6 +134,10 @@ $script:KbData['defaults.psd1'] = @'
     VmidMin        = 9900
     VmidMax        = 9999
     ProxmoxIp      = ''
+
+    # Claude Desktop: seconds of countdown before the bootstrap restarts it to load k8s-<target> (n cancels);
+    # 0 restarts at once.
+    DesktopRestartSeconds = 30
 }
 '@
 $script:KbData['pins.psd1'] = @'
@@ -2563,11 +2567,9 @@ function Test-KbClaudeCode([hashtable]$Files) {
         'case' { return (New-KbPending "Claude Code has $($e.Key), which differs from $($Files.Name) only in case; nothing was added") }
         'different' { return (New-KbPending "$($Files.Name) in Claude Code runs $($e.Command), not this install's server; it was left as it is. To use this one: claude mcp remove $($Files.Name) -s user, then run the bootstrap again") }
     }
-    $r = Invoke-KbClaude @('mcp', 'get', $Files.Name)
-    $status = @(([string]$r.Out) -split "`r?`n" | Where-Object { $_ -match '^\s*Status:' } | ForEach-Object { $_.Trim() })
-    if ($r.Exit -eq 0 -and $status.Count -and $status[0] -match '\bConnected\b' -and $status[0] -notmatch '(?i)fail') { return 'done' }
-    $why = if ($status.Count) { $status[0] } else { "exit $($r.Exit) $(([string]$r.Err).Trim())" }
-    return (New-KbPending "claude mcp get $($Files.Name): $(Hide-KbSecret $why)")
+    # The entry is checked in the config, not with claude mcp get: that says "Not checked (folder not trusted)" in a
+    # folder Claude Code hasn't trusted. The pod check proves the server itself reaches the cluster.
+    return 'done'
 }
 
 function Add-KbClaudeCode([hashtable]$Files) {
@@ -2651,8 +2653,8 @@ function Get-KbDesktopState([string]$Path, [hashtable]$Files) {
         'case' { return @{ State = 'pending'; Reason = "$Path has $($e.Key), which differs from $($Files.Name) only in case; it was left untouched" } }
         'different' { return @{ State = 'pending'; Reason = "$($Files.Name) in $Path runs $($e.Command), not this install's server; it was left as it is" } }
     }
-    if (Test-KbDesktopLoaded $Path $Files.Name) { return @{ State = 'done' } }
-    return @{ State = 'pending'; Reason = "restart Claude Desktop to load $($Files.Name) ($Path)" }
+    # Config only: whether Desktop has loaded it is Invoke-KbDesktopReload's business, after the run.
+    return @{ State = 'done' }
 }
 
 function Test-KbDesktop([hashtable]$Files) {
@@ -2682,7 +2684,108 @@ function Set-KbDesktop([hashtable]$Files) {
         Write-KbTextFile -Path $p -Text ((ConvertTo-KbJson $doc) + "`n")
         Write-KbLine info "$($Files.Name) added to $p"
     }
-    if (Test-KbDesktopRunning) { Write-KbLine warn "Claude Desktop is running: restart it to load $($Files.Name). The bootstrap never restarts it." }
+}
+
+# ---- Claude Desktop reload: after a passing MCP phase, a running Desktop that hasn't loaded the server
+# gets a countdown, then a restart unless n is typed. Nobody answering means restart.
+# None of it changes the exit code: the pod check already proved the server reaches the cluster.
+
+# Config files with this install's entry that Desktop hasn't loaded since they changed; -WhatIf adds the ones the
+# run would write (todo).
+function Get-KbDesktopUnloaded([hashtable]$Files, [switch]$WhatIf) {
+    $out = foreach ($p in @(Get-KbDesktopConfigPaths)) {
+        $s = Get-KbDesktopState $p $Files
+        if ($s.State -eq 'done' -and -not (Test-KbDesktopLoaded $p $Files.Name)) { $p }
+        elseif ($WhatIf -and $s.State -eq 'todo') { $p }
+    }
+    return @($out)
+}
+
+# Keys can be read: false when input is redirected (no one at a console to cancel).
+function Test-KbKeyInput {
+    try { return (-not [Console]::IsInputRedirected) } catch { return $false }
+}
+
+# One key without waiting, or $null. Enter comes back as "`r".
+function Read-KbKey {
+    if (-not [Console]::KeyAvailable) { return $null }
+    $k = [Console]::ReadKey($true)
+    if ($k.Key -eq [ConsoleKey]::Enter) { return "`r" }
+    return [string]$k.KeyChar
+}
+
+# 'restart' or 'cancel'. Windows PowerShell 5.1's Read-Host has no timeout, so keys are polled every 250 ms.
+function Wait-KbCountdown([string]$Name, [int]$Seconds) {
+    if ($Seconds -le 0) { return 'restart' }
+    Write-KbLine info "Restart Claude Desktop now to load ${Name}? Open Desktop chats and Code sessions will close. Restarting in $Seconds s (n cancels)"
+    $keys = Test-KbKeyInput
+    $ticks = $Seconds * 4
+    try {
+        for ($i = 0; $i -lt $ticks; $i++) {
+            if ($keys) {
+                $k = Read-KbKey
+                if ($k -ceq 'n' -or $k -ceq 'N') { return 'cancel' }
+                if ($k -eq "`r" -or $k -eq 'y') { return 'restart' }
+            }
+            if ($i % 4 -eq 0) { Write-Host -NoNewline ("`r  Restarting in {0} s (n cancels) " -f ($Seconds - $i / 4)) }
+            Start-Sleep -Milliseconds 250
+        }
+    } finally { Write-Host '' }
+    return 'restart'
+}
+
+function Get-KbDesktopProcesses {
+    return @(Get-Process -Name 'claude' -ErrorAction SilentlyContinue | Where-Object { [string]$_.Path -match '\\WindowsApps\\Claude_|\\AnthropicClaude\\' })
+}
+
+# What explorer.exe opens to start Desktop again: the packaged app's shell:AppsFolder entry, or the classic
+# install's claude.exe (its AnthropicClaude\claude.exe launcher when there is one).
+function Get-KbDesktopLaunch([string]$ExePath) {
+    if ($ExePath -match '\\WindowsApps\\Claude_') {
+        $pkg = @(Get-AppxPackage -Name 'Claude' -ErrorAction Stop)[0]
+        if (-not $pkg) { throw 'the Claude package was not found' }
+        $apps = @((Get-AppxPackageManifest $pkg).Package.Applications.Application)
+        $app = @($apps | Where-Object { $_.Id -eq 'Claude' }) + $apps | Select-Object -First 1
+        return "shell:AppsFolder\$($pkg.PackageFamilyName)!$($app.Id)"
+    }
+    if ($ExePath -match '^(.*\\AnthropicClaude)\\') {
+        $stub = Join-Path $Matches[1] 'claude.exe'
+        if (Test-Path -LiteralPath $stub) { return $stub }
+    }
+    return $ExePath
+}
+
+# Through explorer.exe, so an elevated run (Hyper-V) doesn't start Desktop as admin.
+function Start-KbDesktop([string]$Launch) {
+    Start-Process -FilePath 'explorer.exe' -ArgumentList "`"$Launch`"" -ErrorAction Stop | Out-Null
+}
+
+# 'none' | 'cancelled' | 'loaded' | 'not loaded' | 'failed'.
+function Invoke-KbDesktopReload([hashtable]$Files, [int]$Seconds = 30, [switch]$WhatIf) {
+    $procs = @(Get-KbDesktopProcesses)
+    if (-not $procs.Count) { return 'none' }
+    if (-not @(Get-KbDesktopUnloaded $Files -WhatIf:$WhatIf).Count) { return 'none' }
+    if ($WhatIf) { Write-KbLine info "Claude Desktop: would offer to restart it to load $($Files.Name)"; return 'none' }
+    if ((Wait-KbCountdown -Name $Files.Name -Seconds $Seconds) -eq 'cancel') {
+        Write-KbLine warn "$($Files.Name) is in Claude Desktop's config; it loads the next time Desktop starts."
+        return 'cancelled'
+    }
+    try {
+        $launch = Get-KbDesktopLaunch ([string]$procs[0].Path)
+        Stop-Process -Id @($procs | ForEach-Object { $_.Id }) -Force -ErrorAction Stop
+        for ($i = 0; $i -lt 40 -and @(Get-KbDesktopProcesses).Count; $i++) { Start-Sleep -Milliseconds 250 }
+        if (@(Get-KbDesktopProcesses).Count) { throw 'Claude Desktop was still running 10 s after it was stopped' }
+        Start-KbDesktop $launch
+    } catch {
+        Write-KbLine warn "Claude Desktop restart failed: $(Hide-KbSecret $_.Exception.Message)"
+        return 'failed'
+    }
+    for ($i = 0; $i -lt 240; $i++) {
+        if (-not @(Get-KbDesktopUnloaded $Files).Count) { Write-KbLine ok "Claude Desktop loaded $($Files.Name)"; return 'loaded' }
+        Start-Sleep -Milliseconds 250
+    }
+    Write-KbLine warn "Claude Desktop restarted but hasn't loaded $($Files.Name) yet; check it in Desktop's settings"
+    return 'not loaded'
 }
 
 # ---- The pod check over stdio
@@ -2905,6 +3008,12 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
             return [int]$r.Failed
         }
         if ($Bound['Resume'] -and -not $whatIf) { Unregister-KbResume }
+        # Claude Desktop loads k8s-<target> only when it starts: offer the restart once the MCP phase passed.
+        # It never changes the exit code.
+        if ($script:KbMcp -and ($r.Mcp -eq 'ok' -or ($whatIf -and -not $r.Failed))) {
+            try { $null = Invoke-KbDesktopReload -Files $script:KbMcp -Seconds ([int]$config.DesktopRestartSeconds) -WhatIf:$whatIf }
+            catch { Write-KbLine warn "Claude Desktop restart: $(Hide-KbSecret $_.Exception.Message)" }
+        }
         return [int]$r.Failed
     } catch {
         Write-KbLine fail "kit-bootstrap stopped: $(Hide-KbSecret $_.Exception.Message)"
