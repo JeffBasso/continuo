@@ -1,0 +1,6 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Flux's own install, vendored byte for byte from the pinned release. A Flux upgrade is a change to install.yaml
+# and its line in SHA256SUMS; Flux then reconciles itself.
+resources:
+  - install.yaml

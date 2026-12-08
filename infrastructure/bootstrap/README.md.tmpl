@@ -43,9 +43,21 @@ add `-ProxmoxIp <ip>/<prefix>,gw=<gateway>` to the end of the paste.
 
 The Hyper-V VM needs nothing: it sits on its own NAT network at `10.47.0.30`.
 
+## Flux and your own repo
+The last step installs [Flux](../flux/) and points it at Git, then waits until it has synced and the
+[hello](../../apps/hello/) app is Ready. With nothing added, Flux watches this repo's `infrastructure/flux/standalone`
+folder: no account, no keys, no prompts.
+
+To have it watch a private repo of your own instead, add `-Temperament <owner>/<name>` to the end of the paste. It
+watches that repo's `clusters/test` folder; add `-Environment prod` for `clusters/prod`. It reads the repo's read-only
+deploy key and the environment's age key from 1Password (vaults `continuo-test` and `continuo-prod`), asks once for
+each vault's service account token and keeps it encrypted to your Windows account. A throwaway VM (`-Throwaway`) is
+always `test`. A cluster that already watches one folder is never moved to another by a rerun: the run stops and
+says what it watches now.
+
 ## Afterwards
-`kubectl get nodes` works in a new terminal, and Claude Code and Claude Desktop have a Kubernetes MCP server for the
-cluster (`k8s-hyperv` or `k8s-proxmox`). Restart Claude Desktop when the run asks you to. To take it all out again,
+`kubectl get nodes` works in a new terminal, `kubectl -n flux-system get kustomizations` shows what Flux applied, and
+Claude Code and Claude Desktop have a Kubernetes MCP server for the cluster (`k8s-hyperv` or `k8s-proxmox`). Restart Claude Desktop when the run asks you to. To take it all out again,
 run the same paste with `-Remove` added to the end.
 
 ## Licence

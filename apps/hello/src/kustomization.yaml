@@ -1,0 +1,7 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# No namespace here: the Flux Kustomization that applies this sets targetNamespace, and the namespace itself
+# belongs to the cluster's entry folder.
+resources:
+  - deployment.yaml
+  - service.yaml

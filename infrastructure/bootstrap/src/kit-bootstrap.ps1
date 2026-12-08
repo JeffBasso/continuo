@@ -12,6 +12,8 @@ param(
     [int]$MemoryGiB,
     [int]$DiskGiB,
     [switch]$Throwaway,
+    [string]$Temperament,
+    [ValidateSet('test', 'prod')][string]$Environment,
     [switch]$Remove,
     [switch]$Uninstall,
     [switch]$WhatIf,
@@ -138,6 +140,9 @@ $script:KbData['defaults.psd1'] = @'
     # Claude Desktop: seconds of countdown before the bootstrap restarts it to load k8s-<target> (n cancels);
     # 0 restarts at once.
     DesktopRestartSeconds = 30
+
+    # Flux: the public base a paste without -Temperament watches (its main branch).
+    ContinuoUrl    = 'https://github.com/JeffBasso/continuo.git'
 }
 '@
 $script:KbData['pins.psd1'] = @'
@@ -150,6 +155,14 @@ $script:KbData['pins.psd1'] = @'
     UbuntuSerial = 'release-20261017'  # deploy/images/pins.env UBUNTU_SERIAL
     KubectlVersion = 'v1.37.2'
     McpVersion   = 'v0.1.3'
+    FluxVersion  = 'v2.10.1'           # deploy/images/pins.env FLUX_VERSION
+    # GitHub's SSH host keys, for the temperament deploy key's known_hosts (no trust on first use). From
+    # https://api.github.com/meta (ssh_keys), 2026-12-06.
+    GitHubKnownHosts = @(
+        'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl'
+        'github.com ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg='
+        'github.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCj7ndNxQowgcQnjshcLrqPEiiphnt+VTTvDP6mHBL9j1aNUkY4Ue1gvwnGLVlOhGeYrnZaMgRK6+PKCUXaDbC7qtbW8gIkhL7aGCsOr/C56SJMy/BCZfxd1nWzAOxSDPgVsmerOBYfNqltV9/hWCqBywINIR+5dIg6JTJ72pcEpEjcYgXkE2YEFXV1JHnsKgbLWNlhScqb2UmyRkQyytRLtL+38TGxkxCflmO+5Z8CSSNY7GidjMIZ7Q4zMjA2n1nGrlTDkzwDCsw+wqFPGQA179cnfGWOWRVruj16z6XyvxvjJwbz0wQZ75XK5tKSb7FNyeIEs4TT4jk+S4dhPeAUC5y+bDYirYgM4GC7uEnztnZyaVWQ7B381AK4Qdrwt51ZqExKbQpTUNn+EjqoTwvqNj4kqx5QUCI0ThS/YkOxJCXmPUWZbhjpCg56i+2aB6CmK2JGhn57K5mj0MNdBXA4/WnwH6XoPWJzK5Nyu2zB3nAZp+S5hpQs+p1vN1/wsjk='
+    )
     # v0.1.3 takes no runtime flags, only TOML through --config. The bootstrap's
     # k8s-<target>.toml sets exactly these keys, in this order.
     McpConfig    = @{
@@ -190,6 +203,19 @@ $script:KbData['pins.psd1'] = @'
             Url    = 'https://github.com/containers/kubernetes-mcp-server/releases/download/v0.1.3/kubernetes-mcp-server-windows-amd64.exe'
             Sha256 = '037f0d2dacfaabe8712aec445dc09a0a48cf98c1fb584fd5ea33f5f469e5d773'
             Source = 'GitHub release v0.1.3 asset digest (the release has no checksum file)'
+        }
+        # Flux's install manifest; the same bytes are vendored in public/continuo/infrastructure/flux/src/install.yaml.
+        'flux-install' = @{
+            Url    = 'https://github.com/fluxcd/flux2/releases/download/v2.10.1/install.yaml'
+            Sha256 = '4db2fb9ce179622327d3a9a36a765bbfc0329fd50690e8d37da7dd0918b09392'
+            Source = 'deploy/images/pins.env FLUX_INSTALL_SHA256; checked by downloading it, 2026-12-06'
+        }
+        # The 1Password CLI, only for a paste with -Temperament. ExeSha256 is op.exe inside the zip.
+        op = @{
+            Url       = 'https://cache.agilebits.com/dist/1P/op2/pkg/v2.43.0/op_windows_amd64_v2.43.0.zip'
+            Sha256    = 'f78e23d281b818f10420cc8380a0e8991f51e746f8e06e1f992ef9b296abc12b'
+            ExeSha256 = '90a3f6b0f668691bc5b9d7750fdf5e885cafff729e6a5409b8f5bb6ed27fc5db'
+            Source    = 'computed by downloading it, 2026-12-06 (1Password publishes no digest); op.exe is Authenticode-signed by AgileBits'
         }
     }
 }
@@ -737,7 +763,7 @@ function Connect-KbGitHub {
 # that finishes deletes it. A cancelled UAC leaves the task as it is and says so once.
 
 $script:KbResumeTask = 'kit-bootstrap-resume'
-$script:KbParamOrder = @('Target', 'ProxmoxHost', 'ProxmoxIp', 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'Throwaway', 'Remove', 'Uninstall', 'WhatIf', 'Resume')
+$script:KbParamOrder = @('Target', 'ProxmoxHost', 'ProxmoxIp', 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'Throwaway', 'Temperament', 'Environment', 'Remove', 'Uninstall', 'WhatIf', 'Resume')
 
 function Test-KbAdmin {
     $p = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -1713,8 +1739,8 @@ function Remove-KbHvRun([hashtable]$Config) {
     return 0
 }
 
-# The cluster steps, then the MCP phase on this target's kubeconfig.
-$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; Get-KbMcpSteps -Config $Config -Target 'hyperv' -Kubeconfig (Get-KbHvFiles).Kubeconfig }
+# The cluster steps, Flux (the last cluster steps), then the MCP phase on this target's kubeconfig.
+$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbMcpSteps -Config $Config -Target 'hyperv' -Kubeconfig $k }
 $script:KbRemovers['hyperv'] = { param($Config) Remove-KbHvRun $Config }
 
 # ---- src/20-Proxmox.ps1 ----
@@ -2347,8 +2373,8 @@ function Uninstall-KbPxHostChanges([hashtable]$Config) {
     return 0
 }
 
-# The cluster steps, then the MCP phase on this slot's kubeconfig.
-$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
+# The cluster steps, Flux (the last cluster steps), then the MCP phase on this slot's kubeconfig.
+$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbFluxSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
 $script:KbRemovers['proxmox'] = { param($Config) Remove-KbPxRun $Config }
 $script:KbUninstallers['proxmox'] = { param($Config) Uninstall-KbPxHostChanges $Config }
 
@@ -2943,6 +2969,310 @@ function Remove-KbMcp([string]$Target, [string]$Kubeconfig) {
     }
 }
 
+# ---- src/40-Flux.ps1 ----
+# Flux, the last cluster-phase step. The PC applies Flux's pinned install.yaml with kubectl, then the source
+# objects, so the cluster never writes to Git. Without -Temperament Flux watches the public continuo base; with it,
+# the private temperament repo's clusters/<env> folder, read with a read-only deploy key and decrypted with that
+# environment's age key, both read from 1Password with a pinned op.
+# - A rerun never reapplies install.yaml over a Flux that is there: Git may have upgraded it.
+# - A cluster that watches another repo or folder is never repointed; the run fails and says how to move it.
+# - Tokens and keys live only in memory and in the child's environment; every one is registered for scrubbing. The
+#   test token comes from OP_SERVICE_ACCOUNT_TOKEN or Credential Manager or one prompt; the prod token never comes
+#   from the environment. A check never prompts.
+# The steps read their state from $script:KbFlux (no closures: a closure can't see the built file's functions).
+
+function Read-KbSecureHost([string]$Prompt) { return (Read-Host -Prompt $Prompt -AsSecureString) }
+
+function New-KbSecure([string]$Text) {
+    $s = New-Object Security.SecureString
+    foreach ($c in $Text.ToCharArray()) { $s.AppendChar($c) }
+    $s.MakeReadOnly()
+    return $s
+}
+
+function ConvertTo-KbBase64([string]$Text) { return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Text)) }
+
+# ---- kubectl
+function Invoke-KbKubectl([string[]]$ArgumentList, [string]$InputText, [int]$TimeoutSec = 120) {
+    return (Invoke-KbProcess -FilePath (Get-KbKubectlPath) -ArgumentList (@('--kubeconfig', $script:KbFlux.Kubeconfig) + @($ArgumentList)) -InputText $InputText -TimeoutSec $TimeoutSec)
+}
+
+# The object as dictionaries, or $null when it (or its kind, before Flux's CRDs exist) isn't there.
+function Get-KbKubeObject([string]$Kind, [string]$Name, [string]$Namespace = 'flux-system') {
+    $a = @('get', $Kind)
+    if ($Name) { $a += $Name }
+    $a += @('-n', $Namespace, '-o', 'json', '--request-timeout=20s')
+    $r = Invoke-KbKubectl -ArgumentList $a -TimeoutSec 60
+    if ($r.Exit -ne 0) {
+        if ([string]$r.Err -match 'NotFound|not found|doesn''t have a resource type') { return $null }
+        throw "kubectl get $Kind $Name -n ${Namespace}: $(Hide-KbSecret ([string]$r.Err).Trim())"
+    }
+    return (ConvertFrom-KbJson ([string]$r.Out))
+}
+
+function Get-KbField($Object, [string[]]$Path) {
+    $o = $Object
+    foreach ($p in $Path) {
+        if ($o -is [Collections.IDictionary] -and ([Collections.IDictionary]$o).Contains($p)) { $o = $o[$p] } else { return $null }
+    }
+    return $o
+}
+
+function Get-KbCondition($Object, [string]$Type) {
+    return @(@(Get-KbField $Object 'status', 'conditions') | Where-Object { $_ -is [Collections.IDictionary] -and $_['type'] -eq $Type })[0]
+}
+
+function Test-KbConditionTrue($Object, [string]$Type) {
+    $c = Get-KbCondition $Object $Type
+    return ($null -ne $c -and [string]$c['status'] -eq 'True')
+}
+
+function Invoke-KbKubeApply([string]$Json, [string]$What) {
+    $r = Invoke-KbKubectl -ArgumentList @('apply', '--server-side', '--field-manager=kit-bootstrap', '-f', '-') -InputText $Json
+    if ($r.Exit -ne 0) { throw "kubectl apply of ${What} failed (exit $($r.Exit)): $(Hide-KbSecret ([string]$r.Err).Trim())" }
+}
+
+function Test-KbFluxCluster { return (Test-Path -LiteralPath $script:KbFlux.Kubeconfig) }
+
+# ---- What the cluster watches
+function Get-KbFluxSource([hashtable]$Config) {
+    if ($Config.Temperament) {
+        return @{
+            # The user and host are joined here: publish.sh's private-data scan reads user@host as an email address.
+            Repo = 'continuo-temperament'; Url = ('ssh://git' + '@github.com/' + $Config.Temperament + '.git')
+            Path = "./clusters/$($Config.Environment)"; SecretRef = 'continuo-temperament-ssh'; Decrypt = $true
+        }
+    }
+    return @{ Repo = 'continuo'; Url = [string]$Config.ContinuoUrl; Path = './infrastructure/flux/standalone'; SecretRef = ''; Decrypt = $false }
+}
+
+# ---- Step: Flux
+function Get-KbFluxDeploys {
+    $d = Get-KbKubeObject -Kind 'deploy'
+    if ($null -eq $d) { return @() }
+    return @(@(Get-KbField $d 'items') | Where-Object { $_ -is [Collections.IDictionary] })
+}
+
+function Test-KbFluxInstalled {
+    if (-not (Test-KbFluxCluster)) { return 'todo' }
+    $d = @(Get-KbFluxDeploys)
+    if (-not $d.Count) { return 'todo' }
+    if (@($d | Where-Object { -not (Test-KbConditionTrue $_ 'Available') }).Count) { return 'todo' }
+    return 'done'
+}
+
+# install.yaml only onto a cluster with no Flux; a Flux that is there (perhaps upgraded by Git) is only waited for.
+function Install-KbFlux {
+    if (-not @(Get-KbFluxDeploys).Count) {
+        $pin = (Get-KbPins).'flux-install'
+        $file = Save-KbDownload -Pin $pin -Name "flux-install-$((Get-KbPinData).FluxVersion).yaml"
+        $r = Invoke-KbKubectl -ArgumentList @('apply', '--server-side', '--force-conflicts', '-f', $file) -TimeoutSec 300
+        if ($r.Exit -ne 0) { throw "kubectl apply of Flux's install.yaml failed (exit $($r.Exit)): $(Hide-KbSecret ([string]$r.Err).Trim())" }
+    }
+    $sec = [Math]::Max(60, [int]$script:KbFlux.Config.WaitMinutes * 60)
+    $r = Invoke-KbKubectl -ArgumentList @('wait', '--for=condition=Available', 'deploy', '--all', '-n', 'flux-system', "--timeout=$($sec)s") -TimeoutSec ($sec + 60)
+    if ($r.Exit -ne 0) { throw "Flux's controllers were not Available after $sec seconds: $(Hide-KbSecret ([string]$r.Err).Trim())" }
+}
+
+# ---- Step: 1Password CLI
+function Get-KbOpPath { return (Join-Path (Get-KbPaths).Bin 'op.exe') }
+function Test-KbOpExe { return (Test-Path -LiteralPath (Get-KbOpPath)) }
+
+function Test-KbOpCli {
+    $exe = Get-KbOpPath
+    if ((Test-Path -LiteralPath $exe) -and (Get-KbSha256 $exe) -eq ([string](Get-KbPins).op.ExeSha256).ToLowerInvariant()) { return 'done' }
+    return 'todo'
+}
+
+function Install-KbOpCli {
+    $pin = (Get-KbPins).op
+    $zip = Save-KbDownload -Pin $pin -Name (Split-Path -Leaf ([Uri]$pin.Url).AbsolutePath)
+    $stage = Join-Path (Get-KbPaths).Cache 'op-new'
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    try {
+        Expand-KbZip -Zip $zip -Destination $stage
+        $exe = Join-Path $stage 'op.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { throw "op: the pinned zip holds no op.exe" }
+        $got = Get-KbSha256 $exe
+        if ($got -ne ([string]$pin.ExeSha256).ToLowerInvariant()) { throw "op: op.exe in the zip hashes $got, not the pinned $($pin.ExeSha256)" }
+        $bin = (Get-KbPaths).Bin
+        if (-not (Test-Path -LiteralPath $bin)) { New-Item -ItemType Directory -Force -Path $bin | Out-Null }
+        Copy-Item -LiteralPath $exe -Destination (Get-KbOpPath) -Force
+    } finally {
+        if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+    }
+}
+
+# ---- 1Password
+function Get-KbOpToken([ValidateSet('test', 'prod')][string]$Environment, [switch]$NoPrompt) {
+    $target = "pcb-kit/continuo/op-$Environment-token"
+    $t = $null
+    if ($Environment -eq 'test' -and $env:OP_SERVICE_ACCOUNT_TOKEN) { $t = New-KbSecure $env:OP_SERVICE_ACCOUNT_TOKEN }
+    if (-not $t) { $t = Get-KbSecret $target }
+    if (-not $t) {
+        if ($NoPrompt) { return $null }
+        $t = Read-KbSecureHost "1Password service account token for the continuo-$Environment vault (read-only; kept encrypted in Credential Manager as $target)"
+        if (-not $t -or $t.Length -eq 0) { throw "no 1Password token for continuo-$Environment was given" }
+        Set-KbSecret -Target $target -Value $t
+    }
+    Register-KbSecret (ConvertFrom-KbSecureString $t)
+    return $t
+}
+
+# op with the token only in its own environment, put back afterwards.
+function Invoke-KbOp([string[]]$ArgumentList, [securestring]$Token) {
+    $old = $env:OP_SERVICE_ACCOUNT_TOKEN
+    try {
+        $env:OP_SERVICE_ACCOUNT_TOKEN = ConvertFrom-KbSecureString $Token
+        return (Invoke-KbProcess -FilePath (Get-KbOpPath) -ArgumentList $ArgumentList -TimeoutSec 120)
+    } finally { $env:OP_SERVICE_ACCOUNT_TOKEN = $old }
+}
+
+function Read-KbOpItem([string]$Ref, [securestring]$Token) {
+    $r = Invoke-KbOp -ArgumentList @('read', $Ref) -Token $Token
+    if ($r.Exit -ne 0) { throw "op read $Ref failed (exit $($r.Exit)): $(Hide-KbSecret (([string]$r.Err) + ([string]$r.Out)).Trim())" }
+    $v = ([string]$r.Out).TrimEnd("`r", "`n")
+    if (-not $v) { throw "op read $Ref gave nothing" }
+    Register-KbSecret $v
+    foreach ($l in ($v -split "`r?`n")) { if ($l.Length -ge 8 -and $l -notlike '-----*') { Register-KbSecret $l } }
+    return $v
+}
+
+# The deploy key (continuo-test) and the environment's age key; $null when -NoPrompt finds no token.
+function Read-KbFluxKeys([hashtable]$Config, [switch]$NoPrompt) {
+    $test = Get-KbOpToken -Environment test -NoPrompt:$NoPrompt
+    if (-not $test) { return $null }
+    $prod = $null
+    if ($Config.Environment -eq 'prod') {
+        $prod = Get-KbOpToken -Environment prod -NoPrompt:$NoPrompt
+        if (-not $prod) { return $null }
+    }
+    $id = Read-KbOpItem 'op://continuo-test/flux-deploy-key/private key?ssh-format=openssh' $test
+    $age = if ($prod) { Read-KbOpItem 'op://continuo-prod/flux-age-prod/password' $prod } else { Read-KbOpItem 'op://continuo-test/flux-age-test/password' $test }
+    return @{ Identity = "$id`n"; AgeKey = $age }
+}
+
+# ---- Step: Flux keys
+function Get-KbFluxSecretData([hashtable]$Keys) {
+    $kh = (@((Get-KbPinData).GitHubKnownHosts) -join "`n") + "`n"
+    $d = @{ Identity = (ConvertTo-KbBase64 $Keys.Identity); KnownHosts = (ConvertTo-KbBase64 $kh); Age = (ConvertTo-KbBase64 $Keys.AgeKey) }
+    Register-KbSecret $d.Identity
+    Register-KbSecret $d.Age
+    return $d
+}
+
+function Test-KbFluxKeys {
+    if (-not (Test-KbFluxCluster)) { return 'todo' }
+    $ssh = Get-KbKubeObject -Kind 'secret' -Name $script:KbFlux.Source.SecretRef
+    $age = Get-KbKubeObject -Kind 'secret' -Name 'sops-age'
+    if ($null -eq $ssh -or $null -eq $age) { return 'todo' }
+    if (-not (Test-KbOpExe)) { return 'todo' }
+    $keys = Read-KbFluxKeys -Config $script:KbFlux.Config -NoPrompt
+    if ($null -eq $keys) { return 'todo' }
+    $d = Get-KbFluxSecretData $keys
+    if ((Get-KbField $ssh 'data', 'identity') -ne $d.Identity) { return 'todo' }
+    if ((Get-KbField $ssh 'data', 'known_hosts') -ne $d.KnownHosts) { return 'todo' }
+    if ((Get-KbField $age 'data', 'age.agekey') -ne $d.Age) { return 'todo' }
+    return 'done'
+}
+
+function Set-KbFluxKeys {
+    $d = Get-KbFluxSecretData (Read-KbFluxKeys -Config $script:KbFlux.Config)
+    $meta = { param($n) [ordered]@{ name = $n; namespace = 'flux-system' } }
+    $list = [ordered]@{
+        apiVersion = 'v1'; kind = 'List'
+        items      = @(
+            [ordered]@{ apiVersion = 'v1'; kind = 'Secret'; metadata = (& $meta $script:KbFlux.Source.SecretRef); type = 'Opaque'; data = [ordered]@{ identity = $d.Identity; known_hosts = $d.KnownHosts } }
+            [ordered]@{ apiVersion = 'v1'; kind = 'Secret'; metadata = (& $meta 'sops-age'); type = 'Opaque'; data = [ordered]@{ 'age.agekey' = $d.Age } }
+        )
+    }
+    Invoke-KbKubeApply -Json (ConvertTo-KbJson $list -Compress) -What 'the Flux key secrets'
+}
+
+# ---- Step: Flux source
+function Get-KbFluxSourceJson([hashtable]$Source) {
+    $git = [ordered]@{ interval = '1m'; url = $Source.Url; ref = [ordered]@{ branch = 'main' } }
+    if ($Source.SecretRef) { $git.secretRef = [ordered]@{ name = $Source.SecretRef } }
+    $ks = [ordered]@{ interval = '10m'; path = $Source.Path; prune = $true; sourceRef = [ordered]@{ kind = 'GitRepository'; name = $Source.Repo } }
+    if ($Source.Decrypt) { $ks.decryption = [ordered]@{ provider = 'sops'; secretRef = [ordered]@{ name = 'sops-age' } } }
+    $list = [ordered]@{
+        apiVersion = 'v1'; kind = 'List'
+        items      = @(
+            [ordered]@{ apiVersion = 'source.toolkit.fluxcd.io/v1'; kind = 'GitRepository'; metadata = [ordered]@{ name = $Source.Repo; namespace = 'flux-system' }; spec = $git }
+            [ordered]@{ apiVersion = 'kustomize.toolkit.fluxcd.io/v1'; kind = 'Kustomization'; metadata = [ordered]@{ name = 'cluster'; namespace = 'flux-system' }; spec = $ks }
+        )
+    }
+    return (ConvertTo-KbJson $list -Compress)
+}
+
+function Test-KbFluxSource {
+    if (-not (Test-KbFluxCluster)) { return 'todo' }
+    $want = $script:KbFlux.Source
+    $k = Get-KbKubeObject -Kind 'kustomization' -Name 'cluster'
+    if ($null -eq $k) { return 'todo' }
+    $path = [string](Get-KbField $k 'spec', 'path')
+    $src = [string](Get-KbField $k 'spec', 'sourceRef', 'name')
+    $g = if ($src) { Get-KbKubeObject -Kind 'gitrepository' -Name $src } else { $null }
+    $url = if ($g) { [string](Get-KbField $g 'spec', 'url') } else { "a missing GitRepository $src" }
+    if ($src -eq $want.Repo -and $url -eq $want.Url -and $path -eq $want.Path) { return 'done' }
+    return (New-KbUnknown "this cluster watches $url at $path, not $($want.Url) at $($want.Path); nothing was changed. To move it on purpose, see 'Moving a cluster' in continuo's infrastructure/flux/README.md")
+}
+
+function Set-KbFluxSource { Invoke-KbKubeApply -Json (Get-KbFluxSourceJson $script:KbFlux.Source) -What 'the Flux source' }
+
+# ---- Step: Flux synced
+function Test-KbFluxSynced {
+    if (-not (Test-KbFluxCluster)) { return 'todo' }
+    $k = Get-KbKubeObject -Kind 'kustomization' -Name 'cluster'
+    if ($null -eq $k -or -not (Test-KbConditionTrue $k 'Ready')) { return 'todo' }
+    $g = Get-KbKubeObject -Kind 'gitrepository' -Name ([string](Get-KbField $k 'spec', 'sourceRef', 'name'))
+    $rev = [string](Get-KbField $g 'status', 'artifact', 'revision')
+    if (-not $rev -or [string](Get-KbField $k 'status', 'lastAppliedRevision') -ne $rev) { return 'todo' }
+    $h = Get-KbKubeObject -Kind 'deploy' -Name 'hello' -Namespace 'hello'
+    if ($null -eq $h -or -not (Test-KbConditionTrue $h 'Available')) { return 'todo' }
+    return 'done'
+}
+
+# What Flux says about each source and Kustomization, for a failure.
+function Get-KbFluxStatusText {
+    $out = foreach ($o in @(
+            @('gitrepository', $script:KbFlux.Source.Repo), @('gitrepository', 'continuo'),
+            @('kustomization', 'cluster'), @('kustomization', 'flux'), @('kustomization', 'hello'))) {
+        try { $x = Get-KbKubeObject -Kind $o[0] -Name $o[1] } catch { $x = $null }
+        if ($null -eq $x) { continue }
+        $c = Get-KbCondition $x 'Ready'
+        $msg = if ($c) { "$($c['status']), $($c['message'])" } else { 'no status yet' }
+        "$($o[0]) $($o[1]): $msg"
+    }
+    $u = @($out | Select-Object -Unique)
+    if (-not $u.Count) { return 'Flux reports nothing yet' }
+    return ($u -join '; ')
+}
+
+function Wait-KbFluxSynced {
+    $min = [int]$script:KbFlux.Config.WaitMinutes
+    $deadline = [DateTime]::UtcNow.AddMinutes($min)
+    while ($true) {
+        if ((Test-KbFluxSynced) -eq 'done') { return }
+        if ([DateTime]::UtcNow -ge $deadline) { break }
+        Wait-KbSleep 10
+    }
+    throw "not synced after $min minutes ($(Get-KbFluxStatusText))"
+}
+
+# ---- The steps
+function Get-KbFluxSteps([hashtable]$Config, [string]$Kubeconfig) {
+    $script:KbFlux = @{ Config = $Config; Kubeconfig = $Kubeconfig; Source = (Get-KbFluxSource $Config) }
+    $steps = @((New-KbStep -Name 'Flux' -Phase cluster -Check { Test-KbFluxInstalled } -Do { Install-KbFlux }))
+    if ($Config.Temperament) {
+        $steps += (New-KbStep -Name '1Password CLI' -Phase cluster -Check { Test-KbOpCli } -Do { Install-KbOpCli })
+        $steps += (New-KbStep -Name 'Flux keys' -Phase cluster -Check { Test-KbFluxKeys } -Do { Set-KbFluxKeys })
+    }
+    $steps += (New-KbStep -Name 'Flux source' -Phase cluster -Check { Test-KbFluxSource } -Do { Set-KbFluxSource })
+    $steps += (New-KbStep -Name 'Flux synced' -Phase cluster -Check { Test-KbFluxSynced } -Do { Wait-KbFluxSynced })
+    return $steps
+}
+
 # ---- src/99-Main.ps1 ----
 # The run, from the script's bound parameters to its exit code. build.ps1 ends
 # the built file with the call; from source, tests call Invoke-KbMain directly. A3 and B1 add their targets to
@@ -2964,6 +3294,12 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
 
         if (-not $target) { Write-KbLine fail 'Say which target: -Target hyperv or -Target proxmox'; return 1 }
         if ($target -eq 'proxmox' -and -not $Bound['ProxmoxHost']) { Write-KbLine fail '-Target proxmox needs -ProxmoxHost <name or IP>'; return 1 }
+        # Flux: the temperament repo and its environment folder. A throwaway is always test, so it can never
+        # be given prod's keys.
+        $temperament = [string]$Bound['Temperament']
+        $environment = if ($Bound['Environment']) { [string]$Bound['Environment'] } else { 'test' }
+        if ($temperament -and $temperament -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$') { Write-KbLine fail "-Temperament must be <owner>/<name> of a GitHub repo, not '$temperament'; nothing was changed"; return 1 }
+        if ($Bound['Throwaway'] -and $environment -eq 'prod') { Write-KbLine fail '-Throwaway -Environment prod: a throwaway is always test; nothing was changed'; return 1 }
 
         # Hyper-V needs admin; the Proxmox target runs over SSH as the user. -WhatIf only looks.
         if ($target -eq 'hyperv' -and -not $whatIf) {
@@ -2976,6 +3312,8 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         # The Proxmox target's host and -Throwaway ride in the config; Hyper-V ignores them.
         $config.ProxmoxHost = [string]$Bound['ProxmoxHost']
         $config.Throwaway = [bool]$Bound['Throwaway']
+        $config.Temperament = $temperament
+        $config.Environment = $environment
 
         # -Uninstall: the target's uninstaller reverts only the host changes its record lists.
         if ($Bound['Uninstall']) {

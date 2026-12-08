@@ -1,0 +1,57 @@
+# A tiny web server that answers every request with one line of text. Its values come from the Flux
+# Kustomization that applies it (postBuild.substitute): HELLO_REPLICAS and HELLO_TEXT. The optional Secret
+# hello-extra is mounted when an environment provides one (a private repo's SOPS-encrypted proof).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: hello
+  labels:
+    app.kubernetes.io/name: hello
+spec:
+  replicas: ${HELLO_REPLICAS:=1}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: hello
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: hello
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: hello
+          image: docker.io/hashicorp/http-echo:1.0@sha256:fcb75f691c8b0414d670ae570240cbf95502cc18a9ba57e982ecac589760a186
+          args: ["-listen=:5678", "-text=${HELLO_TEXT:=Hello from Continuo}"]
+          ports:
+            - name: http
+              containerPort: 5678
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 32Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: extra
+              mountPath: /etc/hello-extra
+              readOnly: true
+      volumes:
+        - name: extra
+          secret:
+            secretName: hello-extra
+            optional: true

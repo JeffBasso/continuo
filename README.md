@@ -20,6 +20,8 @@ Built bottom-up, each layer on the one below:
 | Component | Layer | What it does |
 |---|---|---|
 | [bootstrap](infrastructure/bootstrap/) | Infrastructure | the one paste: Hyper-V or Proxmox to K3s, with a Kubernetes MCP server for Claude |
+| [flux](infrastructure/flux/) | Infrastructure | Flux, which the paste installs last: from then on the cluster follows Git |
+| [hello](apps/hello/) | Apps | a one-line web server that proves the cluster follows Git |
 
 Each component folder has the same shape: `README.md`, `src/`, `tests/` and `CHANGELOG.md`. Each one releases on its
 own, with tags `<component>-v<n>` (for example `bootstrap-v12`); component names are unique across the repo.

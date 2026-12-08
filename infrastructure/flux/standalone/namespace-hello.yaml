@@ -1,0 +1,6 @@
+# The hello app's namespace belongs to the entry Kustomization, so a private repo's entry can put an encrypted
+# Secret in it (hello-extra) in the same pass.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: hello
