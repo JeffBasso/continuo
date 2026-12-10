@@ -6,14 +6,14 @@ One paste takes a Windows PC (Hyper-V) or a freshly installed Proxmox VE host to
 the other. Each release (tag `bootstrap-v<n>`) is made by this repo's own workflow, which fills in the paste below
 with the hash of the file it uploaded. What changed: [CHANGELOG.md](CHANGELOG.md).
 
-Release: `bootstrap-v10`
+Release: `bootstrap-v13`
 
 ## Hyper-V, on this PC
 Windows 11 Pro, Enterprise or Education (Home has no Hyper-V). Open **Windows PowerShell** (not as administrator)
 and paste:
 
 ```powershell
-$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v10/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '3894C7D17A20196BAC93BB5E620CB015EA2C1DBAE13290D512873876BF75D5EF') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target hyperv
+$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v13/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '617141A0424080DBBF94A4E9634B9AD1CFF31CD028489DFD776799BA09C583DA') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target hyperv
 ```
 
 ## Proxmox VE 8 or 9, from this PC
@@ -21,7 +21,7 @@ The script runs on the PC and reaches the host over SSH as `root`. Put your host
 `<name or IP>`:
 
 ```powershell
-$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v10/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '3894C7D17A20196BAC93BB5E620CB015EA2C1DBAE13290D512873876BF75D5EF') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target proxmox -ProxmoxHost <name or IP>
+$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v13/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '617141A0424080DBBF94A4E9634B9AD1CFF31CD028489DFD776799BA09C583DA') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target proxmox -ProxmoxHost <name or IP>
 ```
 
 The paste checks the file's SHA-256 before it runs anything. If the hash doesn't match, it stops and runs nothing.
@@ -51,7 +51,7 @@ folder: no account, no keys, no prompts.
 To have it watch a private repo of your own instead, add `-Temperament <owner>/<name>` to the end of the paste. It
 watches that repo's `clusters/test` folder; add `-Environment prod` for `clusters/prod`. It reads the repo's read-only
 deploy key and the environment's age key from 1Password (vaults `continuo-test` and `continuo-prod`), asks once for
-each vault's service account token and keeps it encrypted to your Windows account. A throwaway VM (`-Throwaway`) is
+each vault's service account token and keeps it encrypted to your Windows account. A throwaway VM (`-Throwaway`, Proxmox only) is
 always `test`. A cluster that already watches one folder is never moved to another by a rerun: the run stops and
 says what it watches now.
 
