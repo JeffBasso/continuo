@@ -3294,6 +3294,8 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
 
         if (-not $target) { Write-KbLine fail 'Say which target: -Target hyperv or -Target proxmox'; return 1 }
         if ($target -eq 'proxmox' -and -not $Bound['ProxmoxHost']) { Write-KbLine fail '-Target proxmox needs -ProxmoxHost <name or IP>'; return 1 }
+        # Hyper-V makes one VM and has no throwaway: ignoring the switch would run on the kept VM.
+        if ($target -eq 'hyperv' -and $Bound['Throwaway']) { Write-KbLine fail '-Throwaway is Proxmox only: on Hyper-V it would run on the kept VM; nothing was changed'; return 1 }
         # Flux: the temperament repo and its environment folder. A throwaway is always test, so it can never
         # be given prod's keys.
         $temperament = [string]$Bound['Temperament']
@@ -3309,7 +3311,7 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         $over = @{}
         foreach ($k in 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'ProxmoxIp') { if ($Bound.ContainsKey($k)) { $over[$k] = $Bound[$k] } }
         $config = Get-KbConfig $over
-        # The Proxmox target's host and -Throwaway ride in the config; Hyper-V ignores them.
+        # The Proxmox target's host and -Throwaway ride in the config (Hyper-V refuses -Throwaway above).
         $config.ProxmoxHost = [string]$Bound['ProxmoxHost']
         $config.Throwaway = [bool]$Bound['Throwaway']
         $config.Temperament = $temperament

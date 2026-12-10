@@ -51,7 +51,7 @@ folder: no account, no keys, no prompts.
 To have it watch a private repo of your own instead, add `-Temperament <owner>/<name>` to the end of the paste. It
 watches that repo's `clusters/test` folder; add `-Environment prod` for `clusters/prod`. It reads the repo's read-only
 deploy key and the environment's age key from 1Password (vaults `continuo-test` and `continuo-prod`), asks once for
-each vault's service account token and keeps it encrypted to your Windows account. A throwaway VM (`-Throwaway`) is
+each vault's service account token and keeps it encrypted to your Windows account. A throwaway VM (`-Throwaway`, Proxmox only) is
 always `test`. A cluster that already watches one folder is never moved to another by a rerun: the run stops and
 says what it watches now.
 
