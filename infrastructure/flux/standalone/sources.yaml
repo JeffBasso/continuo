@@ -38,12 +38,30 @@ spec:
     kind: GitRepository
     name: continuo
 ---
+# The cluster's network, the manifest the paste applied inside the VM, so Flux adopts it with no change. Never pruned:
+# taking it out of Git must not cut the network.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cilium
+  namespace: flux-system
+spec:
+  interval: 1h
+  path: ./infrastructure/cilium/src
+  prune: false
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+---
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
   name: hello
   namespace: flux-system
 spec:
+  dependsOn:
+    - name: cilium
   interval: 10m
   path: ./apps/hello/src
   prune: true

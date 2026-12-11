@@ -20,6 +20,7 @@ Built bottom-up, each layer on the one below:
 | Component | Layer | What it does |
 |---|---|---|
 | [bootstrap](infrastructure/bootstrap/) | Infrastructure | the one paste: Hyper-V or Proxmox to K3s, with a Kubernetes MCP server for Claude |
+| [cilium](infrastructure/cilium/) | Infrastructure | the cluster's network, in place of flannel and kube-proxy, with Hubble to see the flows |
 | [flux](infrastructure/flux/) | Infrastructure | Flux, which the paste installs last: from then on the cluster follows Git |
 | [hello](apps/hello/) | Apps | a one-line web server that proves the cluster follows Git |
 

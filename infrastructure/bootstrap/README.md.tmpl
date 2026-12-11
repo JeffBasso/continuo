@@ -1,7 +1,8 @@
 # Bootstrap
 
 One paste takes a Windows PC (Hyper-V) or a freshly installed Proxmox VE host to a working single-node Kubernetes
-(K3s) cluster that Claude can drive. It is the first component of [Continuo](../../README.md)'s infrastructure layer.
+(K3s) cluster that Claude can drive, with [Cilium](../cilium/) as its network. It is the first component of
+[Continuo](../../README.md)'s infrastructure layer.
 `src/` holds the built script, `kit-bootstrap.ps1`, and its `SHA256SUMS`; `tests/check-sums.sh` checks one against
 the other. Each release (tag `bootstrap-v<n>`) is made by this repo's own workflow, which fills in the paste below
 with the hash of the file it uploaded. What changed: [CHANGELOG.md](CHANGELOG.md).
@@ -51,8 +52,8 @@ folder: no account, no keys, no prompts.
 To have it watch a private repo of your own instead, add `-Temperament <owner>/<name>` to the end of the paste. It
 watches that repo's `clusters/test` folder; add `-Environment prod` for `clusters/prod`. It reads the repo's read-only
 deploy key and the environment's age key from 1Password (vaults `continuo-test` and `continuo-prod`), asks once for
-each vault's service account token and keeps it encrypted to your Windows account. A throwaway VM (`-Throwaway`, Proxmox only) is
-always `test`. A cluster that already watches one folder is never moved to another by a rerun: the run stops and
+each vault's service account token and keeps it encrypted to your Windows account. A throwaway VM (`-Throwaway`, its own VM
+`kit-test-<name>` next to the kept one, on Hyper-V or Proxmox) is always `test`. A cluster that already watches one folder is never moved to another by a rerun: the run stops and
 says what it watches now.
 
 ## Afterwards

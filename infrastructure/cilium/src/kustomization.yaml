@@ -1,0 +1,6 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Cilium, the cluster's network: the chart rendered once at a pinned version (tests/render.sh, ../values.yaml).
+# An upgrade is a new render of install.yaml and its line in SHA256SUMS; Flux then applies it.
+resources:
+  - install.yaml

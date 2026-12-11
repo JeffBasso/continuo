@@ -1,0 +1,30 @@
+# The values src/install.yaml is rendered from (tests/render.sh), so anyone can render it again and get the same bytes.
+# Every cluster is one node, so one manifest fits them all.
+# - Cilium replaces kube-proxy and reaches the API on the node itself, with no Service routing yet.
+# - IPAM from Kubernetes: K3s still gives each node its pod range. Cilium's own default pool would overlap
+#   the kit's Hyper-V NAT.
+# - Hubble: relay, metrics and the UI, with no ingress (port-forward only). Its certificates are made in the cluster
+#   by a job (cronJob), never by the render, so no private key is ever in this public file.
+kubeProxyReplacement: true
+k8sServiceHost: 127.0.0.1
+k8sServicePort: 6443
+ipam:
+  mode: kubernetes
+operator:
+  replicas: 1
+hubble:
+  enabled: true
+  metrics:
+    enabled:
+      - dns
+      - drop
+      - tcp
+      - flow
+  relay:
+    enabled: true
+  ui:
+    enabled: true
+  tls:
+    auto:
+      enabled: true
+      method: cronJob

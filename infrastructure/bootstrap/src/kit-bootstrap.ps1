@@ -57,7 +57,19 @@ fetch '{{INSTALL_URL}}' /usr/local/lib/kit/install.sh '{{INSTALL_SHA256}}' insta
 echo "kit-bootstrap: k3s and install.sh match their pins; installing K3s {{K3S_VERSION}}"
 INSTALL_K3S_SKIP_DOWNLOAD=true INSTALL_K3S_VERSION='{{K3S_VERSION}}' sh /usr/local/lib/kit/install.sh || fail "install.sh failed (exit $?)"
 
-for i in $(seq 1 120); do
+# Cilium: K3s runs with no flannel and no kube-proxy, so the node can't be Ready until it's in. The seed put the
+# manifest here; it must still match the hash the PC pinned. The API answers well before the node is Ready.
+api=no
+for i in $(seq 1 60); do
+  if /usr/local/bin/k3s kubectl get --raw /readyz >/dev/null 2>&1; then api=yes; break; fi
+  sleep 5
+done
+[ "$api" = yes ] || fail "the K3s API didn't answer 5 minutes after K3s started"
+sha256sum -c --status /var/lib/kit/cilium-lkg.yaml.sha256 || fail "cilium: the manifest's sha256 doesn't match the seed"
+/usr/local/bin/k3s kubectl apply --server-side --field-manager=kit-bootstrap -f /var/lib/kit/cilium-lkg.yaml >/dev/null || fail "cilium: apply failed (exit $?)"
+echo "kit-bootstrap: Cilium {{CILIUM_VERSION}} applied; waiting for the node"
+
+for i in $(seq 1 180); do
   s=$(/usr/local/bin/k3s kubectl get node '{{NAME}}' -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
   if [ "$s" = "True" ]; then
     touch /etc/cloud/cloud-init.disabled
@@ -67,7 +79,7 @@ for i in $(seq 1 120); do
   fi
   sleep 5
 done
-fail "node {{NAME}} was not Ready 10 minutes after K3s started"
+fail "node {{NAME}} was not Ready 15 minutes after Cilium was applied"
 '@
 $script:KbData['cloud-init/user-data.tmpl'] = @'
 #cloud-config
@@ -100,7 +112,21 @@ write_files:
     content: |
       write-kubeconfig-mode: "0600"
       node-name: {{NAME}}
+      flannel-backend: "none"
+      disable-network-policy: true
+      disable-kube-proxy: true
 {{TLS_SAN}}      token: {{TOKEN}}
+  # Cilium, the cluster's network: bootstrap.sh checks and applies it before the node can be Ready. It stays here as
+  # the last-known-good copy for break-glass (continuo's infrastructure/cilium/README.md).
+  - path: /var/lib/kit/cilium-lkg.yaml
+    owner: root:root
+    permissions: '0600'
+    encoding: gz+b64
+    content: {{CILIUM_GZ_B64}}
+  - path: /var/lib/kit/cilium-lkg.yaml.sha256
+    owner: root:root
+    permissions: '0600'
+    content: "{{CILIUM_SHA256}}  /var/lib/kit/cilium-lkg.yaml\n"
   - path: /usr/local/lib/kit/bootstrap.sh
     owner: root:root
     permissions: '0700'
@@ -115,13 +141,15 @@ $script:KbData['defaults.psd1'] = @'
 @{
     Name           = 'kit-k3s'
     Cpu            = 4
-    MemoryGiB      = 12
+    MemoryGiB      = 24               # Proxmox; Hyper-V uses HyperVMemoryGiB unless -MemoryGiB is given
+    HyperVMemoryGiB = 12              # a desktop PC: the VM plus 4 GiB for Windows must be free
     DiskGiB        = 100
     WaitMinutes    = 15
 
     # Hyper-V: the VM's static address on kit-nat, clear of .10 and .20, which other kit VMs may use.
     Switch         = 'kit-nat'
     Address        = '10.47.0.30'
+    ThrowawayAddress = '10.47.0.31'   # -Throwaway's VM, kit-test-<Name>, next to the kept one
     PrefixLength   = 24
     Gateway        = '10.47.0.1'
     NatPrefix      = '10.47.0.0/24'
@@ -156,6 +184,7 @@ $script:KbData['pins.psd1'] = @'
     KubectlVersion = 'v1.37.2'
     McpVersion   = 'v0.1.3'
     FluxVersion  = 'v2.10.1'           # deploy/images/pins.env FLUX_VERSION
+    CiliumVersion = 'v1.20.5'          # deploy/images/pins.env CILIUM_VERSION
     # GitHub's SSH host keys, for the temperament deploy key's known_hosts (no trust on first use). From
     # https://api.github.com/meta (ssh_keys), 2026-12-06.
     GitHubKnownHosts = @(
@@ -209,6 +238,14 @@ $script:KbData['pins.psd1'] = @'
             Url    = 'https://github.com/fluxcd/flux2/releases/download/v2.10.1/install.yaml'
             Sha256 = '4db2fb9ce179622327d3a9a36a765bbfc0329fd50690e8d37da7dd0918b09392'
             Source = 'deploy/images/pins.env FLUX_INSTALL_SHA256; checked by downloading it, 2026-12-06'
+        }
+        # Cilium, the cluster's network: the chart rendered once into continuo (infrastructure/cilium, its values.yaml and
+        # tests/render.sh). The paste puts it in the seed and the VM applies it. The tag is made at publish time, so the
+        # Url is main and the hash is the pin; an upgrade changes the file and this pin in one PR.
+        'cilium-install' = @{
+            Url    = 'https://raw.githubusercontent.com/JeffBasso/continuo/main/infrastructure/cilium/src/install.yaml'
+            Sha256 = 'b23892c50fe7ca59f48067467db3268891849b2ad532b01a2c70786c4fc12e34'
+            Source = 'deploy/images/pins.env CILIUM_INSTALL_SHA256; Cilium 1.20.5 rendered in CI (cilium-ci.yml), vendored in public/continuo/infrastructure/cilium/src, 2026-12-10'
         }
         # The 1Password CLI, only for a paste with -Temperament. ExeSha256 is op.exe inside the zip.
         op = @{
@@ -901,7 +938,9 @@ function New-KbSeed {
         K3S_SHA256     = $pins.Pins.k3s.Sha256
         INSTALL_URL    = $pins.Pins['k3s-install'].Url
         INSTALL_SHA256 = $pins.Pins['k3s-install'].Sha256
+        CILIUM_VERSION = $pins.CiliumVersion
     }
+    $cilium = [IO.File]::ReadAllBytes((Get-KbCiliumManifest))
 
     # The API's address goes in the certificate: Hyper-V's static one, or Proxmox's -ProxmoxIp when it is set
     # (K3s adds a DHCP address by itself, spec 5.6).
@@ -919,6 +958,8 @@ function New-KbSeed {
         TLS_SAN          = $sanText
         TOKEN            = $Token
         BOOTSTRAP_SH_B64 = [Convert]::ToBase64String((New-Object Text.UTF8Encoding $false).GetBytes($sh))
+        CILIUM_GZ_B64    = ConvertTo-KbGzipBase64 $cilium
+        CILIUM_SHA256    = Get-KbBytesSha256 $cilium
     }
     $seed = @{
         'user-data' = $user
@@ -944,6 +985,24 @@ function New-KbSeed {
         $seed['network-config'] += "`n"
     }
     return $seed
+}
+
+# The Cilium manifest the seed carries: the pinned download, hash-checked (and cached) by Save-KbDownload.
+function Get-KbCiliumManifest {
+    return (Save-KbDownload -Pin (Get-KbPins)['cilium-install'] -Name "cilium-install-$((Get-KbPinData).CiliumVersion).yaml")
+}
+
+function ConvertTo-KbGzipBase64([byte[]]$Bytes) {
+    $ms = New-Object IO.MemoryStream
+    $gz = New-Object IO.Compression.GZipStream $ms, ([IO.Compression.CompressionMode]::Compress)
+    $gz.Write($Bytes, 0, $Bytes.Length)
+    $gz.Dispose()
+    return [Convert]::ToBase64String($ms.ToArray())
+}
+
+function Get-KbBytesSha256([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return (-join ($sha.ComputeHash($Bytes) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
 }
 
 # Each line of a private key, and the whole key, so neither can reach a log.
@@ -1342,9 +1401,26 @@ function Test-KbPrefixOverlap([string]$A, [string]$B) {
     return ($x.Start -le $y.End -and $y.Start -le $x.End)
 }
 
+# ---- The run's settings. A -Throwaway run is its own VM, kit-test-<Name> at ThrowawayAddress, with its own record,
+# kubeconfig, token and MCP entry (slot hyperv-test), so it never reads or changes the kept VM's.
+function Set-KbHvConfig([hashtable]$Config) {
+    $c = @{}
+    foreach ($k in $Config.Keys) { $c[$k] = $Config[$k] }
+    $c.Throwaway = [bool]$Config.Throwaway
+    # MemoryGiB is the Proxmox VM's size; a PC's VM is HyperVMemoryGiB unless -MemoryGiB was given.
+    if (-not $Config.MemoryGiBGiven -and $Config.HyperVMemoryGiB) { $c.MemoryGiB = [int]$Config.HyperVMemoryGiB }
+    if ($c.Throwaway) {
+        $c.Name = 'kit-test-' + [string]$Config.Name
+        $c.Address = [string]$Config.ThrowawayAddress
+    }
+    $script:KbHvConfig = $c
+    return $c
+}
+
 # ---- The run record and the recorded VM
 function Get-KbHvHostName { return [string]$env:COMPUTERNAME }
-function Get-KbHvRecord { return (Get-KbRunRecord 'hyperv' (Get-KbHvHostName)) }
+function Get-KbHvRecordName { if ($script:KbHvConfig.Throwaway) { return 'test' } else { return '' } }
+function Get-KbHvRecord { return (Get-KbRunRecord 'hyperv' (Get-KbHvHostName) (Get-KbHvRecordName)) }
 
 function Use-KbHvRecord {
     $c = $script:KbHvConfig
@@ -1355,6 +1431,7 @@ function Use-KbHvRecord {
     }
     $r = @{ RunId = (New-KbRunId); Target = 'hyperv'; Host = (Get-KbHvHostName); VmName = [string]$c.Name; VmId = ''; Address = [string]$c.Address
         Created = [DateTime]::UtcNow.ToString('o'); HostChanges = @(); VmComplete = $false; Ready = $false }
+    if ($c.Throwaway) { $r.RecordName = 'test'; $r.Throwaway = $true }
     Save-KbRunRecord $r
     return $r
 }
@@ -1376,7 +1453,9 @@ function Get-KbHvFiles {
     $p = Get-KbPaths
     $dir = Join-Path $p.VmRoot $c.Name
     $serial = (Get-KbPinData).UbuntuSerial
+    $slot = if ($c.Throwaway) { 'hyperv-test' } else { 'hyperv' }
     return @{
+        Slot       = $slot
         Dir        = $dir
         Disk       = Join-Path $dir "$($c.Name).vhdx"
         NewDisk    = Join-Path $dir "$($c.Name).new.vhdx"
@@ -1387,10 +1466,10 @@ function Get-KbHvFiles {
         Qemu       = Join-Path $p.Bin 'qemu-img\qemu-img.exe'
         QemuPin    = Join-Path $p.Bin 'qemu-img\.pin'
         Kubectl    = Join-Path $p.Bin 'kubectl.exe'
-        Kubeconfig = Join-Path $p.Kube 'pcb-kit-hyperv.yaml'
+        Kubeconfig = Join-Path $p.Kube "pcb-kit-$slot.yaml"
         Server     = "https://$($c.Address):6443"
-        Context    = 'pcb-kit-hyperv'
-        TokenName  = 'pcb-kit/hyperv/k3s-token'
+        Context    = "pcb-kit-$slot"
+        TokenName  = "pcb-kit/$slot/k3s-token"
     }
 }
 
@@ -1682,8 +1761,7 @@ function Set-KbHvUserEnv {
 
 # ---- The steps
 function Get-KbHvSteps([hashtable]$Config) {
-    $script:KbHvConfig = $Config
-    $c = $Config
+    $c = Set-KbHvConfig $Config
     return @(
         (New-KbStep -Name 'Preflight' -Phase cluster -Check { Test-KbHvPreflight } -Do { })
         (New-KbStep -Name 'Hyper-V' -Phase cluster -Restart -Check { Test-KbHvFeature } -Do { Enable-KbHvFeature })
@@ -1707,7 +1785,7 @@ function Get-KbHvSteps([hashtable]$Config) {
 # -Remove: only the VM whose Notes carry the record's RunId, then its folder, its known_hosts line, the kubeconfig,
 # the token and the record. kit-nat stays (other VMs may share it). Returns the exit code.
 function Remove-KbHvRun([hashtable]$Config) {
-    $script:KbHvConfig = $Config
+    $Config = Set-KbHvConfig $Config
     $f = Get-KbHvFiles
     $rec = Get-KbHvRecord
     if (-not $rec) { Write-KbLine ok 'hyperv: nothing to remove (no run record on this PC)'; return 0 }
@@ -1733,14 +1811,14 @@ function Remove-KbHvRun([hashtable]$Config) {
         if (($keep -join ';') -ne $cur) { Set-KbUserEnv -Name 'KUBECONFIG' -Value ($keep -join ';') }
     }
     Invoke-KbCredDelete -Target $f.TokenName
-    Remove-KbMcp -Target 'hyperv' -Kubeconfig $f.Kubeconfig
-    Remove-Item -LiteralPath (Get-KbRunRecordPath 'hyperv' (Get-KbHvHostName)) -Force
+    Remove-KbMcp -Target $f.Slot -Kubeconfig $f.Kubeconfig
+    Remove-Item -LiteralPath (Get-KbRunRecordPath 'hyperv' (Get-KbHvHostName) (Get-KbHvRecordName)) -Force
     Write-KbLine ok "hyperv: removed what this install made; kit-nat stays (other installs may share it)"
     return 0
 }
 
-# The cluster steps, Flux (the last cluster steps), then the MCP phase on this target's kubeconfig.
-$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbMcpSteps -Config $Config -Target 'hyperv' -Kubeconfig $k }
+# The cluster steps, Cilium, Flux (the last cluster steps), then the MCP phase on this target's kubeconfig.
+$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbCiliumSteps -Config $Config -Kubeconfig $k; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbMcpSteps -Config $Config -Target (Get-KbHvFiles).Slot -Kubeconfig $k }
 $script:KbRemovers['hyperv'] = { param($Config) Remove-KbHvRun $Config }
 
 # ---- src/20-Proxmox.ps1 ----
@@ -2373,8 +2451,8 @@ function Uninstall-KbPxHostChanges([hashtable]$Config) {
     return 0
 }
 
-# The cluster steps, Flux (the last cluster steps), then the MCP phase on this slot's kubeconfig.
-$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbFluxSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
+# The cluster steps, Cilium, Flux (the last cluster steps), then the MCP phase on this slot's kubeconfig.
+$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbCiliumSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbFluxSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
 $script:KbRemovers['proxmox'] = { param($Config) Remove-KbPxRun $Config }
 $script:KbUninstallers['proxmox'] = { param($Config) Uninstall-KbPxHostChanges $Config }
 
@@ -2969,6 +3047,70 @@ function Remove-KbMcp([string]$Target, [string]$Kubeconfig) {
     }
 }
 
+# ---- src/35-Cilium.ps1 ----
+# Cilium, the cluster's network. The VM's own bootstrap.sh applies the manifest from the seed before the node
+# can be Ready (K3s runs with no flannel and no kube-proxy); this step checks the network on every paste.
+# - A Cilium DaemonSet that is there is never applied again, whatever its version: Flux may have upgraded it.
+# - A cluster that still runs flannel is never converted: the step stops, says to rebuild it, and changes nothing.
+# - Only a cluster with no network at all gets the pinned manifest from here.
+# The step reads its state from $script:KbCilium (no closures: a closure can't see the built file's functions).
+
+function Invoke-KbCiliumKubectl([string[]]$ArgumentList, [int]$TimeoutSec = 120) {
+    return (Invoke-KbProcess -FilePath (Get-KbKubectlPath) -ArgumentList (@('--kubeconfig', $script:KbCilium.Kubeconfig) + @($ArgumentList)) -TimeoutSec $TimeoutSec)
+}
+
+# The DaemonSet kube-system/cilium as dictionaries, or $null when there is none.
+function Get-KbCiliumDaemonSet {
+    $r = Invoke-KbCiliumKubectl -ArgumentList @('get', 'daemonset', 'cilium', '-n', 'kube-system', '-o', 'json', '--request-timeout=20s') -TimeoutSec 60
+    if ($r.Exit -ne 0) {
+        if ([string]$r.Err -match 'NotFound|not found') { return $null }
+        throw "kubectl get daemonset cilium: $(Hide-KbSecret ([string]$r.Err).Trim())"
+    }
+    return (ConvertFrom-KbJson ([string]$r.Out))
+}
+
+function Test-KbFlannelNode {
+    $r = Invoke-KbCiliumKubectl -ArgumentList @('get', 'nodes', '-o', 'json', '--request-timeout=20s') -TimeoutSec 60
+    if ($r.Exit -ne 0) { throw "kubectl get nodes: $(Hide-KbSecret ([string]$r.Err).Trim())" }
+    $o = ConvertFrom-KbJson ([string]$r.Out)
+    foreach ($n in @($o['items'])) {
+        $a = $n['metadata']['annotations']
+        if ($a -is [Collections.IDictionary] -and @($a.Keys | Where-Object { $_ -like 'flannel.alpha.coreos.com/*' }).Count) { return $true }
+    }
+    return $false
+}
+
+function Test-KbCiliumReady($Ds) {
+    $want = [int](Get-KbField $Ds 'status', 'desiredNumberScheduled')
+    return ($want -gt 0 -and [int](Get-KbField $Ds 'status', 'numberReady') -eq $want)
+}
+
+function Test-KbCilium {
+    if (-not (Test-Path -LiteralPath $script:KbCilium.Kubeconfig)) { return 'todo' }
+    $ds = Get-KbCiliumDaemonSet
+    if ($null -ne $ds) {
+        if (Test-KbCiliumReady $ds) { return 'done' }
+        return 'todo'
+    }
+    if (Test-KbFlannelNode) { return (New-KbUnknown 'network: flannel; rebuild with -Remove, then rerun; nothing was changed') }
+    return 'todo'
+}
+
+function Install-KbCilium {
+    if ($null -eq (Get-KbCiliumDaemonSet)) {
+        $r = Invoke-KbCiliumKubectl -ArgumentList @('apply', '--server-side', '--field-manager=kit-bootstrap', '-f', (Get-KbCiliumManifest)) -TimeoutSec 300
+        if ($r.Exit -ne 0) { throw "kubectl apply of the Cilium manifest failed (exit $($r.Exit)): $(Hide-KbSecret ([string]$r.Err).Trim())" }
+    }
+    $sec = [Math]::Max(60, [int]$script:KbCilium.Config.WaitMinutes * 60)
+    $r = Invoke-KbCiliumKubectl -ArgumentList @('-n', 'kube-system', 'rollout', 'status', 'ds/cilium', "--timeout=$($sec)s") -TimeoutSec ($sec + 60)
+    if ($r.Exit -ne 0) { throw "Cilium was not Ready after $sec seconds: $(Hide-KbSecret (([string]$r.Err) + ([string]$r.Out)).Trim())" }
+}
+
+function Get-KbCiliumSteps([hashtable]$Config, [string]$Kubeconfig) {
+    $script:KbCilium = @{ Config = $Config; Kubeconfig = $Kubeconfig }
+    return @((New-KbStep -Name 'Cilium' -Phase cluster -Check { Test-KbCilium } -Do { Install-KbCilium }))
+}
+
 # ---- src/40-Flux.ps1 ----
 # Flux, the last cluster-phase step. The PC applies Flux's pinned install.yaml with kubectl, then the source
 # objects, so the cluster never writes to Git. Without -Temperament Flux watches the public continuo base; with it,
@@ -3237,7 +3379,7 @@ function Test-KbFluxSynced {
 function Get-KbFluxStatusText {
     $out = foreach ($o in @(
             @('gitrepository', $script:KbFlux.Source.Repo), @('gitrepository', 'continuo'),
-            @('kustomization', 'cluster'), @('kustomization', 'flux'), @('kustomization', 'hello'))) {
+            @('kustomization', 'cluster'), @('kustomization', 'flux'), @('kustomization', 'cilium'), @('kustomization', 'hello'))) {
         try { $x = Get-KbKubeObject -Kind $o[0] -Name $o[1] } catch { $x = $null }
         if ($null -eq $x) { continue }
         $c = Get-KbCondition $x 'Ready'
@@ -3294,8 +3436,6 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
 
         if (-not $target) { Write-KbLine fail 'Say which target: -Target hyperv or -Target proxmox'; return 1 }
         if ($target -eq 'proxmox' -and -not $Bound['ProxmoxHost']) { Write-KbLine fail '-Target proxmox needs -ProxmoxHost <name or IP>'; return 1 }
-        # Hyper-V makes one VM and has no throwaway: ignoring the switch would run on the kept VM.
-        if ($target -eq 'hyperv' -and $Bound['Throwaway']) { Write-KbLine fail '-Throwaway is Proxmox only: on Hyper-V it would run on the kept VM; nothing was changed'; return 1 }
         # Flux: the temperament repo and its environment folder. A throwaway is always test, so it can never
         # be given prod's keys.
         $temperament = [string]$Bound['Temperament']
@@ -3311,9 +3451,10 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         $over = @{}
         foreach ($k in 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'ProxmoxIp') { if ($Bound.ContainsKey($k)) { $over[$k] = $Bound[$k] } }
         $config = Get-KbConfig $over
-        # The Proxmox target's host and -Throwaway ride in the config (Hyper-V refuses -Throwaway above).
+        # The Proxmox target's host and -Throwaway ride in the config; on both targets a throwaway is its own VM.
         $config.ProxmoxHost = [string]$Bound['ProxmoxHost']
         $config.Throwaway = [bool]$Bound['Throwaway']
+        $config.MemoryGiBGiven = $Bound.ContainsKey('MemoryGiB')
         $config.Temperament = $temperament
         $config.Environment = $environment
 
