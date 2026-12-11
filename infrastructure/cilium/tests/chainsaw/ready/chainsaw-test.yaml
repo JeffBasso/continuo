@@ -1,0 +1,43 @@
+# The cluster's network works: the Cilium agent runs Ready on every node, the operator is Available, and the agent
+# reports itself healthy (cilium-dbg status --brief says OK). No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: ready
+spec:
+  description: Cilium's agent is Ready on every node, its operator is Available, and the agent reports OK.
+  timeouts:
+    assert: 3m
+    exec: 2m
+  steps:
+    - name: agent and operator
+      try:
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: DaemonSet
+              metadata:
+                name: cilium
+                namespace: kube-system
+              status:
+                (numberReady == desiredNumberScheduled && desiredNumberScheduled > `0`): true
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: cilium-operator
+                namespace: kube-system
+              status:
+                (conditions[?type == 'Available']):
+                  - status: 'True'
+    - name: the agent reports OK
+      try:
+        - script:
+            content: |
+              set -eu
+              # stdout only: kubectl notes the defaulted container on stderr.
+              out="$(kubectl -n kube-system exec ds/cilium -- cilium-dbg status --brief 2>/dev/null)" || {
+                echo "cilium-dbg status failed:"; kubectl -n kube-system exec ds/cilium -- cilium-dbg status || true; exit 1; }
+              [ "$out" = OK ] || { echo "cilium-dbg status --brief says '$out', want OK"; exit 1; }
+              echo "cilium: OK"

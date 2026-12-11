@@ -1,0 +1,190 @@
+name: Chainsaw
+
+# The full Chainsaw suite on every commit to main: a throwaway K3s at the pinned version, the pinned Flux, and
+# infrastructure/flux/standalone applied with the continuo source held at that exact commit. Once Flux reports the
+# source and every Kustomization Ready at it, every component's tests/chainsaw/ runs, and the commit gets a
+# "chainsaw" status: success, failure, or error when a newer commit cancelled the run. Only a commit with
+# "chainsaw: success" may be promoted to a production cluster.
+# Only the newest commit is tested to completion: a newer push cancels an older run still going.
+# A failed check is reported by a separate job, which runs no test code and alone holds the issue token.
+# A run by hand with "break" set makes the hello check fail on purpose (the demo): it writes "chainsaw-demo", never
+# "chainsaw", and never cancels a real run.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'The commit to test; empty for the head of main'
+        required: false
+        default: ''
+      break:
+        description: 'Demo: make the hello check fail on purpose (writes chainsaw-demo, never chainsaw)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ inputs.break && format('chainsaw-demo-{0}', github.run_id) || 'chainsaw' }}
+  cancel-in-progress: ${{ !inputs.break }}
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      statuses: write
+      contents: read
+    env:
+      CONTEXT: ${{ inputs.break && 'chainsaw-demo' || 'chainsaw' }}
+      BREAK: ${{ inputs.break && '1' || '' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: The commit to test
+        id: sha
+        env:
+          INPUT_SHA: ${{ inputs.sha }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = push ]; then sha="$GITHUB_SHA"
+          else sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/${INPUT_SHA:-main}" --jq .sha)"; fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::no such commit: '${INPUT_SHA:-main}'"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Testing $sha ($CONTEXT)" >> "$GITHUB_STEP_SUMMARY"
+      - name: Status pending
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=pending -f context="$CONTEXT" \
+            -f target_url="$RUN_URL" -f description="Running the full Chainsaw suite" > /dev/null
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.sha.outputs.sha }}
+          persist-credentials: false
+      - name: K3s at the pinned version
+        run: bash .github/scripts/chainsaw.sh k3s-stock
+      - name: Cilium, the cluster's network
+        run: bash .github/scripts/chainsaw.sh cni
+      - name: flux and chainsaw (pinned, sha256-checked)
+        run: bash .github/scripts/chainsaw.sh tools
+      - name: Flux at the pinned version
+        run: bash .github/scripts/chainsaw.sh flux-install
+      - name: The standalone entry, held at this commit
+        run: bash .github/scripts/chainsaw.sh apply git "${{ steps.sha.outputs.sha }}"
+      - name: Flux reconciled everything at this commit
+        env:
+          RESULT_SHA: ${{ steps.sha.outputs.sha }}
+        run: bash .github/scripts/chainsaw.sh wait
+      - name: Every component's tests
+        env:
+          RESULT_SHA: ${{ steps.sha.outputs.sha }}
+        run: |
+          comps="$(for d in infrastructure/*/tests/chainsaw apps/*/tests/chainsaw platform/*/tests/chainsaw plugins/*/tests/chainsaw; do
+                     [ -d "$d" ] && basename "$(dirname "$(dirname "$d")")"; done | sort)"
+          # flux first: it's the one that says Flux delivered the rest.
+          bash .github/scripts/chainsaw.sh test $(printf '%s\n' "$comps" | grep -x flux) $(printf '%s\n' "$comps" | grep -vx flux)
+      - name: Run times
+        if: ${{ !cancelled() }}
+        run: bash .github/scripts/chainsaw.sh summary
+      - name: Result and reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chainsaw-result
+          path: |
+            ${{ runner.temp }}/chainsaw/result.json
+            ${{ runner.temp }}/chainsaw/reports
+          if-no-files-found: ignore
+      - name: Status
+        if: ${{ always() && steps.sha.outputs.sha != '' }}
+        env:
+          SHA: ${{ steps.sha.outputs.sha }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          case "$JOB_STATUS" in
+            success)   state=success; desc="Every Chainsaw test passed" ;;
+            cancelled) state=error;   desc="cancelled: a newer commit is being tested" ;;
+            *)         state=failure; desc="Failed: $(jq -r 'if .setup then "Flux did not reconcile this commit" else [.failed[] | .component + "/" + .check] | join(", ") end' \
+                                         "$RUNNER_TEMP/chainsaw/result.json" 2>/dev/null || echo "see the run")" ;;
+          esac
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state="$state" -f context="$CONTEXT" \
+            -f target_url="$RUN_URL" -f description="${desc:0:139}" > /dev/null
+          echo "$CONTEXT: $state ($desc)" >> "$GITHUB_STEP_SUMMARY"
+
+  # Files, or comments on, one issue per failed check in the maintainers' tracker. It checks out nothing and runs no
+  # test code: it reads the result file, strictly. The token (KIT_ISSUES_TOKEN, issues only) lives in the kit-issues
+  # environment, which only main may use; the tracker is the ISSUES_REPO variable, so a fork files nowhere.
+  report:
+    needs: test
+    if: ${{ always() && needs.test.result == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: kit-issues
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.KIT_ISSUES_TOKEN }}
+      ISSUES_REPO: ${{ vars.ISSUES_REPO }}
+      DEMO: ${{ inputs.break && '1' || '' }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true    # no result file: checked below
+        with:
+          name: chainsaw-result
+          path: ${{ runner.temp }}/in
+      - name: File or comment on the issue for each failed check
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ] || [ -z "$ISSUES_REPO" ]; then
+            echo "::warning::No KIT_ISSUES_TOKEN secret or ISSUES_REPO variable yet: no issue filed. The chainsaw status still says failure."
+            echo "No issue filed: KIT_ISSUES_TOKEN or ISSUES_REPO isn't set yet." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          [[ "$ISSUES_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo "::error::ISSUES_REPO isn't owner/name"; exit 1; }
+          r="$RUNNER_TEMP/in/result.json"
+          [ -f "$r" ] || { echo "::warning::the test job failed before it wrote a result: no issue filed"; exit 0; }
+          jq -e '
+            type == "object" and (.sha | type == "string" and test("^[0-9a-f]{40}$"))
+            and (.setup | type == "boolean") and (.failed | type == "array")
+            and all(.failed[]; (.component | type == "string" and test("^[a-z][a-z0-9-]{0,62}$"))
+                              and (.check | type == "string" and test("^[a-z0-9][a-z0-9-]{0,62}$"))
+                              and (.message | type == "string"))
+          ' "$r" > /dev/null || { echo "::error::the result file isn't what the test job writes"; exit 1; }
+          sha="$(jq -r .sha "$r")"
+          if [ "$(jq -r .setup "$r")" = true ]; then
+            pairs="$(jq -nc '{component: "flux", check: "reconcile", message: "Flux did not report the source and every Kustomization Ready at this commit."}')"
+          else
+            pairs="$(jq -c '.failed[] | .message |= .[0:3000]' "$r")"
+          fi
+          [ -n "$pairs" ] || { echo "::warning::the test job failed before any check ran: no issue filed"; exit 0; }
+          while IFS= read -r p; do
+            comp="$(jq -r .component <<<"$p")"; check="$(jq -r .check <<<"$p")"
+            title="Chainsaw: $comp / $check failed on continuo"
+            [ -z "$DEMO" ] || title="Demo: $title"
+            body="$RUNNER_TEMP/body.md"
+            {
+              if [ -n "$DEMO" ]; then echo "Demo: a deliberate failure from a run by hand with break set. Nothing to fix."
+              else echo "Runs now: continuo ${sha:0:7} failed Chainsaw check $comp/$check, so that commit can't be promoted."; fi
+              echo
+              echo "- Commit: https://github.com/$GITHUB_REPOSITORY/commit/$sha"
+              echo "- Run: $RUN_URL"
+              echo
+              echo '```'
+              jq -r .message <<<"$p"
+              echo '```'
+            } > "$body"
+            n="$(gh issue list -R "$ISSUES_REPO" --state open --search "\"$title\" in:title" --json number,title \
+                   | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')"
+            if [ -n "$n" ]; then
+              gh issue comment "$n" -R "$ISSUES_REPO" --body-file "$body" > /dev/null
+              echo "Commented on the open issue for $comp / $check" >> "$GITHUB_STEP_SUMMARY"
+            elif [ -n "$DEMO" ]; then
+              gh issue create -R "$ISSUES_REPO" --title "$title" --body-file "$body" > /dev/null
+              echo "Filed the demo issue for $comp / $check" >> "$GITHUB_STEP_SUMMARY"
+            else
+              gh issue create -R "$ISSUES_REPO" --title "$title" --body-file "$body" --label claude > /dev/null
+              echo "Filed an issue for $comp / $check" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done <<<"$pairs"

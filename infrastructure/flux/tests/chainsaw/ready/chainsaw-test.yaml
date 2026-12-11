@@ -1,0 +1,50 @@
+# Flux reconciled the tested revision: the continuo source is Ready at it, and every Kustomization the standalone
+# entry declares (but "cluster", which a test run leaves out) is Ready and applied it. One that never showed up
+# fails the test, so a typo in standalone/ can't pass on an empty set.
+# Values (chainsaw test --values): sourceKind (GitRepository or OCIRepository), revision (the source artifact
+# revision Flux must report) and standalone (the path of infrastructure/flux/standalone).
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: ready
+spec:
+  description: Flux reports the continuo source and every Kustomization Ready at the tested revision.
+  timeouts:
+    exec: 2m
+  steps:
+    - name: source and kustomizations
+      try:
+        - script:
+            env:
+              - name: SOURCE_KIND
+                value: ($values.sourceKind)
+              - name: REVISION
+                value: ($values.revision)
+              - name: STANDALONE
+                value: ($values.standalone)
+            content: |
+              set -eu
+              fail=0
+              kind="$(printf '%s' "$SOURCE_KIND" | tr 'A-Z' 'a-z')"
+              ready="$(kubectl -n flux-system get "$kind" continuo -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')"
+              rev="$(kubectl -n flux-system get "$kind" continuo -o jsonpath='{.status.artifact.revision}')"
+              if [ "$ready" != True ] || [ "$rev" != "$REVISION" ]; then
+                echo "source $SOURCE_KIND/continuo: Ready=$ready, revision $rev, want $REVISION"; fail=1
+              fi
+              names="$(kubectl kustomize "$STANDALONE" | awk '
+                /^---/ { k = 0; m = 0; next }
+                /^kind: / { k = ($2 == "Kustomization"); next }
+                /^metadata:/ { m = 1; next }
+                /^[^ ]/ { m = 0 }
+                m && k && /^  name: / { print $2; m = 0 }
+              ' | grep -vx cluster || true)"
+              [ -n "$names" ] || { echo "standalone/ declares no Kustomization but cluster"; exit 1; }
+              for n in $names; do
+                got="$(kubectl -n flux-system get kustomization "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.lastAppliedRevision}' 2>&1)" || got="missing"
+                if [ "$got" != "True $REVISION" ]; then
+                  echo "kustomization $n: '$got', want 'True $REVISION'"; fail=1
+                else
+                  echo "kustomization $n: Ready at $REVISION"
+                fi
+              done
+              exit "$fail"

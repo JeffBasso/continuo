@@ -1,0 +1,79 @@
+# hello is up and answers: the Deployment is Available, and a request from inside the cluster, through the Service,
+# gets back the text the Flux Kustomization gave it.
+# Values (chainsaw test --values): HELLO_TEXT (the text its Flux Kustomization substitutes) and break (any text but empty makes
+# the check expect another answer, so it fails on purpose: the demo of a failing check).
+# The request runs in a short-lived pod that meets the restricted Pod Security level.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: answers
+spec:
+  description: The hello Deployment is Available and its Service answers with HELLO_TEXT.
+  timeouts:
+    assert: 3m
+    exec: 3m
+  steps:
+    - name: available
+      try:
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: hello
+                namespace: hello
+              status:
+                (conditions[?type == 'Available']):
+                  - status: 'True'
+    - name: answers through the service
+      try:
+        - script:
+            env:
+              - name: HELLO_TEXT
+                value: ($values.HELLO_TEXT)
+              - name: BREAK
+                value: ($values.break)
+            content: |
+              set -eu
+              want="$HELLO_TEXT"
+              [ -z "$BREAK" ] || want="$HELLO_TEXT (broken on purpose)"
+              pod="hello-probe-$(date +%s)"
+              kubectl -n hello apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: $pod
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: probe
+                    image: docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+                    command: ["wget", "-qO-", "-T", "10", "http://hello.hello.svc/"]
+                    resources:
+                      requests: {cpu: 10m, memory: 8Mi}
+                      limits: {memory: 16Mi}
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+              EOF
+              phase=""
+              for _ in $(seq 1 90); do
+                phase="$(kubectl -n hello get pod "$pod" -o jsonpath='{.status.phase}')"
+                [ "$phase" = Succeeded ] || [ "$phase" = Failed ] && break
+                sleep 2
+              done
+              got="$(kubectl -n hello logs "$pod" 2>&1 || true)"
+              kubectl -n hello delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+              if [ "$phase" != Succeeded ] || [ "$got" != "$want" ]; then
+                echo "hello answered '$got' (probe pod $phase), want '$want'"; exit 1
+              fi
+              echo "hello answered '$got'"
