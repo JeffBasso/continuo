@@ -1,0 +1,100 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The audit policies: kyverno/policies' own CEL ValidatingPolicies, copied byte for byte into library/ (tests/vendor.sh
+# checks them), with this cluster's settings as patches. Every one reports and blocks nothing, fails open, and leaves
+# the five system namespaces alone; the ones that match a NIST 800-53 control plainly carry its ID (README.md says why).
+resources:
+  # Pod Security Standards, baseline: each control once.
+  - library/disallow-host-process.yaml
+  - library/disallow-host-namespaces.yaml
+  - library/disallow-privileged-containers.yaml
+  - library/disallow-capabilities.yaml
+  - library/disallow-host-path.yaml
+  - library/disallow-host-ports.yaml
+  - library/disallow-host-probes.yaml
+  - library/restrict-apparmor-profiles.yaml
+  - library/disallow-selinux.yaml
+  - library/disallow-proc-mount.yaml
+  - library/restrict-seccomp.yaml
+  - library/restrict-sysctls.yaml
+  # Pod Security Standards, what restricted adds.
+  - library/restrict-volume-types.yaml
+  - library/disallow-privilege-escalation.yaml
+  - library/require-run-as-nonroot.yaml
+  - library/require-run-as-non-root-user.yaml
+  - library/restrict-seccomp-strict.yaml
+  - library/disallow-capabilities-strict.yaml
+  # Best practice.
+  - library/disallow-latest-tag.yaml
+  - library/require-image-checksum.yaml
+  - library/require-pod-requests-limits.yaml
+patches:
+  # Audit only, fail open, and never the five system namespaces (Flux, Cilium and Kyverno must always repair
+  # themselves). The selector also keeps the background scan out of them.
+  - target:
+      group: policies.kyverno.io
+      kind: ValidatingPolicy
+    patch: |-
+      - op: add
+        path: /spec/validationActions
+        value: [Audit]
+      - op: add
+        path: /spec/failurePolicy
+        value: Ignore
+      - op: add
+        path: /spec/matchConstraints/namespaceSelector
+        value:
+          matchExpressions:
+            - key: kubernetes.io/metadata.name
+              operator: NotIn
+              values: [kube-system, kube-public, kube-node-lease, flux-system, kyverno]
+  # NIST 800-53 tags, only where the match is plain (README.md's table gives each one's reason).
+  - target:
+      kind: ValidatingPolicy
+      name: ^(disallow-privileged-containers|disallow-capabilities|disallow-capabilities-strict|disallow-privilege-escalation|require-run-as-nonroot|require-run-as-non-root-user|disallow-host-process)$
+    patch: |-
+      - op: add
+        path: /metadata/annotations/kit.basso~1nist-800-53
+        value: AC-6
+  - target:
+      kind: ValidatingPolicy
+      name: ^disallow-host-namespaces$
+    patch: |-
+      - op: add
+        path: /metadata/annotations/kit.basso~1nist-800-53
+        value: SC-39
+  - target:
+      kind: ValidatingPolicy
+      name: ^(restrict-seccomp|restrict-seccomp-strict)$
+    patch: |-
+      - op: add
+        path: /metadata/annotations/kit.basso~1nist-800-53
+        value: CM-7
+  - target:
+      kind: ValidatingPolicy
+      name: ^(disallow-selinux|restrict-apparmor-profiles)$
+    patch: |-
+      - op: add
+        path: /metadata/annotations/kit.basso~1nist-800-53
+        value: AC-3(3)
+  - target:
+      kind: ValidatingPolicy
+      name: ^require-image-checksum$
+    patch: |-
+      - op: add
+        path: /metadata/annotations/kit.basso~1nist-800-53
+        value: SI-7
+  - target:
+      kind: ValidatingPolicy
+      name: ^disallow-latest-tag$
+    patch: |-
+      - op: add
+        path: /metadata/annotations/kit.basso~1nist-800-53
+        value: CM-2
+  - target:
+      kind: ValidatingPolicy
+      name: ^require-requests-limits$   # library/require-pod-requests-limits.yaml
+    patch: |-
+      - op: add
+        path: /metadata/annotations/kit.basso~1nist-800-53
+        value: SC-6

@@ -1,0 +1,54 @@
+# One pod that breaks every rule of every policy in src/policies. policy-tests.sh puts a copy in "default" (each
+# policy must fail it) and one in each excluded namespace (no policy may report it). @NS@ is the namespace.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: everything-wrong
+  namespace: '@NS@'
+  annotations:
+    container.apparmor.security.beta.kubernetes.io/c: unconfined
+spec:
+  hostNetwork: true
+  hostPID: true
+  hostIPC: true
+  securityContext:
+    runAsUser: 0
+    runAsNonRoot: false
+    seLinuxOptions:
+      type: spc_t
+      user: root
+    seccompProfile:
+      type: Unconfined
+    sysctls:
+      - name: kernel.msgmax
+        value: "65536"
+  volumes:
+    - name: host
+      hostPath:
+        path: /
+  containers:
+    - name: c
+      image: nginx:latest
+      ports:
+        - containerPort: 80
+          hostPort: 80
+      livenessProbe:
+        httpGet:
+          host: 169.254.169.254
+          path: /
+          port: 80
+      securityContext:
+        privileged: true
+        allowPrivilegeEscalation: true
+        runAsUser: 0
+        runAsNonRoot: false
+        procMount: Unmasked
+        capabilities:
+          add: [SYS_ADMIN]
+        appArmorProfile:
+          type: Unconfined
+        windowsOptions:
+          hostProcess: true
+      volumeMounts:
+        - name: host
+          mountPath: /host

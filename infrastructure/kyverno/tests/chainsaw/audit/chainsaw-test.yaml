@@ -1,0 +1,59 @@
+# Audit, not enforce: a pod that breaks the image and resource rules (a :latest tag, no digest, no requests or limits)
+# but meets Pod Security restricted is admitted, and its policy report names it under disallow-latest-tag,
+# require-image-checksum and require-requests-limits, each "fail". The pod need not start.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: audit
+spec:
+  description: A pod breaking three audit rules is admitted and reported under each of them.
+  timeouts:
+    apply: 1m
+    exec: 4m
+  steps:
+    - name: admitted
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: audit-latest
+              spec:
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: pause
+                    image: registry.k8s.io/pause:latest
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+    - name: reported
+      try:
+        - script:
+            env:
+              - name: NS
+                value: ($namespace)
+            content: |
+              set -eu
+              want='disallow-latest-tag require-image-checksum require-requests-limits'
+              uid="$(kubectl -n "$NS" get pod audit-latest -o jsonpath='{.metadata.uid}')"
+              for _ in $(seq 1 90); do
+                got="$(kubectl -n "$NS" get policyreport "$uid" -o json 2>/dev/null |
+                       jq -r '[.results[]? | select(.result == "fail") | .policy] | unique | join(" ")' || true)"
+                missing=""
+                for p in $want; do case " $got " in *" $p "*) ;; *) missing="$missing $p" ;; esac; done
+                [ -n "$missing" ] || { echo "admitted, and reported fail under $want"; exit 0; }
+                sleep 2
+              done
+              echo "the report for audit-latest is missing a fail from:$missing (it has: '${got:-no report}')"
+              kubectl -n "$NS" get policyreport -o yaml || true
+              exit 1

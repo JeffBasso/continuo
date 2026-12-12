@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: empty-capability
+  namespace: default
+spec:
+  containers:
+    - name: c
+      image: nginx:1.27
+      securityContext:
+        capabilities:
+          add: [""]

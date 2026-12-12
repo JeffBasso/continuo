@@ -1,0 +1,87 @@
+# Kyverno is installed as this component sets it: its policy types exist, the admission, background and reports
+# controllers are Available with one replica each, the cleanup controller isn't there, and all 21 policies are in.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: installed
+spec:
+  description: Kyverno's CRDs are Established, its three controllers Available, no cleanup controller, 21 policies.
+  timeouts:
+    assert: 3m
+    exec: 3m
+  steps:
+    - name: the controllers
+      try:
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: kyverno-admission-controller
+                namespace: kyverno
+              spec:
+                replicas: 1
+              status:
+                (conditions[?type == 'Available']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: kyverno-background-controller
+                namespace: kyverno
+              spec:
+                replicas: 1
+              status:
+                (conditions[?type == 'Available']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: kyverno-reports-controller
+                namespace: kyverno
+              spec:
+                replicas: 1
+              status:
+                (conditions[?type == 'Available']):
+                  - status: 'True'
+        - error:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: kyverno-cleanup-controller
+                namespace: kyverno
+    - name: the policy types and the policies
+      try:
+        - assert:
+            resource:
+              apiVersion: apiextensions.k8s.io/v1
+              kind: CustomResourceDefinition
+              metadata:
+                name: validatingpolicies.policies.kyverno.io
+              status:
+                (conditions[?type == 'Established']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: apiextensions.k8s.io/v1
+              kind: CustomResourceDefinition
+              metadata:
+                name: policyreports.wgpolicyk8s.io
+              status:
+                (conditions[?type == 'Established']):
+                  - status: 'True'
+        - script:
+            content: |
+              set -eu
+              n="$(kubectl get validatingpolicies.policies.kyverno.io -o name | wc -l | tr -d ' ')"
+              [ "$n" -eq 21 ] || { echo "$n ValidatingPolicies, want 21"; kubectl get validatingpolicies.policies.kyverno.io; exit 1; }
+              bad="$(kubectl get validatingpolicies.policies.kyverno.io -o json | jq -r '.items[]
+                | select((.spec.validationActions != ["Audit"]) or (.spec.failurePolicy != "Ignore")) | .metadata.name')"
+              [ -z "$bad" ] || { echo "not audit-only and fail-open on the cluster: $bad"; exit 1; }
+              echo "21 ValidatingPolicies, every one audit only and fail open"

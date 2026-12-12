@@ -1,0 +1,48 @@
+# Kyverno fails open and leaves the five system namespaces alone, as it really registered its webhooks: Kyverno writes
+# its own webhook configurations at run time, so the patches alone prove nothing.
+# - Every webhook in Kyverno's resource configurations has failurePolicy Ignore.
+# - Every one of them has a namespace selector leaving out kube-system, kube-public, kube-node-lease, flux-system and
+#   kyverno, with one named exception: protect-generation-labels.kyverno.svc, which Kyverno registers on
+#   its own, selects only objects carrying its generate-policy label, and has no namespace selector to set.
+# - At least one policy webhook is there, so the protection webhook alone can't pass the check.
+# Its other webhooks (the ones that check its own policies and exceptions) are listed but not judged: they never see a
+# workload.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: webhooks
+spec:
+  description: Kyverno's live resource webhooks fail open and leave the five system namespaces alone.
+  timeouts:
+    exec: 3m
+  steps:
+    - name: the live webhook configurations
+      try:
+        - script:
+            content: |
+              # Chainsaw runs this with sh, not bash: POSIX only (no <<<). Kyverno keeps some of its webhook
+              # configurations with no webhooks at all (null), hence .webhooks[]?.
+              set -eu
+              excluded='["flux-system","kube-node-lease","kube-public","kube-system","kyverno"]'
+              exempt='protect-generation-labels.kyverno.svc'
+              # Kyverno registers its policy webhooks once its policies are in; give it a minute.
+              all='[]'; res='[]'; pol='[]'
+              for _ in $(seq 1 30); do
+                all="$( { kubectl get validatingwebhookconfigurations -o json; kubectl get mutatingwebhookconfigurations -o json; } |
+                         jq -s '[.[].items[] | select(.metadata.name | startswith("kyverno-")) | .metadata.name as $c | .webhooks[]? | . + {config: $c}]')"
+                res="$(printf '%s' "$all" | jq '[.[] | select(.config | test("resource"))]')"
+                pol="$(printf '%s' "$res" | jq --arg x "$exempt" '[.[] | select(.name != $x)]')"
+                [ "$(printf '%s' "$pol" | jq length)" -gt 0 ] && break
+                sleep 2
+              done
+              printf '%s' "$all" | jq -r '.[] | "\(.config) / \(.name): failurePolicy \(.failurePolicy)"'
+              n="$(printf '%s' "$pol" | jq length)"
+              [ "$n" -gt 0 ] || { echo "Kyverno registered no policy webhook"; exit 1; }
+              closed="$(printf '%s' "$res" | jq -r '.[] | select(.failurePolicy != "Ignore") | "\(.config) / \(.name)"')"
+              [ -z "$closed" ] || { echo "fails closed: $closed"; exit 1; }
+              open="$(printf '%s' "$pol" | jq -r --argjson want "$excluded" '.[]
+                | ([.namespaceSelector.matchExpressions[]? | select(.key == "kubernetes.io/metadata.name" and .operator == "NotIn") | .values[]] | unique) as $got
+                | select(($want - $got) | length > 0) | "\(.config) / \(.name) leaves out only \($got)"')"
+              [ -z "$open" ] || { echo "$open"; exit 1; }
+              echo "Kyverno's resource webhooks fail open; its $n policy webhooks leave the five system namespaces alone"

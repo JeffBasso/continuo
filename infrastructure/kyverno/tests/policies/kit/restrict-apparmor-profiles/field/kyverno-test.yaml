@@ -1,0 +1,22 @@
+# The audit found no CEL AppArmor check; the pinned one must also check the appArmorProfile fields (1.30+).
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: kit-restrict-apparmor-profiles-field
+policies:
+  - ../restrict-apparmor-profiles.yaml
+resources:
+  - resource.yaml
+results:
+  - policy: restrict-apparmor-profiles
+    resources: [default/container-unconfined]
+    kind: Pod
+    result: fail
+  - policy: restrict-apparmor-profiles
+    resources: [default/pod-unconfined]
+    kind: Pod
+    result: fail
+  - policy: restrict-apparmor-profiles
+    resources: [default/runtime-default]
+    kind: Pod
+    result: pass

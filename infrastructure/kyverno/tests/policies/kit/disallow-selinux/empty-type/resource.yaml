@@ -1,0 +1,25 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: empty-type
+  namespace: default
+spec:
+  containers:
+    - name: c
+      image: nginx:1.27
+      securityContext:
+        seLinuxOptions:
+          type: ""
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: spc-type
+  namespace: default
+spec:
+  containers:
+    - name: c
+      image: nginx:1.27
+      securityContext:
+        seLinuxOptions:
+          type: spc_t

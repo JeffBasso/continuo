@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: container-unconfined
+  namespace: default
+spec:
+  containers:
+    - name: c
+      image: nginx:1.27
+      securityContext:
+        appArmorProfile:
+          type: Unconfined
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: pod-unconfined
+  namespace: default
+spec:
+  securityContext:
+    appArmorProfile:
+      type: Unconfined
+  containers:
+    - name: c
+      image: nginx:1.27
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: runtime-default
+  namespace: default
+spec:
+  securityContext:
+    appArmorProfile:
+      type: RuntimeDefault
+  containers:
+    - name: c
+      image: nginx:1.27

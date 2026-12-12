@@ -1,0 +1,66 @@
+# The five system namespaces are left alone: the same rule-breaking pod (a :latest tag, no digest, no limits; it meets
+# Pod Security restricted) goes into the kyverno namespace and into this test's namespace. Once the test namespace's
+# pod is reported, the kyverno pod must have no report at all, by admission or by the background scan. The kyverno
+# pod is removed at the end, pass or fail.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: excluded
+spec:
+  description: A pod in the excluded kyverno namespace gets no report while the same pod elsewhere does.
+  timeouts:
+    exec: 5m
+  steps:
+    - name: the same pod, in and out of scope
+      try:
+        - script:
+            env:
+              - name: NS
+                value: ($namespace)
+            content: |
+              set -eu
+              pod="kit-excluded-probe"
+              cleanup() { kubectl -n kyverno delete pod "$pod" --wait=false >/dev/null 2>&1 || true; }
+              trap cleanup EXIT
+              for ns in "$NS" kyverno; do
+                kubectl -n "$ns" apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: $pod
+              spec:
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: pause
+                    image: registry.k8s.io/pause:latest
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+              EOF
+              done
+              in_scope="$(kubectl -n "$NS" get pod "$pod" -o jsonpath='{.metadata.uid}')"
+              excluded="$(kubectl -n kyverno get pod "$pod" -o jsonpath='{.metadata.uid}')"
+              seen=""
+              for _ in $(seq 1 90); do
+                seen="$(kubectl -n "$NS" get policyreport "$in_scope" -o json 2>/dev/null | jq -r '.results | length' || true)"
+                [ "${seen:-0}" -gt 0 ] && break
+                sleep 2
+              done
+              [ "${seen:-0}" -gt 0 ] || { echo "the in-scope pod was never reported, so the check proves nothing"; exit 1; }
+              # The in-scope pod is reported; give the background scan a little longer to have reached the other one.
+              sleep 30
+              if kubectl -n kyverno get policyreport "$excluded" >/dev/null 2>&1; then
+                echo "the pod in kyverno was reported:"; kubectl -n kyverno get policyreport "$excluded" -o yaml; exit 1
+              fi
+              n="$(kubectl -n kyverno get policyreport -o json | jq '.items | length')"
+              [ "$n" -eq 0 ] || { echo "kyverno holds $n policy reports"; kubectl -n kyverno get policyreport; exit 1; }
+              echo "the in-scope pod has $seen results; the pod in kyverno has none"

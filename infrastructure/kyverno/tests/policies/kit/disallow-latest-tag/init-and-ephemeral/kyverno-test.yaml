@@ -1,0 +1,22 @@
+# The audit said the CEL version skipped init and ephemeral containers; :latest there must fail.
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: kit-disallow-latest-tag-init-and-ephemeral
+policies:
+  - ../disallow-latest-tag.yaml
+resources:
+  - resource.yaml
+results:
+  - policy: disallow-latest-tag
+    resources: [default/init-latest]
+    kind: Pod
+    result: fail
+  - policy: disallow-latest-tag
+    resources: [default/ephemeral-latest]
+    kind: Pod
+    result: fail
+  - policy: disallow-latest-tag
+    resources: [default/all-tagged]
+    kind: Pod
+    result: pass

@@ -1,0 +1,14 @@
+# The audit said the CEL version let an empty-string capability through; it is not on the allowed list.
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: kit-disallow-capabilities-empty-add
+policies:
+  - ../disallow-capabilities.yaml
+resources:
+  - resource.yaml
+results:
+  - policy: disallow-capabilities
+    resources: [default/empty-capability]
+    kind: Pod
+    result: fail

@@ -1,0 +1,88 @@
+# The background scan finds what was already running: a pod exists first, then a test-only policy is added that only
+# it breaks (it matches only this test's namespace). That policy was never at the pod's admission, so a result for it
+# can only come from the background scan. The policy is audit only, fails open, and goes when the test ends.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: background
+spec:
+  description: A policy added after a pod reports on that pod, through the background scan.
+  timeouts:
+    apply: 1m
+    exec: 4m
+  steps:
+    - name: the pod, first
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: already-running
+                labels:
+                  kit-background-probe: "yes"
+              spec:
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: pause
+                    image: registry.k8s.io/pause:3.10
+                    resources:
+                      requests: {cpu: 5m, memory: 8Mi}
+                      limits: {memory: 16Mi}
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+    - name: then a policy it breaks
+      try:
+        - apply:
+            resource:
+              apiVersion: policies.kyverno.io/v1
+              kind: ValidatingPolicy
+              metadata:
+                name: (join('-', ['kit-background-probe', $namespace]))
+              spec:
+                validationActions: [Audit]
+                failurePolicy: Ignore
+                evaluation:
+                  background:
+                    enabled: true
+                matchConstraints:
+                  namespaceSelector:
+                    matchLabels:
+                      kubernetes.io/metadata.name: ($namespace)
+                  resourceRules:
+                    - apiGroups: [""]
+                      apiVersions: [v1]
+                      operations: [CREATE, UPDATE]
+                      resources: [pods]
+                validations:
+                  - expression: "!has(object.metadata.labels) || !('kit-background-probe' in object.metadata.labels)"
+                    message: the background-scan probe label is set
+    - name: reported by the background scan
+      try:
+        - script:
+            env:
+              - name: NS
+                value: ($namespace)
+            content: |
+              set -eu
+              policy="kit-background-probe-$NS"
+              uid="$(kubectl -n "$NS" get pod already-running -o jsonpath='{.metadata.uid}')"
+              for _ in $(seq 1 100); do
+                got="$(kubectl -n "$NS" get policyreport "$uid" -o json 2>/dev/null |
+                       jq -r --arg p "$policy" '[.results[]? | select(.policy == $p) | .result] | first // ""' || true)"
+                [ "$got" != fail ] || { echo "the background scan reported $policy fail for the pod that was there first"; exit 0; }
+                sleep 2
+              done
+              echo "no background result for $policy on already-running (got '${got:-nothing}')"
+              kubectl -n "$NS" get policyreport -o yaml || true
+              exit 1

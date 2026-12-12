@@ -1,0 +1,67 @@
+# The image rule reads every container type: a :latest tag only in an init container fails disallow-latest-tag, and
+# an ephemeral container with a :latest tag, added to a running pod that passed it, turns its result to fail. Every pod
+# and container meets Pod Security restricted (kubectl debug --profile=restricted).
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: containers
+spec:
+  description: disallow-latest-tag fails a :latest init container and a :latest ephemeral container.
+  timeouts:
+    exec: 5m
+  steps:
+    - name: init and ephemeral containers
+      try:
+        - script:
+            env:
+              - name: NS
+                value: ($namespace)
+            content: |
+              set -eu
+              # pod <name> <init image or ""> <image>
+              pod() {
+                kubectl -n "$NS" apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: $1
+              spec:
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+              $( [ -z "$2" ] || printf '  initContainers:\n    - name: init\n      image: %s\n      command: ["/pause", "-v"]\n      securityContext:\n        allowPrivilegeEscalation: false\n        capabilities:\n          drop: ["ALL"]\n' "$2" )
+                containers:
+                  - name: pause
+                    image: $3
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+              EOF
+              }
+              # result <pod>: disallow-latest-tag's result in its report, or "".
+              result() {
+                uid="$(kubectl -n "$NS" get pod "$1" -o jsonpath='{.metadata.uid}')"
+                kubectl -n "$NS" get policyreport "$uid" -o json 2>/dev/null |
+                  jq -r '[.results[]? | select(.policy == "disallow-latest-tag") | .result] | if index("fail") then "fail" else (first // "") end' || true
+              }
+              # until <pod> <result>: waits up to three minutes for it.
+              until_is() {
+                for _ in $(seq 1 90); do [ "$(result "$1")" = "$2" ] && return 0; sleep 2; done
+                echo "$1: disallow-latest-tag says '$(result "$1")', want '$2'"; kubectl -n "$NS" get policyreport -o yaml; return 1
+              }
+              pod init-latest registry.k8s.io/pause:latest registry.k8s.io/pause:3.10
+              until_is init-latest fail
+              echo "a :latest init container fails disallow-latest-tag"
+              pod plain "" registry.k8s.io/pause:3.10
+              kubectl -n "$NS" wait --for=condition=Ready pod/plain --timeout=120s >/dev/null
+              until_is plain pass
+              kubectl -n "$NS" debug plain --image=registry.k8s.io/pause:latest --container=probe --profile=restricted -q >/dev/null
+              until_is plain fail
+              echo "an ephemeral :latest container turns a passing pod to fail"

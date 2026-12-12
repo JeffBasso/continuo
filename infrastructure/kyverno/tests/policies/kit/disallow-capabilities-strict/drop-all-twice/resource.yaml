@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: drop-all-twice
+  namespace: default
+spec:
+  containers:
+    - name: c
+      image: nginx:1.27
+      securityContext:
+        capabilities:
+          drop: [ALL, ALL]

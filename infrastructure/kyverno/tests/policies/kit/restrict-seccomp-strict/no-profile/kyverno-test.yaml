@@ -1,0 +1,18 @@
+# The audit said the CEL version passed a pod with no seccomp profile anywhere; restricted requires one.
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: kit-restrict-seccomp-strict-no-profile
+policies:
+  - ../restrict-seccomp-strict.yaml
+resources:
+  - resource.yaml
+results:
+  - policy: restrict-seccomp-strict
+    resources: [default/no-profile]
+    kind: Pod
+    result: fail
+  - policy: restrict-seccomp-strict
+    resources: [default/pod-profile]
+    kind: Pod
+    result: pass

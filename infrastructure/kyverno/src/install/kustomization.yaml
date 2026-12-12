@@ -1,0 +1,197 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Kyverno's own install, vendored byte for byte from the pinned release (install.yaml), with this cluster's settings as
+# patches: audit only and fail open, one replica of each controller, no cleanup controller, every image by digest, and
+# the five system namespaces left alone. A Kyverno upgrade is a change to install.yaml, its line in ../SHA256SUMS, the
+# digests below and the pins in ../../tests/vendor.sh, together.
+resources:
+  - install.yaml
+images:
+  - name: reg.kyverno.io/kyverno/kyverno
+    newTag: v1.20.0
+    digest: sha256:9de49c5416ea536f00a205527197ac048abdf32c5a75d633cd9afff8928f359d
+  - name: reg.kyverno.io/kyverno/kyvernopre
+    newTag: v1.20.0
+    digest: sha256:339067e083430e0c97007541bef9cfdbac89bee13f7228772c77ae8aead14b8b
+  - name: reg.kyverno.io/kyverno/background-controller
+    newTag: v1.20.0
+    digest: sha256:c72df38320a48fc9de10f9d23d087a117853bb08207b7f60f6d1e8457fb3ddb7
+  - name: reg.kyverno.io/kyverno/reports-controller
+    newTag: v1.20.0
+    digest: sha256:f54e3cc106fadb1a615d0ec11c42f741f51d3580a5f70dfbe7bd7ec58864ef03
+patches:
+  # No cleanup policies, so no cleanup controller.
+  - patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kyverno-cleanup-controller
+        namespace: kyverno
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: kyverno-cleanup-controller
+        namespace: kyverno
+  - patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: kyverno-cleanup-controller-metrics
+        namespace: kyverno
+  # One of each on a one-node cluster.
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kyverno-admission-controller
+        namespace: kyverno
+      spec:
+        replicas: 1
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kyverno-background-controller
+        namespace: kyverno
+      spec:
+        replicas: 1
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: kyverno-reports-controller
+        namespace: kyverno
+      spec:
+        replicas: 1
+  # Fail open: every webhook Kyverno registers is failurePolicy Ignore, whatever a policy asks for. The test op makes the
+  # build fail if an upgrade moves the argument.
+  - target:
+      kind: Deployment
+      name: kyverno-admission-controller
+    patch: |-
+      - op: test
+        path: /spec/template/spec/containers/0/args/20
+        value: --forceFailurePolicyIgnore=false
+      - op: replace
+        path: /spec/template/spec/containers/0/args/20
+        value: --forceFailurePolicyIgnore=true
+  # The five system namespaces are left alone, by the webhooks and by the controllers, so Flux, Cilium and Kyverno can
+  # always repair themselves: upstream's filters plus flux-system, and a webhook selector naming all five.
+  - patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: kyverno
+        namespace: kyverno
+      data:
+        resourceFilters: >-
+          [*/*,kyverno,*]
+          [Event,*,*]
+          [*/*,kube-system,*]
+          [*/*,kube-public,*]
+          [*/*,kube-node-lease,*]
+          [*/*,flux-system,*]
+          [Node,*,*]
+          [Node/?*,*,*]
+          [APIService,*,*]
+          [APIService/?*,*,*]
+          [TokenReview,*,*]
+          [SubjectAccessReview,*,*]
+          [SelfSubjectAccessReview,*,*]
+          [Binding,*,*]
+          [Pod/binding,*,*]
+          [ReplicaSet,*,*]
+          [ReplicaSet/?*,*,*]
+          [EphemeralReport,*,*]
+          [ClusterEphemeralReport,*,*]
+          [ClusterRole,*,kyverno:admission-controller]
+          [ClusterRole,*,kyverno:admission-controller:core]
+          [ClusterRole,*,kyverno:admission-controller:additional]
+          [ClusterRole,*,kyverno:background-controller]
+          [ClusterRole,*,kyverno:background-controller:core]
+          [ClusterRole,*,kyverno:background-controller:additional]
+          [ClusterRole,*,kyverno:cleanup-controller]
+          [ClusterRole,*,kyverno:cleanup-controller:core]
+          [ClusterRole,*,kyverno:cleanup-controller:additional]
+          [ClusterRole,*,kyverno:reports-controller]
+          [ClusterRole,*,kyverno:reports-controller:core]
+          [ClusterRole,*,kyverno:reports-controller:additional]
+          [ClusterRoleBinding,*,kyverno:admission-controller]
+          [ClusterRoleBinding,*,kyverno:background-controller]
+          [ClusterRoleBinding,*,kyverno:cleanup-controller]
+          [ClusterRoleBinding,*,kyverno:reports-controller]
+          [ServiceAccount,kyverno,kyverno-admission-controller]
+          [ServiceAccount/?*,kyverno,kyverno-admission-controller]
+          [ServiceAccount,kyverno,kyverno-background-controller]
+          [ServiceAccount/?*,kyverno,kyverno-background-controller]
+          [ServiceAccount,kyverno,kyverno-cleanup-controller]
+          [ServiceAccount/?*,kyverno,kyverno-cleanup-controller]
+          [ServiceAccount,kyverno,kyverno-reports-controller]
+          [ServiceAccount/?*,kyverno,kyverno-reports-controller]
+          [Role,kyverno,kyverno:admission-controller]
+          [Role,kyverno,kyverno:background-controller]
+          [Role,kyverno,kyverno:cleanup-controller]
+          [Role,kyverno,kyverno:reports-controller]
+          [RoleBinding,kyverno,kyverno:admission-controller]
+          [RoleBinding,kyverno,kyverno:background-controller]
+          [RoleBinding,kyverno,kyverno:cleanup-controller]
+          [RoleBinding,kyverno,kyverno:reports-controller]
+          [ConfigMap,kyverno,kyverno]
+          [ConfigMap,kyverno,kyverno-metrics]
+          [Deployment,kyverno,kyverno-admission-controller]
+          [Deployment/?*,kyverno,kyverno-admission-controller]
+          [Deployment,kyverno,kyverno-background-controller]
+          [Deployment/?*,kyverno,kyverno-background-controller]
+          [Deployment,kyverno,kyverno-cleanup-controller]
+          [Deployment/?*,kyverno,kyverno-cleanup-controller]
+          [Deployment,kyverno,kyverno-reports-controller]
+          [Deployment/?*,kyverno,kyverno-reports-controller]
+          [Pod,kyverno,kyverno-admission-controller-*]
+          [Pod/?*,kyverno,kyverno-admission-controller-*]
+          [Pod,kyverno,kyverno-background-controller-*]
+          [Pod/?*,kyverno,kyverno-background-controller-*]
+          [Pod,kyverno,kyverno-cleanup-controller-*]
+          [Pod/?*,kyverno,kyverno-cleanup-controller-*]
+          [Pod,kyverno,kyverno-reports-controller-*]
+          [Pod/?*,kyverno,kyverno-reports-controller-*]
+          [Job,kyverno,kyverno-hook-pre-delete]
+          [Job/?*,kyverno,kyverno-hook-pre-delete]
+          [NetworkPolicy,kyverno,kyverno-admission-controller]
+          [NetworkPolicy/?*,kyverno,kyverno-admission-controller]
+          [NetworkPolicy,kyverno,kyverno-background-controller]
+          [NetworkPolicy/?*,kyverno,kyverno-background-controller]
+          [NetworkPolicy,kyverno,kyverno-cleanup-controller]
+          [NetworkPolicy/?*,kyverno,kyverno-cleanup-controller]
+          [NetworkPolicy,kyverno,kyverno-reports-controller]
+          [NetworkPolicy/?*,kyverno,kyverno-reports-controller]
+          [PodDisruptionBudget,kyverno,kyverno-admission-controller]
+          [PodDisruptionBudget/?*,kyverno,kyverno-admission-controller]
+          [PodDisruptionBudget,kyverno,kyverno-background-controller]
+          [PodDisruptionBudget/?*,kyverno,kyverno-background-controller]
+          [PodDisruptionBudget,kyverno,kyverno-cleanup-controller]
+          [PodDisruptionBudget/?*,kyverno,kyverno-cleanup-controller]
+          [PodDisruptionBudget,kyverno,kyverno-reports-controller]
+          [PodDisruptionBudget/?*,kyverno,kyverno-reports-controller]
+          [Service,kyverno,kyverno-svc]
+          [Service/?*,kyverno,kyverno-svc]
+          [Service,kyverno,kyverno-svc-metrics]
+          [Service/?*,kyverno,kyverno-svc-metrics]
+          [Service,kyverno,kyverno-background-controller-metrics]
+          [Service/?*,kyverno,kyverno-background-controller-metrics]
+          [Service,kyverno,kyverno-cleanup-controller]
+          [Service/?*,kyverno,kyverno-cleanup-controller]
+          [Service,kyverno,kyverno-cleanup-controller-metrics]
+          [Service/?*,kyverno,kyverno-cleanup-controller-metrics]
+          [Service,kyverno,kyverno-reports-controller-metrics]
+          [Service/?*,kyverno,kyverno-reports-controller-metrics]
+          [ServiceMonitor,kyverno,kyverno-admission-controller]
+          [ServiceMonitor,kyverno,kyverno-background-controller]
+          [ServiceMonitor,kyverno,kyverno-cleanup-controller]
+          [ServiceMonitor,kyverno,kyverno-reports-controller]
+          [Secret,kyverno,kyverno-svc.kyverno.svc.*]
+          [Secret,kyverno,kyverno-cleanup-controller.kyverno.svc.*]
+        webhooks: '{"namespaceSelector":{"matchExpressions":[{"key":"kubernetes.io/metadata.name","operator":"NotIn","values":["kube-system","kube-public","kube-node-lease","flux-system","kyverno"]}]}}'

@@ -1,0 +1,14 @@
+# The audit said the CEL version wanted exactly one ALL in drop; dropping ALL twice is still dropping ALL.
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: kit-disallow-capabilities-strict-drop-all-twice
+policies:
+  - ../disallow-capabilities-strict.yaml
+resources:
+  - resource.yaml
+results:
+  - policy: disallow-capabilities-strict
+    resources: [default/drop-all-twice]
+    kind: Pod
+    result: pass

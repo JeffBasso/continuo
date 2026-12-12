@@ -4020,15 +4020,24 @@ function Test-KbFluxSynced {
     if (-not $rev -or [string](Get-KbField $k 'status', 'lastAppliedRevision') -ne $rev) { return 'todo' }
     $h = Get-KbKubeObject -Kind 'deploy' -Name 'hello' -Namespace 'hello'
     if ($null -eq $h -or -not (Test-KbConditionTrue $h 'Available')) { return 'todo' }
+    # The policy engine, where this revision has it: an older pinned revision (prod before its promotion) has neither.
+    foreach ($n in $script:KbFluxOptional) {
+        $o = Get-KbKubeObject -Kind 'kustomization' -Name $n
+        if ($null -ne $o -and -not (Test-KbConditionTrue $o 'Ready')) { return 'todo' }
+    }
     return 'done'
 }
+
+# Kustomizations 'Flux synced' waits for only when the applied revision has them.
+$script:KbFluxOptional = @('kyverno', 'kyverno-policies')
 
 # What Flux says about each source and Kustomization, for a failure.
 function Get-KbFluxStatusText {
     $out = foreach ($o in @(
             @('gitrepository', $script:KbFlux.Source.Repo), @('gitrepository', 'continuo'),
             @('kustomization', 'cluster'), @('kustomization', 'flux'), @('kustomization', 'cilium'), @('kustomization', 'hello'),
-            @('kustomization', 'longhorn-crds'), @('kustomization', 'longhorn'), @('kustomization', 'longhorn-jobs'))) {
+            @('kustomization', 'longhorn-crds'), @('kustomization', 'longhorn'), @('kustomization', 'longhorn-jobs'),
+            @('kustomization', 'kyverno'), @('kustomization', 'kyverno-policies'))) {
         try { $x = Get-KbKubeObject -Kind $o[0] -Name $o[1] } catch { $x = $null }
         if ($null -eq $x) { continue }
         $c = Get-KbCondition $x 'Ready'

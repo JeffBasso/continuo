@@ -1,0 +1,18 @@
+# The audit said the CEL version treats an empty type as unset; the Pod Security Standards allow "" too.
+apiVersion: cli.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: kit-disallow-selinux-empty-type
+policies:
+  - ../disallow-selinux.yaml
+resources:
+  - resource.yaml
+results:
+  - policy: disallow-selinux
+    resources: [default/empty-type]
+    kind: Pod
+    result: pass
+  - policy: disallow-selinux
+    resources: [default/spc-type]
+    kind: Pod
+    result: fail
