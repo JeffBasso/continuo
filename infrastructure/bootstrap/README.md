@@ -7,14 +7,14 @@ One paste takes a Windows PC (Hyper-V) or a freshly installed Proxmox VE host to
 the other. Each release (tag `bootstrap-v<n>`) is made by this repo's own workflow, which fills in the paste below
 with the hash of the file it uploaded. What changed: [CHANGELOG.md](CHANGELOG.md).
 
-Release: `bootstrap-v14`
+Release: `bootstrap-v16`
 
 ## Hyper-V, on this PC
 Windows 11 Pro, Enterprise or Education (Home has no Hyper-V). Open **Windows PowerShell** (not as administrator)
 and paste:
 
 ```powershell
-$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v14/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '622193B57410B58B7F9B3DAC61BB46BEB4A99E22E62A8A6DD7A729AC848DB0F8') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target hyperv
+$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v16/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '9360225209B8F5822536F8AF215A12B8E6A37116CDBBC332B0669C7488D39681') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target hyperv
 ```
 
 ## Proxmox VE 8 or 9, from this PC
@@ -22,14 +22,16 @@ The script runs on the PC and reaches the host over SSH as `root`. Put your host
 `<name or IP>`:
 
 ```powershell
-$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v14/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '622193B57410B58B7F9B3DAC61BB46BEB4A99E22E62A8A6DD7A729AC848DB0F8') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target proxmox -ProxmoxHost <name or IP>
+$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v16/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '9360225209B8F5822536F8AF215A12B8E6A37116CDBBC332B0669C7488D39681') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target proxmox -ProxmoxHost <name or IP>
 ```
 
 The paste checks the file's SHA-256 before it runs anything. If the hash doesn't match, it stops and runs nothing.
 
 ## What it asks you
 - **Hyper-V:** one UAC prompt. If Hyper-V is off, it turns it on and asks "restart now? (Y/n)"; after you sign in
-  again it carries on by itself.
+  again it carries on by itself. A later run asks for none when your account is in Hyper-V Administrators (sign out
+  and in after adding it), has Modify on `C:\ProgramData\pcb-kit\bootstrap\vms`, and the `kit-nat` switch is there;
+  it says which of these is missing when it does ask.
 - **Proxmox:** no UAC. On first contact it prints the host's key fingerprint and pins it, then `ssh` asks for the
   host's root password once, to add the script's own SSH key. Later runs don't ask. If the host's key ever changes,
   the run stops and names the `known_hosts` file; it never accepts a changed key.
