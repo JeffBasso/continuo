@@ -1,0 +1,15 @@
+# K3s's local-path StorageClass as K3s ships it, but not the default: Longhorn's class is. The paste stops K3s
+# managing local-storage.yaml (a .skip file), so this is what keeps the class and its provisioner's volumes; Flux
+# takes the object over with server-side apply. Never pruned: taking it out of Git must not delete the class.
+# tests/vendor.sh checks it against K3s's at the pinned version.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: local-path
+  annotations:
+    defaultVolumeType: "local"
+    storageclass.kubernetes.io/is-default-class: "false"
+    kustomize.toolkit.fluxcd.io/prune: disabled
+provisioner: rancher.io/local-path
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Delete

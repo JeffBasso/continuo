@@ -1,0 +1,8 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Longhorn from its Helm chart at a pinned version, every image by digest (helmrelease.yaml). An upgrade is a new
+# version and digests there, and the chart digest in tests/vendor.sh.
+resources:
+  - namespace.yaml
+  - helmrepository.yaml
+  - helmrelease.yaml

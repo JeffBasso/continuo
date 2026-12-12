@@ -4,9 +4,13 @@
 # the tests of the components a change touches. Each component's tests are its tests/chainsaw/<test>/ folders.
 #
 #   tools                     flux and chainsaw, at the pins, sha256-checked, into $OUT/bin
+#   node-prep                 when the tree has Longhorn: open-iscsi and nfs-common from Ubuntu's archive and iscsid
+#                             running, as the bootstrap readies a node (run it before K3s), and room for Longhorn's
+#                             disk at /var/lib/longhorn (the runner's /mnt disk when it has one)
 #   k3s-stock                 K3s at the pinned version, with its stock config (the kubeconfig in ~/.kube/config);
 #                             with no flannel, network policy or kube-proxy when the tree has Cilium
-#   cni                       Cilium from this tree (sha256-checked), as the bootstrap applies it; then the node Ready
+#   cni                       Cilium from this tree (sha256-checked), as the bootstrap applies it; then the node Ready;
+#                             with Longhorn in the tree, every node labelled for its default disk, as the bootstrap does
 #   flux-install              Flux's install.yaml at the pinned version, sha256-checked; waits for its controllers
 #   apply git <sha>           infrastructure/flux/standalone with the continuo GitRepository held at <sha>
 #   apply oci <url> <digest>  the same, with an OCIRepository at <url> (an artifact pushed with flux push artifact)
@@ -31,8 +35,9 @@ PINS="${PINS:-$ROOT/.github/pins.env}"
 OUT="${OUT:-${RUNNER_TEMP:-/tmp}/chainsaw}"
 STANDALONE="$ROOT/infrastructure/flux/standalone"
 CILIUM="$ROOT/infrastructure/cilium/src/install.yaml"
+LONGHORN="$ROOT/infrastructure/longhorn/src"
 LAYERS=(infrastructure apps platform plugins)
-WAIT_SECONDS="${WAIT_SECONDS:-600}"
+WAIT_SECONDS="${WAIT_SECONDS:-900}"   # Longhorn pulls a dozen images on a fresh node
 mkdir -p "$OUT/bin" "$OUT/reports"
 export PATH="$OUT/bin:$PATH"
 [ -f "$PINS" ] || die "no pins file $PINS"
@@ -108,6 +113,42 @@ cmd_cni() {
     kubectl -n kube-system rollout status ds/cilium --timeout=600s
   fi
   kubectl wait --for=condition=Ready node --all --timeout=300s
+  # Longhorn makes its default disk only on a labelled node; the bootstrap labels it once the disk is mounted.
+  [ ! -d "$LONGHORN" ] || kubectl label node --all node.longhorn.io/create-default-disk=true --overwrite
+}
+
+# What Longhorn needs on the host, as the bootstrap's node script installs it: iSCSI for its volumes, NFS for RWX
+# volumes and backups. A runner is a fresh VM, so nothing to undo.
+cmd_node_prep() {
+  [ -d "$LONGHORN" ] || { say '✔' "no Longhorn in this tree; nothing to prepare"; return 0; }
+  sudo apt-get update -q
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q open-iscsi nfs-common
+  sudo systemctl enable --now iscsid
+  sudo mkdir -p /var/lib/longhorn
+  longhorn_room
+}
+
+# Free space as a whole percentage of the filesystem holding $1.
+free_pct() { df --output=avail,size -B1 "$1" | awk 'NR == 2 { printf "%d", $1 * 100 / $2 }'; }
+
+# Longhorn schedules nothing on a disk with less than 25% free (storageMinimalAvailablePercentage), and a hosted
+# runner's root disk is about 90% full. A real node gives Longhorn a disk of its own; here it gets the runner's
+# separate /mnt disk when there is one (bind-mounted at /var/lib/longhorn), else room made on the root disk by
+# removing toolchains these runs never use, and only on a GitHub-hosted runner (never a self-hosted one's).
+longhorn_room() {
+  local want=40 pct
+  pct="$(free_pct /var/lib/longhorn)"
+  if [ "$pct" -lt "$want" ] && mountpoint -q /mnt && [ "$(free_pct /mnt)" -ge "$want" ]; then
+    sudo mkdir -p /mnt/longhorn
+    sudo mount --bind /mnt/longhorn /var/lib/longhorn
+    say '✔' "Longhorn's disk: the runner's /mnt, bind-mounted at /var/lib/longhorn"
+  elif [ "$pct" -lt "$want" ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
+    sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+    say '✔' "Longhorn's disk: the root disk, with unused toolchains removed"
+  fi
+  pct="$(free_pct /var/lib/longhorn)"
+  df -h /var/lib/longhorn
+  [ "$pct" -ge 25 ] || die "/var/lib/longhorn has ${pct}% free; Longhorn schedules nothing under 25%"
 }
 
 cmd_flux_install() {
@@ -299,6 +340,7 @@ main() {
   local c="${1:-}"; shift || true
   case "$c" in
     tools)        timed "tools" cmd_tools ;;
+    node-prep)    timed "node prepared" cmd_node_prep ;;
     k3s-stock)    timed "K3s up" cmd_k3s_stock ;;
     cni)          timed "Cilium up" cmd_cni ;;
     flux-install) timed "Flux installed" cmd_flux_install ;;
@@ -307,7 +349,7 @@ main() {
     test)         cmd_test "$@" ;;
     time)         local label="${1:-}"; shift || true; [ "$#" -gt 0 ] || die "time <label> <cmd>..."; timed "$label" "$@" ;;
     summary)      cmd_summary "$@" ;;
-    *) die "usage: chainsaw.sh tools|k3s-stock|cni|flux-install|apply|wait|test|time|summary" ;;
+    *) die "usage: chainsaw.sh tools|node-prep|k3s-stock|cni|flux-install|apply|wait|test|time|summary" ;;
   esac
 }
 

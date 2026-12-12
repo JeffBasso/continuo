@@ -1,0 +1,62 @@
+# Longhorn is installed and has its disk: the HelmRelease is Ready, longhorn is the one default StorageClass
+# (local-path is there but not default), and every Longhorn node has a schedulable disk at /var/lib/longhorn.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: installed
+spec:
+  description: Longhorn's HelmRelease is Ready, longhorn is the only default class, and its disk is schedulable.
+  timeouts:
+    assert: 5m
+    exec: 5m
+  steps:
+    - name: the release
+      try:
+        - assert:
+            resource:
+              apiVersion: helm.toolkit.fluxcd.io/v2
+              kind: HelmRelease
+              metadata:
+                name: longhorn
+                namespace: longhorn-system
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+    - name: one default class, longhorn
+      try:
+        - script:
+            content: |
+              set -eu
+              key='storageclass.kubernetes.io/is-default-class'
+              defaults="$(kubectl get storageclass -o json | jq -r --arg k "$key" \
+                '[.items[] | select(.metadata.annotations[$k] == "true") | .metadata.name] | join(",")')"
+              [ "$defaults" = longhorn ] || { echo "default classes: '$defaults', want 'longhorn'"; exit 1; }
+              if kubectl get storageclass local-path > /dev/null 2>&1; then
+                lp="$(kubectl get storageclass local-path -o json | jq -r --arg k "$key" '.metadata.annotations[$k] // ""')"
+                [ "$lp" = false ] || { echo "local-path's $key is '$lp', want false"; exit 1; }
+              fi
+              echo "default class: longhorn; local-path not default"
+    - name: a schedulable disk on every node
+      try:
+        - script:
+            content: |
+              set -eu
+              # Longhorn makes the disk a little after its node object; give it two minutes.
+              for _ in $(seq 1 60); do
+                bad="$(kubectl -n longhorn-system get nodes.longhorn.io -o json | jq -r '
+                  if (.items | length) == 0 then "no Longhorn nodes yet" else
+                  .items[] | . as $n
+                  | [ .spec.disks // {} | to_entries[] | select(.value.path | test("^/var/lib/longhorn/?$")) | .key ] as $d
+                  | if ($d | length) == 0 then "\($n.metadata.name): no disk at /var/lib/longhorn"
+                    elif ([$d[] as $k | $n.status.diskStatus[$k].conditions[]? | select(.type == "Schedulable" and .status == "True")] | length) == 0
+                    then "\($n.metadata.name): its disk isn'"'"'t schedulable" else empty end end')"
+                [ -n "$bad" ] || { echo "every Longhorn node has a schedulable disk at /var/lib/longhorn"; exit 0; }
+                sleep 2
+              done
+              echo "$bad"
+              kubectl -n longhorn-system get nodes.longhorn.io -o json | jq -r '.items[] | .metadata.name as $n
+                | .status.diskStatus // {} | to_entries[] | .value as $s
+                | "\($n) \(.key): \($s.storageAvailable) of \($s.storageMaximum) bytes free",
+                  ($s.conditions[]? | "  \(.type)=\(.status) \(.reason // "") \(.message // "")")'
+              exit 1

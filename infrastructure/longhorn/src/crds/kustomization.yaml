@@ -1,0 +1,23 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The CSI snapshot API Longhorn's VolumeSnapshots use, which K3s doesn't ship: external-snapshotter v8.7.1's three
+# VolumeSnapshot CRDs and its snapshot-controller, copied byte for byte (tests/vendor.sh checks them against
+# upstream). Here the controller is one replica, at v8.7.1 by digest (upstream's manifest still names v8.6.0).
+resources:
+  - snapshot.storage.k8s.io_volumesnapshotclasses.yaml
+  - snapshot.storage.k8s.io_volumesnapshotcontents.yaml
+  - snapshot.storage.k8s.io_volumesnapshots.yaml
+  - rbac-snapshot-controller.yaml
+  - setup-snapshot-controller.yaml
+images:
+  - name: registry.k8s.io/sig-storage/snapshot-controller
+    newTag: v8.7.1
+    digest: sha256:d3c3893704c86f0fe428a6429c705b7103a653bea151db0fc5ab0fdb25bb2290
+patches:
+  - target:
+      kind: Deployment
+      name: snapshot-controller
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1

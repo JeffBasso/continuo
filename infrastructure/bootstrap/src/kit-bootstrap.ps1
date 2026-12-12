@@ -11,10 +11,12 @@ param(
     [int]$Cpu,
     [int]$MemoryGiB,
     [int]$DiskGiB,
+    [int]$LonghornDiskGiB,
     [switch]$Throwaway,
     [string]$Temperament,
     [ValidateSet('test', 'prod')][string]$Environment,
     [switch]$Remove,
+    [switch]$RemoveData,
     [switch]$Uninstall,
     [switch]$WhatIf,
     [switch]$Resume
@@ -81,6 +83,210 @@ for i in $(seq 1 180); do
 done
 fail "node {{NAME}} was not Ready 15 minutes after Cilium was applied"
 '@
+$script:KbData['cloud-init/longhorn-node.sh'] = @'
+#!/usr/bin/env bash
+# longhorn-node.sh: readies a bootstrap node for Longhorn. kit-bootstrap sends it over SSH on every paste
+# (sudo bash -s -- <command> ...); it only reads until a command says to change something.
+#   state <selector> [node]  key=value lines: the disk, its filesystem, the mount, marker, fstab, drop-in, packages,
+#                            iscsid, multipath, the local-path .skip file and the node label
+#   prepare <selector>       formats a blank disk (ext4, label kit-longhorn), makes the empty directory under it
+#                            immutable, adds the fstab line and K3s's drop-in, mounts it, writes the marker once
+#   grow <selector>          the disk was made bigger: rescan it and grow the filesystem
+#   packages                 open-iscsi and nfs-common from Ubuntu's archive, iscsid on, multipath kept off sd*
+#   skip                     K3s stops managing local-storage.yaml (only once it has made its objects)
+#   label [node]             (default: this host's name, which is K3s's node name) node.longhorn.io/create-default-disk=true, only on a mounted disk whose marker matches
+# <selector> is lun:<n> (Hyper-V: SCSI location n) or serial:<s> (Proxmox: the disk serial). Refusals exit 3 with one
+# line on stderr and change nothing. LH_ROOT prefixes every file path (the tests' fake root).
+set -eu
+
+R="${LH_ROOT:-}"
+MNT=/var/lib/longhorn
+LABEL=kit-longhorn
+MARKER="$R$MNT/.kit-longhorn-disk"
+FSTAB="$R/etc/fstab"
+FSTAB_LINE="LABEL=$LABEL $MNT ext4 defaults,discard,nofail,x-systemd.device-timeout=30s 0 2"
+DROPIN="$R/etc/systemd/system/k3s.service.d/10-kit-longhorn.conf"
+MPCONF="$R/etc/multipath/conf.d/kit-longhorn.conf"
+SKIP="$R/var/lib/rancher/k3s/server/manifests/local-storage.yaml.skip"
+NODE_LABEL=node.longhorn.io/create-default-disk
+
+refuse() { echo "$*" >&2; exit 3; }
+
+field() { printf '%s' "$1" | sed -n "s/.*$2=\"\\([^\"]*\\)\".*/\\1/p"; }
+
+# The disk the selector names, never the one / is on; empty when there is none.
+find_dev() {
+  local sel="$1" kind="${1%%:*}" want="${1#*:}" line name type hctl serial
+  case "$kind" in lun|serial) ;; *) refuse "selector '$sel' is not lun:<n> or serial:<s>" ;; esac
+  lsblk -dnpPo NAME,TYPE,HCTL,SERIAL | while IFS= read -r line; do
+    name="$(field "$line" NAME)"; type="$(field "$line" TYPE)"; hctl="$(field "$line" HCTL)"; serial="$(field "$line" SERIAL)"
+    [ "$type" = disk ] || continue
+    if [ "$kind" = lun ] && [ "${hctl##*:}" = "$want" ]; then echo "$name"; break; fi
+    if [ "$kind" = serial ] && [ "$serial" = "$want" ]; then echo "$name"; break; fi
+  done
+}
+
+root_disk() { echo "/dev/$(lsblk -no PKNAME "$(findmnt -no SOURCE /)" | head -n 1)"; }
+
+# blkid's view of a device as TYPE, LABEL, UUID, PTTYPE variables (empty when blank).
+probe() {
+  TYPE=''; LABEL_=''; UUID=''; PTTYPE=''
+  local out k v
+  out="$(blkid -p -o export "$1" 2>/dev/null || true)"
+  while IFS='=' read -r k v; do
+    case "$k" in TYPE) TYPE="$v" ;; LABEL) LABEL_="$v" ;; UUID) UUID="$v" ;; PTTYPE) PTTYPE="$v" ;; esac
+  done <<EOF
+$out
+EOF
+}
+
+mounted() { mountpoint -q "$R$MNT"; }
+mounted_uuid() { findmnt -no UUID "$R$MNT" 2>/dev/null || true; }
+
+marker_state() {
+  local u
+  [ -f "$MARKER" ] || { echo missing; return; }
+  u="$(mounted_uuid)"
+  if [ -n "$u" ] && grep -q "^kit-longhorn uuid=$u " "$MARKER"; then echo ok; else echo wrong; fi
+}
+
+osdir_state() {
+  if mounted; then echo hidden
+  elif [ ! -d "$R$MNT" ]; then echo absent
+  elif [ -z "$(ls -A "$R$MNT")" ]; then echo empty
+  else echo files; fi
+}
+
+pkgs_ok() { dpkg-query -W -f='${Status}\n' open-iscsi nfs-common 2>/dev/null | grep -c '^install ok installed$' | grep -qx 2; }
+yn() { if "$@"; then echo yes; else echo no; fi; }
+
+cmd_state() {
+  local sel="$1" node="${2:-$(hostname)}" dev size=0 imm=n/a
+  dev="$(find_dev "$sel")"
+  probe "${dev:-/dev/null}"
+  [ -z "$dev" ] || size="$(blockdev --getsize64 "$dev")"
+  if ! mounted && [ -d "$R$MNT" ]; then
+    case "$(lsattr -d "$R$MNT" 2>/dev/null | cut -d' ' -f1)" in *i*) imm=yes ;; *) imm=no ;; esac
+  fi
+  echo "device=$dev"
+  echo "size=$size"
+  echo "fs=${dev:+$TYPE}"
+  echo "label=${dev:+$LABEL_}"
+  echo "parttable=${dev:+$PTTYPE}"
+  echo "mounted=$(yn mounted)"
+  echo "uuid=$(mounted_uuid)"
+  echo "marker=$(marker_state)"
+  echo "fstab=$(yn grep -qxF "$FSTAB_LINE" "$FSTAB")"
+  echo "dropin=$(yn grep -qx "RequiresMountsFor=$MNT" "$DROPIN")"
+  echo "immutable=$imm"
+  echo "osdir=$(osdir_state)"
+  echo "packages=$(yn pkgs_ok)"
+  echo "iscsid=$(yn systemctl is-enabled -q iscsid)"
+  echo "multipath=$(yn grep -qF 'devnode "^sd[a-z0-9]+"' "$MPCONF")"
+  echo "skip=$(yn test -e "$SKIP")"
+  echo "provisioner=$(yn k3s kubectl -n kube-system get deploy local-path-provisioner -o name)"
+  if [ -n "$node" ] && [ "$(k3s kubectl get node "$node" -o "jsonpath={.metadata.labels.node\\.longhorn\\.io/create-default-disk}" 2>/dev/null || true)" = true ]; then
+    echo "labelled=yes"
+  else
+    echo "labelled=no"
+  fi
+}
+
+cmd_prepare() {
+  local sel="$1" dev fresh=0 waited=0
+  # A disk the paste just hot-added can take a few seconds to show up.
+  while dev="$(find_dev "$sel")"; [ -z "$dev" ] && [ "$waited" -lt "${LH_WAIT:-30}" ]; do
+    command -v udevadm > /dev/null 2>&1 && udevadm settle 2>/dev/null || true
+    sleep 1; waited=$((waited + 1))
+  done
+  [ -n "$dev" ] || refuse "no disk matches $sel; nothing was formatted"
+  [ "$dev" != "$(root_disk)" ] || refuse "$sel is $dev, the OS disk; nothing was formatted"
+  probe "$dev"
+  [ -z "$PTTYPE" ] || refuse "$dev holds a partition table ($PTTYPE); nothing was formatted"
+  if [ -n "$TYPE" ] && { [ "$TYPE" != ext4 ] || [ "$LABEL_" != "$LABEL" ]; }; then
+    refuse "$dev holds $TYPE labelled '$LABEL_', not ext4 labelled $LABEL; nothing was formatted"
+  fi
+  if grep -v '^[[:space:]]*#' "$FSTAB" | awk '{print $2}' | grep -qx "$MNT" && ! grep -qxF "$FSTAB_LINE" "$FSTAB"; then
+    refuse "$FSTAB mounts something else at $MNT; nothing was changed"
+  fi
+  if mounted; then
+    [ -n "$UUID" ] && [ "$(mounted_uuid)" = "$UUID" ] || refuse "something other than $dev is mounted at $MNT; nothing was changed"
+  else
+    case "$(osdir_state)" in
+      files) refuse "$MNT holds files on the OS disk; move them away first, nothing was changed" ;;
+      absent) mkdir -p "$R$MNT" ;;
+    esac
+    case "$(lsattr -d "$R$MNT" 2>/dev/null | cut -d' ' -f1)" in *i*) ;; *) chattr +i "$R$MNT" ;; esac
+  fi
+  if [ -f "$MARKER" ] && mounted && [ "$(marker_state)" = wrong ]; then
+    refuse "$MARKER names another filesystem than $dev's ($(mounted_uuid)); nothing was changed"
+  fi
+  if [ -z "$TYPE" ]; then mkfs.ext4 -q -L "$LABEL" "$dev"; fresh=1; fi
+  grep -qxF "$FSTAB_LINE" "$FSTAB" || echo "$FSTAB_LINE" >> "$FSTAB"
+  if ! grep -qx "RequiresMountsFor=$MNT" "$DROPIN" 2>/dev/null; then
+    mkdir -p "$(dirname "$DROPIN")"
+    printf '# kit-bootstrap: K3s starts only with the Longhorn disk mounted.\n[Unit]\nRequiresMountsFor=%s\n' "$MNT" > "$DROPIN"
+  fi
+  systemctl daemon-reload
+  mounted || mount "$R$MNT"
+  case "$(marker_state)" in
+    missing) echo "kit-longhorn uuid=$(mounted_uuid) made=$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$MARKER"; chmod 0644 "$MARKER" ;;
+    wrong) refuse "$MARKER names another filesystem than $dev's ($(mounted_uuid)); nothing was changed" ;;
+  esac
+  [ "$fresh" = 0 ] || echo "formatted $dev as ext4 $LABEL"
+  echo "mounted $dev at $MNT"
+  # A VM that booted without its disk has K3s waiting for this mount (RequiresMountsFor); now it can start.
+  if systemctl is-enabled -q k3s 2>/dev/null && ! systemctl is-active -q k3s; then
+    systemctl start --no-block k3s
+    echo "started K3s, which was waiting for the disk"
+  fi
+}
+
+cmd_grow() {
+  local dev
+  dev="$(find_dev "$1")"
+  [ -n "$dev" ] || refuse "no disk matches $1"
+  echo 1 > "$R/sys/class/block/$(basename "$dev")/device/rescan"
+  resize2fs "$dev"
+}
+
+cmd_packages() {
+  if ! pkgs_ok; then
+    apt-get update -q
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -q open-iscsi nfs-common
+  fi
+  systemctl is-enabled -q iscsid && systemctl is-active -q iscsid || systemctl enable --now iscsid
+  if ! grep -qF 'devnode "^sd[a-z0-9]+"' "$MPCONF" 2>/dev/null; then
+    mkdir -p "$(dirname "$MPCONF")"
+    printf '# kit-bootstrap: Longhorn attaches its volumes as sd* devices; multipathd must leave them alone.\nblacklist {\n    devnode "^sd[a-z0-9]+"\n}\n' > "$MPCONF"
+    if systemctl is-active -q multipathd; then systemctl restart multipathd; fi
+  fi
+}
+
+cmd_skip() {
+  k3s kubectl -n kube-system get deploy local-path-provisioner -o name > /dev/null 2>&1 ||
+    refuse "K3s hasn't made its local-path provisioner yet; the .skip file waits for it"
+  mkdir -p "$(dirname "$SKIP")"
+  [ -e "$SKIP" ] || : > "$SKIP"
+}
+
+cmd_label() {
+  local node="${1:-$(hostname)}"
+  mounted && [ "$(marker_state)" = ok ] || refuse "$MNT isn't the mounted Longhorn disk with its marker; the node isn't labelled"
+  k3s kubectl label node "$node" "$NODE_LABEL=true" --overwrite > /dev/null
+}
+
+c="${1:-}"; shift || true
+case "$c" in
+  state)    cmd_state "$@" ;;
+  prepare)  cmd_prepare "$@" ;;
+  grow)     cmd_grow "$@" ;;
+  packages) cmd_packages ;;
+  skip)     cmd_skip ;;
+  label)    cmd_label "$@" ;;
+  *) refuse "usage: longhorn-node.sh state|prepare|grow|packages|skip|label" ;;
+esac
+'@
 $script:KbData['cloud-init/user-data.tmpl'] = @'
 #cloud-config
 # kit-bootstrap seed, rendered by bootstrap/src/06-Seed.ps1.
@@ -105,6 +311,10 @@ ssh_keys:
 package_update: true
 packages:
   - {{GUEST_PACKAGE}}
+  # Longhorn's node needs: iSCSI for its volumes, NFS for RWX and backups. The paste's Longhorn packages
+  # step checks them on every run, so an older VM gets them there.
+  - open-iscsi
+  - nfs-common
 write_files:
   - path: /etc/rancher/k3s/config.yaml
     owner: root:root
@@ -137,13 +347,16 @@ runcmd:
 '@
 $script:KbData['defaults.psd1'] = @'
 # Sizes and names for the bootstrap's cluster VM.
-# The script's -Name, -Cpu, -MemoryGiB, -DiskGiB and -ProxmoxIp override these. Constants only.
+# The script's -Name, -Cpu, -MemoryGiB, -DiskGiB, -LonghornDiskGiB and -ProxmoxIp override these. Constants only.
 @{
     Name           = 'kit-k3s'
     Cpu            = 4
     MemoryGiB      = 24               # Proxmox; Hyper-V uses HyperVMemoryGiB unless -MemoryGiB is given
     HyperVMemoryGiB = 12              # a desktop PC: the VM plus 4 GiB for Windows must be free
     DiskGiB        = 100
+    # Longhorn's own disk, outside the VM so a rebuild keeps it: the sizing is docs/features/longhorn.md.
+    # Never shrunk; a larger value grows it.
+    LonghornDiskGiB = 200
     WaitMinutes    = 15
 
     # Hyper-V: the VM's static address on kit-nat, clear of .10 and .20, which other kit VMs may use.
@@ -159,6 +372,8 @@ $script:KbData['defaults.psd1'] = @'
     # the VMID range, and an optional static address as <ip>/<prefix>,gw=<gateway> (empty means DHCP, read
     # through the guest agent).
     ProxmoxStorage = @('local-zfs', 'local-lvm')
+    # The Longhorn disk's storage, in order of preference: a data pool, never local-zfs or rpool (the boot pool).
+    ProxmoxDataStorage = @('data')
     ProxmoxBridge  = 'vmbr0'
     ProxmoxVlan    = ''
     VmidMin        = 9900
@@ -286,6 +501,8 @@ function Get-KbPaths {
         SshConfig  = Join-Path $root 'ssh_config'
         KnownHosts = Join-Path $root 'known_hosts'
         VmRoot     = Join-Path $env:ProgramData 'pcb-kit\bootstrap\vms'
+        # Disks that outlive their VM: Longhorn's. -Remove keeps a kept VM's; -Remove -RemoveData deletes it.
+        Data       = Join-Path $env:ProgramData 'pcb-kit\bootstrap\data'
     }
 }
 
@@ -816,7 +1033,7 @@ function Connect-KbGitHub {
 # that finishes deletes it. A cancelled UAC leaves the task as it is and says so once.
 
 $script:KbResumeTask = 'kit-bootstrap-resume'
-$script:KbParamOrder = @('Target', 'ProxmoxHost', 'ProxmoxIp', 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'Throwaway', 'Temperament', 'Environment', 'Remove', 'Uninstall', 'WhatIf', 'Resume')
+$script:KbParamOrder = @('Target', 'ProxmoxHost', 'ProxmoxIp', 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'LonghornDiskGiB', 'Throwaway', 'Temperament', 'Environment', 'Remove', 'RemoveData', 'Uninstall', 'WhatIf', 'Resume')
 
 function Test-KbAdmin {
     $p = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -1826,6 +2043,7 @@ function Get-KbHvSteps([hashtable]$Config) {
         (New-KbStep -Name "VM $($c.Name)" -Phase cluster -Check { Test-KbHvVm } -Do { New-KbHvVm })
         (New-KbStep -Name 'VM running' -Phase cluster -Check { Test-KbHvRunning } -Do { Start-VM -VM (Get-KbHvRecordedVm (Get-KbHvRecord)) })
         (New-KbStep -Name 'K3s Ready' -Phase cluster -Check { $r = Get-KbHvRecord; if ($r -and $r.Ready) { 'done' } else { 'todo' } } -Do { Wait-KbHvCluster })
+        (Get-KbLonghornSteps -Config $Config -Target hyperv -Part disk)
         (New-KbStep -Name 'Seed removed' -Phase cluster -Check { Test-KbHvSeedGone } -Do { Remove-KbHvSeed })
         (New-KbStep -Name 'Kubeconfig' -Phase cluster -Check { Test-KbHvKubeconfig } -Do { Save-KbHvKubeconfig })
         (New-KbStep -Name 'PATH and KUBECONFIG' -Phase cluster -Check { Test-KbHvUserEnv } -Do { Set-KbHvUserEnv })
@@ -1838,7 +2056,12 @@ function Remove-KbHvRun([hashtable]$Config) {
     $Config = Set-KbHvConfig $Config
     $f = Get-KbHvFiles
     $rec = Get-KbHvRecord
-    if (-not $rec) { Write-KbLine ok 'hyperv: nothing to remove (no run record on this PC)'; return 0 }
+    if (-not $rec) {
+        # A kept VM removed earlier leaves its Longhorn disk; -Remove -RemoveData deletes that too.
+        if ($Config.RemoveData) { Remove-KbHvLonghornDisk $Config }
+        Write-KbLine ok 'hyperv: nothing to remove (no run record on this PC)'
+        return 0
+    }
     $vm = Get-KbHvRecordedVm $rec
     if ($vm -and -not (Test-KbHvOwned $vm $rec)) {
         Write-KbLine fail "VM $($vm.Name) ($($vm.Id)) does not carry this install's run id in its Notes; nothing was removed"
@@ -1852,6 +2075,7 @@ function Remove-KbHvRun([hashtable]$Config) {
     }
     $dir = Join-Path (Get-KbPaths).VmRoot $name
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force; Write-KbLine ok "$dir removed" }
+    Remove-KbHvLonghornDisk $Config
     $addr = if ($rec.Address) { $rec.Address } else { $Config.Address }
     Remove-KbKnownHost -HostName $addr
     if (Test-Path -LiteralPath $f.Kubeconfig) { Remove-Item -LiteralPath $f.Kubeconfig -Force }
@@ -1867,8 +2091,9 @@ function Remove-KbHvRun([hashtable]$Config) {
     return 0
 }
 
-# The cluster steps, Cilium, Flux (the last cluster steps), then the MCP phase on this target's kubeconfig.
-$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbCiliumSteps -Config $Config -Kubeconfig $k; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbMcpSteps -Config $Config -Target (Get-KbHvFiles).Slot -Kubeconfig $k }
+# The cluster steps (Longhorn's disk among them, after K3s Ready), Cilium, Longhorn's node, Flux (the last cluster steps), then the MCP phase on this
+# target's kubeconfig.
+$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbCiliumSteps -Config $Config -Kubeconfig $k; Get-KbLonghornSteps -Config $Config -Target hyperv -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbMcpSteps -Config $Config -Target (Get-KbHvFiles).Slot -Kubeconfig $k }
 $script:KbRemovers['hyperv'] = { param($Config) Remove-KbHvRun $Config }
 if ($null -eq $script:KbNoAdmin) { $script:KbNoAdmin = @{} }
 $script:KbNoAdmin['hyperv'] = { param($Config) Get-KbHvNoAdminBlocker $Config }
@@ -1971,7 +2196,7 @@ function Use-KbPxRecord {
     $c = $script:KbPxConfig
     $r = Get-KbPxRecord
     if ($r) { return $r }
-    foreach ($o in @(Get-KbPxVmRecords)) {
+    foreach ($o in @(Get-KbPxVmRecords | Where-Object { $_.Role -ne 'longhorn-holder' })) {
         if ([bool]$o.Throwaway -eq [bool]$c.Throwaway -and -not ($o.Host -eq $c.ProxmoxHost -and $o.VmName -eq $c.Name)) {
             $how = if ($c.Throwaway) { '-Throwaway -Remove' } else { "-Name $(($o.VmName)) -Remove" }
             throw "this install already made VM $($o.VmName) on $($o.Host); run -Target proxmox -ProxmoxHost $($o.Host) $how first"
@@ -2421,6 +2646,7 @@ function Get-KbPxSteps([hashtable]$Config, [string]$ProxmoxHost) {
         (New-KbStep -Name 'VM running' -Phase cluster -Check { Test-KbPxRunning } -Do { $null = Invoke-KbPx -Command "qm start $((Get-KbPxRecord).VmId)" })
         (New-KbStep -Name 'Address' -Phase cluster -Check { Test-KbPxAddressStep } -Do { Set-KbPxAddress })
         (New-KbStep -Name 'K3s Ready' -Phase cluster -Check { $r = Get-KbPxRecord; if ($r -and $r.Ready) { 'done' } else { 'todo' } } -Do { Wait-KbPxCluster })
+        (Get-KbLonghornSteps -Config $Config -Target proxmox -Part disk)
         (New-KbStep -Name 'Kubeconfig' -Phase cluster -Check { Test-KbPxKubeconfig } -Do { Save-KbPxKubeconfig })
         (New-KbStep -Name 'PATH and KUBECONFIG' -Phase cluster -Check { Test-KbPxUserEnv } -Do { $null = Add-KbUserPath -Dir (Get-KbPaths).Bin; $null = Set-KbUserKubeconfig })
     )
@@ -2433,7 +2659,12 @@ function Remove-KbPxRun([hashtable]$Config) {
     $c = Set-KbPxConfig $Config ''
     $f = Get-KbPxFiles
     $rec = Get-KbPxRecord
-    if (-not $rec) { Write-KbLine ok "proxmox: nothing to remove (no run record for $($c.Name) on $($c.ProxmoxHost))"; return 0 }
+    if (-not $rec) {
+        # A kept VM removed earlier leaves its Longhorn disk's holder; -Remove -RemoveData deletes that too.
+        if ($Config.RemoveData) { return (Remove-KbPxLonghornHolder $Config) }
+        Write-KbLine ok "proxmox: nothing to remove (no run record for $($c.Name) on $($c.ProxmoxHost))"
+        return 0
+    }
     if ($rec.VmId) {
         $vmid = [int]$rec.VmId
         $r = @(Get-KbPxResources | Where-Object { [int]$_.vmid -eq $vmid })
@@ -2441,6 +2672,7 @@ function Remove-KbPxRun([hashtable]$Config) {
             $why = Test-KbPxOwned (Get-KbPxVmConfig $r[0].node $vmid) $rec $vmid
             if ($why) { Write-KbLine fail "$why; nothing was removed"; return 1 }
             if ((Get-KbPxStatus $vmid) -ne 'stopped') { $null = Invoke-KbPx -Command "qm stop $vmid" -TimeoutSec 300 }
+            Disconnect-KbPxLonghornDisk -Vmid $vmid -Node $r[0].node
             $null = Invoke-KbPx -Command "qm destroy $vmid --purge" -TimeoutSec 600
             Write-KbLine ok "VM $($rec.VmName) ($vmid) removed from $($c.ProxmoxHost)"
         } else { Write-KbLine info "VM $($rec.VmName) ($vmid) is already gone from $($c.ProxmoxHost)" }
@@ -2458,8 +2690,9 @@ function Remove-KbPxRun([hashtable]$Config) {
     Invoke-KbCredDelete -Target $f.TokenName
     Remove-KbMcp -Target $f.Slot -Kubeconfig $f.Kubeconfig
     Remove-Item -LiteralPath (Get-KbRunRecordPath 'proxmox' $c.ProxmoxHost $c.Name) -Force
+    $held = Remove-KbPxLonghornHolder $Config
     Write-KbLine ok "proxmox: removed what this install made for $($c.Name); the host changes stay (-Uninstall reverts them)"
-    return 0
+    return [int]$held
 }
 
 # ---- -Uninstall: refused while any VM record for the host remains. Otherwise snippets
@@ -2470,7 +2703,8 @@ function Uninstall-KbPxHostChanges([hashtable]$Config) {
     $vms = @(Get-KbPxVmRecords | Where-Object { $_.Host -eq $h })
     if ($vms.Count) {
         $names = ($vms | ForEach-Object { $_.VmName }) -join ', '
-        Write-KbLine fail "$h still has VMs this install made ($names): run -Remove for each first; nothing was changed"
+        $data = if (@($vms | Where-Object { $_.Role -eq 'longhorn-holder' }).Count) { ' (-Remove -RemoveData for a Longhorn disk''s holder, <name>-longhorn)' } else { '' }
+        Write-KbLine fail "$h still has VMs this install made ($names): run -Remove for each first$data; nothing was changed"
         return 1
     }
     $rec = Get-KbPxHostRecord
@@ -2503,8 +2737,9 @@ function Uninstall-KbPxHostChanges([hashtable]$Config) {
     return 0
 }
 
-# The cluster steps, Cilium, Flux (the last cluster steps), then the MCP phase on this slot's kubeconfig.
-$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbCiliumSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbFluxSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
+# The cluster steps (Longhorn's disk among them, after K3s Ready), Cilium, Longhorn's node, Flux (the last cluster steps), then the MCP phase on this
+# slot's kubeconfig.
+$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbCiliumSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbLonghornSteps -Config $Config -Target proxmox -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
 $script:KbRemovers['proxmox'] = { param($Config) Remove-KbPxRun $Config }
 $script:KbUninstallers['proxmox'] = { param($Config) Uninstall-KbPxHostChanges $Config }
 
@@ -3163,6 +3398,367 @@ function Get-KbCiliumSteps([hashtable]$Config, [string]$Kubeconfig) {
     return @((New-KbStep -Name 'Cilium' -Phase cluster -Check { Test-KbCilium } -Do { Install-KbCilium }))
 }
 
+# ---- src/38-Longhorn.ps1 ----
+# Longhorn's disk and node: after Cilium, before Flux, on both targets. The disk is the VM's second disk, kept
+# outside the VM so a rebuild finds it again: on Hyper-V a VHDX under ProgramData\pcb-kit\bootstrap\data at SCSI 0:3;
+# on Proxmox the volume of a never-started holder VM, <Name>-longhorn (tags kit-bootstrap,kit-data, its own run
+# record), attached to the cluster VM as scsi1 with serial kit-longhorn, so destroying the cluster VM never deletes
+# it. Inside the VM, cloud-init/longhorn-node.sh does the rest over SSH: it formats only a blank disk, mounts it at
+# /var/lib/longhorn, installs open-iscsi and nfs-common, stops K3s managing local-storage.yaml and labels the node.
+# Steps read their state from $script:KbLonghorn, which Get-KbLonghornSteps sets.
+
+$script:KbLonghornSerial = 'kit-longhorn'
+
+function Set-KbLonghornConfig([hashtable]$Config, [string]$Target) {
+    $script:KbLonghorn = @{ Config = $Config; Target = $Target; State = $null }
+}
+
+function Get-KbLonghornGiB { return [int]$script:KbLonghorn.Config.LonghornDiskGiB }
+
+# How the in-VM script finds the disk: Hyper-V can't give a disk a serial, so it is SCSI location 3 there.
+function Get-KbLonghornSelector {
+    if ($script:KbLonghorn.Target -eq 'hyperv') { return 'lun:3' }
+    return "serial:$script:KbLonghornSerial"
+}
+
+function Test-KbLonghornThrowaway {
+    if ($script:KbLonghorn.Target -eq 'hyperv') { return [bool]$script:KbHvConfig.Throwaway }
+    return [bool]$script:KbPxConfig.Throwaway
+}
+
+# ---- The VM's side: the in-VM script on stdin, under sudo. Invoke-KbLonghornNode is the one call tests stand in for.
+function Invoke-KbLonghornNode([string]$Command, [string[]]$Arguments = @(), [int]$TimeoutSec = 900) {
+    $body = (Get-KbDataText 'cloud-init/longhorn-node.sh') -replace "`r`n", "`n"
+    $line = ((@('sudo', 'bash', '-s', '--', $Command) + @($Arguments)) | Where-Object { $_ }) -join ' '
+    if ($script:KbLonghorn.Target -eq 'hyperv') {
+        return (Invoke-KbSsh -HostName $script:KbHvConfig.Address -Command $line -InputText $body -TimeoutSec $TimeoutSec)
+    }
+    return (Invoke-KbSsh -HostName (Get-KbPxRecord).Address -Command $line -InputText $body -Options @("HostKeyAlias=$((Get-KbPxFiles).Alias)") -TimeoutSec $TimeoutSec)
+}
+
+function Test-KbLonghornNodeUp {
+    if ($script:KbLonghorn.Target -eq 'hyperv') { $r = Get-KbHvRecord; return [bool]($r -and $r.Ready) }
+    $r = Get-KbPxRecord
+    return [bool]($r -and $r.Ready -and $r.Address)
+}
+
+# The node's state as a hashtable, read once per run until a step changes something; $null before K3s is Ready.
+function Get-KbLonghornState {
+    if ($script:KbLonghorn.State) { return $script:KbLonghorn.State }
+    if (-not (Test-KbLonghornNodeUp)) { return $null }
+    $r = Invoke-KbLonghornNode -Command 'state' -Arguments @(Get-KbLonghornSelector) -TimeoutSec 120
+    if ($r.Exit -ne 0) { throw "reading the Longhorn disk's state on the VM failed (exit $($r.Exit)): $(([string]$r.Err).Trim())" }
+    $h = @{}
+    foreach ($l in (([string]$r.Out) -split "`r?`n")) { if ($l -match '^([a-z]+)=(.*)$') { $h[$Matches[1]] = $Matches[2] } }
+    $script:KbLonghorn.State = $h
+    return $h
+}
+
+# A change on the VM; the script's one-line refusal (exit 3) or error becomes the step's failure.
+function Invoke-KbLonghornChange([string]$Command, [string[]]$Arguments = @()) {
+    $script:KbLonghorn.State = $null
+    $r = Invoke-KbLonghornNode -Command $Command -Arguments $Arguments
+    if ($r.Exit -ne 0) {
+        $why = ([string]$r.Err).Trim()
+        if (-not $why) { $why = "the VM's longhorn-node.sh $Command failed (exit $($r.Exit))" }
+        throw $why
+    }
+    foreach ($l in (([string]$r.Out) -split "`r?`n")) { if ($l.Trim()) { Write-KbLine info $l.Trim() } }
+    return $r
+}
+
+# ---- The disk. Each target's Get- returns @{ Exists; SizeGiB; Attached; Problem; FreeGiB; Where }.
+function Get-KbLonghornDisk {
+    if ($script:KbLonghorn.Target -eq 'hyperv') { return (Get-KbHvLonghornDisk) }
+    return (Get-KbPxLonghornDisk)
+}
+
+function Test-KbLonghornDisk {
+    $want = Get-KbLonghornGiB
+    $d = Get-KbLonghornDisk
+    if ($d.Problem) { return (New-KbUnknown $d.Problem) }
+    if (-not $d.Exists) {
+        if ($d.FreeGiB -lt $want) { return (New-KbUnknown "the Longhorn disk needs $want GiB on $($d.Where); it has $($d.FreeGiB) GiB free. Free some, or run with a smaller -LonghornDiskGiB") }
+        return 'todo'
+    }
+    if ($d.SizeGiB -gt $want) {
+        return (New-KbUnknown "the Longhorn disk is $($d.SizeGiB) GiB and LonghornDiskGiB is $want; the bootstrap never shrinks it. Run with -LonghornDiskGiB $($d.SizeGiB) or more; nothing was changed")
+    }
+    if ($d.SizeGiB -lt $want -or -not $d.Attached) { return 'todo' }
+    return 'done'
+}
+
+function Add-KbLonghornDisk {
+    $grew = if ($script:KbLonghorn.Target -eq 'hyperv') { Add-KbHvLonghornDisk } else { Add-KbPxLonghornDisk }
+    $script:KbLonghorn.State = $null
+    if ($grew) {
+        $s = Get-KbLonghornState
+        if ($s -and $s.fs -eq 'ext4') { $null = Invoke-KbLonghornChange 'grow' @(Get-KbLonghornSelector) }
+    }
+}
+
+function Get-KbLonghornKeepText {
+    if (Test-KbLonghornThrowaway) { return '-Remove deletes it with the throwaway' }
+    return 'a rebuild reattaches it; -Remove keeps it, -Remove -RemoveData deletes it'
+}
+
+# ---- Hyper-V. The cmdlets sit in the seams below, one each.
+function Get-KbHvVhdSize([string]$Path) { return [int64](Get-VHD -Path $Path).Size }
+function New-KbHvVhd([string]$Path, [int64]$SizeBytes) { $null = New-VHD -Path $Path -SizeBytes $SizeBytes -Dynamic }
+function Resize-KbHvVhd([string]$Path, [int64]$SizeBytes) { Resize-VHD -Path $Path -SizeBytes $SizeBytes }
+function Get-KbHvScsiSlot($Vm) { return @(Get-VMHardDiskDrive -VM $Vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 3)[0] }
+function Add-KbHvScsiDisk($Vm, [string]$Path) { Add-VMHardDiskDrive -VM $Vm -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 3 -Path $Path }
+
+function Get-KbHvLonghornPath { return (Join-Path (Get-KbPaths).Data "$($script:KbHvConfig.Name)-longhorn.vhdx") }
+
+function Get-KbHvLonghornDisk {
+    $p = Get-KbHvLonghornPath
+    $d = @{ Exists = (Test-Path -LiteralPath $p); SizeGiB = 0; Attached = $false; Problem = ''; FreeGiB = 0; Where = (Split-Path -Qualifier $p) }
+    if ($d.Exists) { $d.SizeGiB = [int][math]::Floor((Get-KbHvVhdSize $p) / 1GB) } else { $d.FreeGiB = Get-KbFreeDiskGiB $p }
+    $vm = Get-KbHvRecordedVm (Get-KbHvRecord)
+    if ($vm) {
+        $slot = Get-KbHvScsiSlot $vm
+        if ($slot -and [string]$slot.Path -ieq $p) { $d.Attached = $true }
+        elseif ($slot) { $d.Problem = "VM $($vm.Name)'s SCSI 0:3, where the Longhorn disk goes, holds $($slot.Path); nothing was changed" }
+    }
+    return $d
+}
+
+function Add-KbHvLonghornDisk {
+    $p = Get-KbHvLonghornPath
+    $want = [int64](Get-KbLonghornGiB) * 1GB
+    $vm = Get-KbHvRecordedVm (Get-KbHvRecord)
+    if (-not $vm) { throw "VM $($script:KbHvConfig.Name) isn't there; the VM step makes it first" }
+    $grew = $false
+    if (-not (Test-Path -LiteralPath $p)) {
+        $dir = Split-Path -Parent $p
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+        New-KbHvVhd -Path $p -SizeBytes $want
+        Write-KbLine info "made the Longhorn disk $p ($(Get-KbLonghornGiB) GiB, dynamic); $(Get-KbLonghornKeepText)"
+    } elseif ((Get-KbHvVhdSize $p) -lt $want) {
+        Resize-KbHvVhd -Path $p -SizeBytes $want
+        Write-KbLine info "the Longhorn disk grew to $(Get-KbLonghornGiB) GiB"
+        $grew = $true
+    }
+    if (-not (Get-KbHvScsiSlot $vm)) { Add-KbHvScsiDisk -Vm $vm -Path $p }
+    return $grew
+}
+
+# -Remove's part: a throwaway's disk, or a kept one with -RemoveData, is deleted; a kept one otherwise stays.
+function Remove-KbHvLonghornDisk([hashtable]$Config) {
+    $p = Get-KbHvLonghornPath
+    if (-not (Test-Path -LiteralPath $p)) { return }
+    if ($script:KbHvConfig.Throwaway -or $Config.RemoveData) {
+        Remove-Item -LiteralPath $p -Force
+        Write-KbLine ok "the Longhorn disk $p removed"
+    } else {
+        Write-KbLine info "the Longhorn disk $p stays, with its volumes; a rerun reattaches it. -Remove -RemoveData deletes it"
+    }
+}
+
+# ---- Proxmox: the holder VM and its record.
+function Get-KbPxLonghornName { return "$($script:KbPxConfig.Name)-longhorn" }
+function Get-KbPxLonghornRecord { return (Get-KbRunRecord 'proxmox' $script:KbPxConfig.ProxmoxHost (Get-KbPxLonghornName)) }
+function Get-KbPxVolume([string]$Disk) { return (($Disk -split ',')[0]) }
+
+# The data storage for the disk: the first active one of ProxmoxDataStorage that holds images. local-zfs and any
+# storage on rpool (the host's boot pool) are refused. @{ Storage; Problem }.
+function Get-KbPxDataStorage {
+    $c = $script:KbPxConfig
+    $h = $c.ProxmoxHost
+    $list = @((ConvertFrom-KbPxJson ([string](Invoke-KbPx -Command "pvesh get /nodes/$(Get-KbPxNode)/storage --content images --output-format json").Out) 'storage list'))
+    foreach ($want in @($c.ProxmoxDataStorage)) {
+        Assert-KbPxWord 'ProxmoxDataStorage' $want
+        if ($want -eq 'local-zfs') { return @{ Problem = "ProxmoxDataStorage local-zfs is the host's boot pool; Longhorn's disk goes on a data pool. Set ProxmoxDataStorage to one; nothing was changed" } }
+        $s = @($list | Where-Object { $_ -is [hashtable] -and $_.storage -eq $want -and [int]$_.active -eq 1 -and ([string]$_.content -split ',') -contains 'images' })
+        if (-not $s.Count) { continue }
+        $cfg = ConvertFrom-KbPxJson ([string](Invoke-KbPx -Command "pvesh get /storage/$want --output-format json").Out) "storage $want"
+        if ([string]$cfg.pool -match '^rpool(/|$)') { return @{ Problem = "storage $want on $h is on rpool ($($cfg.pool)), the host's boot pool; Longhorn's disk goes on a data pool; nothing was changed" } }
+        return @{ Storage = $s[0]; Problem = '' }
+    }
+    return @{ Problem = "$h has no active storage $(@($c.ProxmoxDataStorage) -join ' or ') holding VM images for the Longhorn disk; add one, or set ProxmoxDataStorage; nothing was changed" }
+}
+
+function Get-KbPxLonghornDisk {
+    $c = $script:KbPxConfig
+    $h = $c.ProxmoxHost
+    $name = Get-KbPxLonghornName
+    $d = @{ Exists = $false; SizeGiB = 0; Attached = $false; Problem = ''; FreeGiB = 0; Where = ''; Volume = '' }
+    $hrec = Get-KbPxLonghornRecord
+    $res = @(Get-KbPxResources)
+    if ($hrec -and $hrec.VmId) {
+        $r = @($res | Where-Object { [int]$_.vmid -eq [int]$hrec.VmId })
+        if (-not $r.Count) { $d.Problem = "the Longhorn disk's holder VM $name ($($hrec.VmId)) is gone from $h, and its volume with it; run with -Remove -RemoveData to clear its record, then run again"; return $d }
+        $hcfg = Get-KbPxVmConfig $r[0].node ([int]$hrec.VmId)
+        $why = Test-KbPxOwned $hcfg $hrec ([int]$hrec.VmId)
+        if ($why) { $d.Problem = "$why; nothing was touched"; return $d }
+        if ($hcfg.scsi0) { $d.Exists = $true; $d.Volume = Get-KbPxVolume ([string]$hcfg.scsi0); $d.SizeGiB = [int][math]::Floor((Get-KbPxSizeMiB ([string]$hcfg.scsi0)) / 1024) }
+    } else {
+        foreach ($n in @($res | Where-Object { [string]$_.name -eq $name })) {
+            $d.Problem = "a VM named $name exists on $h (VMID $($n.vmid)) that this install did not make (no run record names it); nothing was touched"
+            return $d
+        }
+    }
+    if (-not $d.Exists) {
+        $s = Get-KbPxDataStorage
+        if ($s.Problem) { $d.Problem = $s.Problem; return $d }
+        $d.FreeGiB = [int][math]::Floor([double]$s.Storage.avail / 1GB)
+        $d.Where = "storage $($s.Storage.storage) on $h"
+    }
+    $rec = Get-KbPxRecord
+    if ($rec -and $rec.VmId) {
+        $cfg = Get-KbPxVmConfig (Get-KbPxNode) ([int]$rec.VmId)
+        if ($cfg -and $cfg.scsi1) {
+            $vol = Get-KbPxVolume ([string]$cfg.scsi1)
+            if ($d.Exists -and $vol -eq $d.Volume) {
+                $d.Attached = $true
+                # A grow goes through the cluster VM, so its size is the one to read.
+                $d.SizeGiB = [int][math]::Floor((Get-KbPxSizeMiB ([string]$cfg.scsi1)) / 1024)
+            } else { $d.Problem = "VM $($c.Name)'s scsi1, where the Longhorn disk goes, holds $vol; nothing was changed" }
+        }
+    }
+    return $d
+}
+
+function Add-KbPxLonghornDisk {
+    $c = $script:KbPxConfig
+    $rec = Get-KbPxRecord
+    if (-not ($rec -and $rec.VmId)) { throw "VM $($c.Name) isn't there; the VM step makes it first" }
+    $vmid = [int]$rec.VmId
+    $want = Get-KbLonghornGiB
+    $name = Get-KbPxLonghornName
+    $hrec = Get-KbPxLonghornRecord
+    if (-not $hrec) {
+        # The record comes before qm create, so an interrupted run finds its holder and never makes a second one.
+        $hrec = @{ RunId = (New-KbRunId); Target = 'proxmox'; Host = $c.ProxmoxHost; RecordName = $name; VmName = $name; VmId = ''
+            Role = 'longhorn-holder'; For = $c.Name; Throwaway = [bool]$c.Throwaway; Created = [DateTime]::UtcNow.ToString('o'); HostChanges = @() }
+        Save-KbRunRecord $hrec
+    }
+    if (-not $hrec.VmId) {
+        $hv = Get-KbPxFreeVmid
+        $null = Invoke-KbPx -Command "qm create $hv --name $name --tags kit-bootstrap,kit-data --description run=$($hrec.RunId) --onboot 0"
+        $hrec.VmId = $hv
+        Save-KbRunRecord $hrec
+    }
+    $hv = [int]$hrec.VmId
+    $hcfg = Get-KbPxVmConfig (Get-KbPxNode) $hv
+    $why = Test-KbPxOwned $hcfg $hrec $hv
+    if ($why) { throw "$why; nothing was touched" }
+    if (-not $hcfg.scsi0) {
+        $s = Get-KbPxDataStorage
+        if ($s.Problem) { throw $s.Problem }
+        $null = Invoke-KbPx -Command "qm set $hv --scsi0 $($s.Storage.storage):$want,serial=$script:KbLonghornSerial,discard=on" -TimeoutSec 600
+        Write-KbLine info "made the Longhorn disk on $($s.Storage.storage) ($want GiB), held by VM $name ($hv), which never starts; $(Get-KbLonghornKeepText)"
+        $hcfg = Get-KbPxVmConfig (Get-KbPxNode) $hv
+    }
+    $vol = Get-KbPxVolume ([string]$hcfg.scsi0)
+    $cfg = Get-KbPxVmConfig (Get-KbPxNode) $vmid
+    $grew = $false
+    if (-not $cfg.scsi1) {
+        $null = Invoke-KbPx -Command "qm set $vmid --scsi1 $vol,serial=$script:KbLonghornSerial,discard=on"
+        $cfg = Get-KbPxVmConfig (Get-KbPxNode) $vmid
+    }
+    if ((Get-KbPxSizeMiB ([string]$cfg.scsi1)) -lt $want * 1024) {
+        # Through the running VM, so the guest sees the new size; then the holder's config is brought up to date.
+        $null = Invoke-KbPx -Command "qm disk resize $vmid scsi1 ${want}G" -TimeoutSec 600
+        $null = Invoke-KbPx -Command "qm rescan --vmid $hv" -TimeoutSec 300
+        Write-KbLine info "the Longhorn disk grew to $want GiB"
+        $grew = $true
+    }
+    return $grew
+}
+
+# -Remove's part, before the cluster VM goes: scsi1 is unlinked (never --force) so the destroy can't touch it.
+function Disconnect-KbPxLonghornDisk([int]$Vmid, [string]$Node) {
+    $cfg = Get-KbPxVmConfig $Node $Vmid
+    if ($cfg -and ([string]$cfg.scsi1) -match "serial=$script:KbLonghornSerial") { $null = Invoke-KbPx -Command "qm disk unlink $Vmid --idlist scsi1" }
+}
+
+# -Remove's other part: a throwaway's holder, or a kept one with -RemoveData, is destroyed with its record; a kept
+# one otherwise stays. Returns the exit code.
+function Remove-KbPxLonghornHolder([hashtable]$Config) {
+    $c = $script:KbPxConfig
+    $hrec = Get-KbPxLonghornRecord
+    if (-not $hrec) { return 0 }
+    $name = $hrec.VmName
+    if (-not ($c.Throwaway -or $Config.RemoveData)) {
+        Write-KbLine info "the Longhorn disk stays, held by VM $name ($($hrec.VmId)) on $($c.ProxmoxHost), with its volumes; a rerun reattaches it. -Remove -RemoveData deletes it"
+        return 0
+    }
+    if ($hrec.VmId) {
+        $hv = [int]$hrec.VmId
+        $r = @(Get-KbPxResources | Where-Object { [int]$_.vmid -eq $hv })
+        if ($r.Count) {
+            $why = Test-KbPxOwned (Get-KbPxVmConfig $r[0].node $hv) $hrec $hv
+            if ($why) { Write-KbLine fail "$why; the Longhorn disk was not removed"; return 1 }
+            $null = Invoke-KbPx -Command "qm destroy $hv --purge" -TimeoutSec 600
+            Write-KbLine ok "the Longhorn disk and its holder VM $name ($hv) removed from $($c.ProxmoxHost)"
+        }
+    }
+    Remove-Item -LiteralPath (Get-KbRunRecordPath 'proxmox' $c.ProxmoxHost $name) -Force
+    return 0
+}
+
+# ---- The node
+function Test-KbLonghornMount {
+    $s = Get-KbLonghornState
+    if (-not $s) { return 'todo' }
+    if ($s.marker -eq 'wrong') { return (New-KbUnknown "the disk marker /var/lib/longhorn/.kit-longhorn-disk names another filesystem than the one mounted there (uuid $($s.uuid)); the disk isn't the one this install made. Nothing was changed") }
+    if ($s.mounted -eq 'yes' -and $s.marker -eq 'ok' -and $s.fstab -eq 'yes' -and $s.dropin -eq 'yes') { return 'done' }
+    return 'todo'
+}
+
+function Test-KbLonghornPackages {
+    $s = Get-KbLonghornState
+    if ($s -and $s.packages -eq 'yes' -and $s.iscsid -eq 'yes' -and $s.multipath -eq 'yes') { return 'done' }
+    return 'todo'
+}
+
+function Test-KbLonghornSkip {
+    $s = Get-KbLonghornState
+    if ($s -and $s.skip -eq 'yes') { return 'done' }
+    return 'todo'
+}
+
+# K3s makes its local-path objects soon after it starts; the .skip file waits for them, so they stay.
+function Set-KbLonghornSkip {
+    $deadline = [DateTime]::UtcNow.AddMinutes([int]$script:KbLonghorn.Config.WaitMinutes)
+    while ($true) {
+        $script:KbLonghorn.State = $null
+        $r = Invoke-KbLonghornNode -Command 'skip'
+        if ($r.Exit -eq 0) { return }
+        if ($r.Exit -ne 3 -or [DateTime]::UtcNow -ge $deadline) { throw ([string]$r.Err).Trim() }
+        Wait-KbSleep 5
+    }
+}
+
+function Test-KbLonghornLabel {
+    $s = Get-KbLonghornState
+    if ($s -and $s.labelled -eq 'yes') { return 'done' }
+    return 'todo'
+}
+
+# -Part disk: the disk, its mount and the packages, which need only SSH, so each target runs them right after K3s
+# Ready: a VM that booted without its disk (K3s waits for the mount) is reported, or mended, there, before the steps
+# that need the API. -Part node: local-path and the node label, which need the API, after Cilium. Both by default.
+function Get-KbLonghornSteps([hashtable]$Config, [string]$Target, [ValidateSet('all', 'disk', 'node')][string]$Part = 'all') {
+    Set-KbLonghornConfig $Config $Target
+    $disk = @(
+        (New-KbStep -Name 'Longhorn disk' -Phase cluster -Check { Test-KbLonghornDisk } -Do { Add-KbLonghornDisk })
+        (New-KbStep -Name 'Longhorn mount' -Phase cluster -Check { Test-KbLonghornMount } -Do { $null = Invoke-KbLonghornChange 'prepare' @(Get-KbLonghornSelector) })
+        (New-KbStep -Name 'Longhorn packages' -Phase cluster -Check { Test-KbLonghornPackages } -Do { $null = Invoke-KbLonghornChange 'packages' })
+    )
+    $node = @(
+        (New-KbStep -Name 'Longhorn local-path' -Phase cluster -Check { Test-KbLonghornSkip } -Do { Set-KbLonghornSkip })
+        (New-KbStep -Name 'Longhorn node label' -Phase cluster -Check { Test-KbLonghornLabel } -Do { $null = Invoke-KbLonghornChange 'label' })
+    )
+    switch ($Part) {
+        'disk' { return $disk }
+        'node' { return $node }
+        default { return @($disk + $node) }
+    }
+}
+
 # ---- src/40-Flux.ps1 ----
 # Flux, the last cluster-phase step. The PC applies Flux's pinned install.yaml with kubectl, then the source
 # objects, so the cluster never writes to Git. Without -Temperament Flux watches the public continuo base; with it,
@@ -3431,7 +4027,8 @@ function Test-KbFluxSynced {
 function Get-KbFluxStatusText {
     $out = foreach ($o in @(
             @('gitrepository', $script:KbFlux.Source.Repo), @('gitrepository', 'continuo'),
-            @('kustomization', 'cluster'), @('kustomization', 'flux'), @('kustomization', 'cilium'), @('kustomization', 'hello'))) {
+            @('kustomization', 'cluster'), @('kustomization', 'flux'), @('kustomization', 'cilium'), @('kustomization', 'hello'),
+            @('kustomization', 'longhorn-crds'), @('kustomization', 'longhorn'), @('kustomization', 'longhorn-jobs'))) {
         try { $x = Get-KbKubeObject -Kind $o[0] -Name $o[1] } catch { $x = $null }
         if ($null -eq $x) { continue }
         $c = Get-KbCondition $x 'Ready'
@@ -3493,10 +4090,11 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         $temperament = [string]$Bound['Temperament']
         $environment = if ($Bound['Environment']) { [string]$Bound['Environment'] } else { 'test' }
         if ($temperament -and $temperament -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$') { Write-KbLine fail "-Temperament must be <owner>/<name> of a GitHub repo, not '$temperament'; nothing was changed"; return 1 }
+        if ($Bound['RemoveData'] -and -not $Bound['Remove']) { Write-KbLine fail '-RemoveData goes with -Remove (it deletes the Longhorn disk a kept VM leaves); nothing was changed'; return 1 }
         if ($Bound['Throwaway'] -and $environment -eq 'prod') { Write-KbLine fail '-Throwaway -Environment prod: a throwaway is always test; nothing was changed'; return 1 }
 
         $over = @{}
-        foreach ($k in 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'ProxmoxIp') { if ($Bound.ContainsKey($k)) { $over[$k] = $Bound[$k] } }
+        foreach ($k in 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'LonghornDiskGiB', 'ProxmoxIp') { if ($Bound.ContainsKey($k)) { $over[$k] = $Bound[$k] } }
         $config = Get-KbConfig $over
         # The Proxmox target's host and -Throwaway ride in the config; on both targets a throwaway is its own VM.
         $config.ProxmoxHost = [string]$Bound['ProxmoxHost']
@@ -3504,6 +4102,7 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         $config.MemoryGiBGiven = $Bound.ContainsKey('MemoryGiB')
         $config.Temperament = $temperament
         $config.Environment = $environment
+        $config.RemoveData = [bool]$Bound['RemoveData']
 
         # Hyper-V needs admin, unless the target says this PC is set up for its work without it; the Proxmox
         # target runs over SSH as the user. -WhatIf only looks.

@@ -8,10 +8,11 @@ commit. The cluster never writes to Git.
 - `src/`: Flux's own install, `install.yaml` from the pinned Flux release, byte for byte, with a
   `kustomization.yaml`. Flux reconciles itself from here, so upgrading Flux is a change to `install.yaml` and its
   line in `src/SHA256SUMS`. `tests/check-sums.sh` checks the two agree.
-- `standalone/`: what a cluster watches when it has no private repo. It holds the `hello` namespace and five Flux
+- `standalone/`: what a cluster watches when it has no private repo. It holds the `hello` namespace and eight Flux
   objects: the GitRepository `continuo` (this repo's `main`), the Kustomization `cluster` (this folder), `flux`
-  (`src/`, never pruned), `cilium` ([the network](../cilium/), never pruned) and `hello`
-  ([apps/hello](../../apps/hello/), with its default values, after `cilium`).
+  (`src/`, never pruned), `cilium` ([the network](../cilium/), never pruned), `hello`
+  ([apps/hello](../../apps/hello/), with its default values, after `cilium`), and [Longhorn](../longhorn/) in three
+  stages: `longhorn-crds` and `longhorn` (never pruned), then `longhorn-jobs`, with its default values.
 
 ## With a private repo
 Give the bootstrap `-Temperament <owner>/<name>` and it watches that repo's `clusters/test` folder instead (or

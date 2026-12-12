@@ -62,6 +62,8 @@ jobs:
         with:
           ref: ${{ steps.sha.outputs.sha }}
           persist-credentials: false
+      - name: What Longhorn needs on the node (iSCSI, NFS)
+        run: bash .github/scripts/chainsaw.sh node-prep
       - name: K3s at the pinned version
         run: bash .github/scripts/chainsaw.sh k3s-stock
       - name: Cilium, the cluster's network

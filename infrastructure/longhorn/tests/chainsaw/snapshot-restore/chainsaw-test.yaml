@@ -1,0 +1,114 @@
+# A Longhorn volume keeps data and a snapshot brings it back: a pod writes a file to a new 1 GiB volume, a
+# VolumeSnapshot is taken, the file is overwritten, and a volume restored from the snapshot holds the first file, not
+# the second. Every pod meets the restricted Pod Security level. No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: snapshot-restore
+spec:
+  description: A file written to a Longhorn volume comes back from a VolumeSnapshot after it was overwritten.
+  timeouts:
+    exec: 12m
+    cleanup: 3m
+  steps:
+    - name: write, snapshot, overwrite, restore
+      try:
+        - script:
+            content: |
+              set -eu
+              ns="$NAMESPACE"
+              claim() {   # claim <name> [snapshot]: a 1 GiB longhorn volume, restored from the snapshot when given
+                src=""
+                [ -z "${2:-}" ] || src="  dataSource: {apiGroup: snapshot.storage.k8s.io, kind: VolumeSnapshot, name: $2}"
+                kubectl -n "$ns" apply -f - > /dev/null <<EOF
+              apiVersion: v1
+              kind: PersistentVolumeClaim
+              metadata:
+                name: $1
+              spec:
+                accessModes: [ReadWriteOnce]
+                storageClassName: longhorn
+                resources: {requests: {storage: 1Gi}}
+              $src
+              EOF
+              }
+              run() {     # run <pod> <claim> <command>: a restricted pod with the claim at /data; prints its output
+                kubectl -n "$ns" apply -f - > /dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: $1
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  fsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: c
+                    image: docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+                    command: ["sh", "-c", "$3"]
+                    resources:
+                      requests: {cpu: 10m, memory: 8Mi}
+                      limits: {memory: 32Mi}
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+                    volumeMounts:
+                      - {name: data, mountPath: /data}
+                volumes:
+                  - name: data
+                    persistentVolumeClaim: {claimName: $2}
+              EOF
+                phase=""
+                for _ in $(seq 1 150); do
+                  phase="$(kubectl -n "$ns" get pod "$1" -o jsonpath='{.status.phase}')"
+                  [ "$phase" = Succeeded ] || [ "$phase" = Failed ] && break
+                  sleep 2
+                done
+                if [ "$phase" != Succeeded ]; then
+                  echo "pod $1 is '$phase', want Succeeded" >&2
+                  kubectl -n "$ns" describe pod "$1" | tail -n 25 >&2; kubectl -n "$ns" logs "$1" >&2 || true
+                  exit 1
+                fi
+                kubectl -n "$ns" logs "$1"
+                kubectl -n "$ns" delete pod "$1" --wait=true > /dev/null
+              }
+              write='head -c 1048576 /dev/urandom > /data/f && sync && sha256sum /data/f | cut -c1-64'
+
+              claim data
+              first="$(run writer data "$write")"
+              echo "wrote $first"
+
+              kubectl -n "$ns" apply -f - > /dev/null <<EOF
+              apiVersion: snapshot.storage.k8s.io/v1
+              kind: VolumeSnapshot
+              metadata:
+                name: snap
+              spec:
+                volumeSnapshotClassName: longhorn-snapshot
+                source: {persistentVolumeClaimName: data}
+              EOF
+              ready=""
+              for _ in $(seq 1 90); do
+                ready="$(kubectl -n "$ns" get volumesnapshot snap -o jsonpath='{.status.readyToUse}')"
+                [ "$ready" = true ] && break
+                sleep 2
+              done
+              [ "$ready" = true ] || { echo "VolumeSnapshot snap isn't readyToUse"; kubectl -n "$ns" describe volumesnapshot snap | tail -n 20; exit 1; }
+              echo "snapshot ready"
+
+              second="$(run changer data "$write")"
+              [ "$second" != "$first" ] || { echo "the overwrite gave the same file"; exit 1; }
+              echo "overwrote with $second"
+
+              claim restored snap
+              got="$(run reader restored 'sha256sum /data/f | cut -c1-64')"
+              [ "$got" = "$first" ] || { echo "the restored volume holds $got, want the snapshot's $first (not $second)"; exit 1; }
+              echo "restored $got, the snapshot's file"

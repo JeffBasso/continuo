@@ -1,0 +1,7 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# What needs Longhorn running first: its schedule, the snapshot class, and local-path no longer the default class.
+resources:
+  - recurringjobs.yaml
+  - volumesnapshotclass.yaml
+  - local-path.yaml

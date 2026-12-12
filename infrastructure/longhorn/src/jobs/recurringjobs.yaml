@@ -1,0 +1,31 @@
+# Longhorn's schedule for every volume (group "default", which a volume with no recurring-job labels is in).
+# The values come from the Flux Kustomization that applies this (postBuild.substitute):
+#   LONGHORN_SNAPSHOT_CRON, LONGHORN_SNAPSHOT_KEEP: in-cluster snapshots, hourly, the last 24 kept.
+#   LONGHORN_BACKUP_CRON, LONGHORN_BACKUP_KEEP: backups to the backup target, daily at 03:00, the last 14 kept.
+#   LONGHORN_BACKUP_GROUP: the group the backup job runs on. "backup-off", which no volume is in, until a backup
+#     target exists; "default" turns backups on for every volume.
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: snapshot-hourly
+  namespace: longhorn-system
+spec:
+  task: snapshot
+  cron: "${LONGHORN_SNAPSHOT_CRON:=0 * * * *}"
+  retain: ${LONGHORN_SNAPSHOT_KEEP:=24}
+  concurrency: 1
+  groups:
+    - default
+---
+apiVersion: longhorn.io/v1beta2
+kind: RecurringJob
+metadata:
+  name: backup-daily
+  namespace: longhorn-system
+spec:
+  task: backup
+  cron: "${LONGHORN_BACKUP_CRON:=0 3 * * *}"
+  retain: ${LONGHORN_BACKUP_KEEP:=14}
+  concurrency: 1
+  groups:
+    - "${LONGHORN_BACKUP_GROUP:=backup-off}"

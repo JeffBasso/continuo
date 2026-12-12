@@ -1,0 +1,49 @@
+# Longhorn's schedule is what the environment asked for: snapshot-hourly and backup-daily carry the cron and keep
+# counts the Flux Kustomization substituted, snapshots run on every volume (group default), and backups run on
+# LONGHORN_BACKUP_GROUP, which stays off every volume while it is backup-off.
+# Values (chainsaw test --values): LONGHORN_SNAPSHOT_CRON, LONGHORN_SNAPSHOT_KEEP, LONGHORN_BACKUP_CRON,
+# LONGHORN_BACKUP_KEEP and LONGHORN_BACKUP_GROUP, from the standalone entry's longhorn-jobs.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: schedule
+spec:
+  description: The recurring jobs carry the substituted schedule, and backups stay off until they are turned on.
+  timeouts:
+    exec: 2m
+  steps:
+    - name: the recurring jobs
+      try:
+        - script:
+            env:
+              - name: SNAPSHOT_CRON
+                value: ($values.LONGHORN_SNAPSHOT_CRON)
+              - name: SNAPSHOT_KEEP
+                value: ($values.LONGHORN_SNAPSHOT_KEEP)
+              - name: BACKUP_CRON
+                value: ($values.LONGHORN_BACKUP_CRON)
+              - name: BACKUP_KEEP
+                value: ($values.LONGHORN_BACKUP_KEEP)
+              - name: BACKUP_GROUP
+                value: ($values.LONGHORN_BACKUP_GROUP)
+            content: |
+              set -eu
+              job() {   # job <name> <task> <cron> <keep> <group>: prints what differs
+                kubectl -n longhorn-system get recurringjob "$1" -o json | jq -r \
+                  --arg task "$2" --arg cron "$3" --arg keep "$4" --arg group "$5" '
+                  [ (if .spec.task != $task then "task \(.spec.task), want \($task)" else empty end),
+                    (if .spec.cron != $cron then "cron \(.spec.cron), want \($cron)" else empty end),
+                    (if (.spec.retain | tostring) != $keep then "retain \(.spec.retain), want \($keep)" else empty end),
+                    (if .spec.groups != [$group] then "groups \(.spec.groups), want [\($group)]" else empty end) ]
+                  | map("'"$1"': " + .) | .[]'
+              }
+              bad="$(job snapshot-hourly snapshot "$SNAPSHOT_CRON" "$SNAPSHOT_KEEP" default)
+              $(job backup-daily backup "$BACKUP_CRON" "$BACKUP_KEEP" "$BACKUP_GROUP")"
+              if [ "$BACKUP_GROUP" = backup-off ]; then
+                on="$(kubectl -n longhorn-system get volumes.longhorn.io -l recurring-job-group.longhorn.io/backup-off -o name)"
+                [ -z "$on" ] || bad="$bad
+              backups are off, but these volumes are in group backup-off: $on"
+              fi
+              bad="$(printf '%s\n' "$bad" | sed '/^ *$/d')"
+              [ -z "$bad" ] || { echo "$bad"; exit 1; }
+              echo "snapshot-hourly: $SNAPSHOT_CRON, keep $SNAPSHOT_KEEP; backup-daily: $BACKUP_CRON, keep $BACKUP_KEEP, group $BACKUP_GROUP"

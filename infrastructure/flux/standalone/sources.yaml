@@ -74,3 +74,67 @@ spec:
     substitute:
       HELLO_REPLICAS: "1"
       HELLO_TEXT: "Hello from Continuo"
+---
+# Longhorn, the cluster's persistent volumes, in three stages. First the CSI snapshot API it uses (CRDs and
+# snapshot-controller). Never pruned: removing a CRD deletes every object of its kind.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: longhorn-crds
+  namespace: flux-system
+spec:
+  interval: 1h
+  path: ./infrastructure/longhorn/src/crds
+  prune: false
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+---
+# Longhorn itself (its HelmRelease). Never pruned: taking it out of Git must not delete the volumes.
+# LONGHORN_REPLICAS: each volume's replica count, 1 on a one-node cluster.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: longhorn
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cilium
+    - name: longhorn-crds
+  interval: 1h
+  timeout: 20m
+  path: ./infrastructure/longhorn/src/release
+  prune: false
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      LONGHORN_REPLICAS: "1"
+---
+# What needs Longhorn running: its snapshot schedule and backup job, the VolumeSnapshotClass, and local-path no
+# longer the default class. Backups are off (their group, backup-off, has no volume) until a backup target exists.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: longhorn-jobs
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: longhorn
+  interval: 10m
+  path: ./infrastructure/longhorn/src/jobs
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      LONGHORN_SNAPSHOT_CRON: "0 * * * *"
+      LONGHORN_SNAPSHOT_KEEP: "24"
+      LONGHORN_BACKUP_CRON: "0 3 * * *"
+      LONGHORN_BACKUP_KEEP: "14"
+      LONGHORN_BACKUP_GROUP: "backup-off"

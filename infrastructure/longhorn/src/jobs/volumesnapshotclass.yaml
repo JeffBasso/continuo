@@ -1,0 +1,9 @@
+# CSI VolumeSnapshots of Longhorn volumes are Longhorn snapshots on the node (type snap), not backups.
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: longhorn-snapshot
+driver: driver.longhorn.io
+deletionPolicy: Delete
+parameters:
+  type: snap
