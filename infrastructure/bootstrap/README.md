@@ -7,14 +7,14 @@ One paste takes a Windows PC (Hyper-V) or a freshly installed Proxmox VE host to
 the other. Each release (tag `bootstrap-v<n>`) is made by this repo's own workflow, which fills in the paste below
 with the hash of the file it uploaded. What changed: [CHANGELOG.md](CHANGELOG.md).
 
-Release: `bootstrap-v17`
+Release: `bootstrap-v19`
 
 ## Hyper-V, on this PC
 Windows 11 Pro, Enterprise or Education (Home has no Hyper-V). Open **Windows PowerShell** (not as administrator)
 and paste:
 
 ```powershell
-$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v17/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '26170E9DB593B53A7B6B8CE302757A0DEC10B53F79060CC23F1E07DFD434DACF') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target hyperv
+$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v19/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '2CB02E4BA0F7E8E05D262EC829493254FE8F1E13E696D4211ADF3D3CF2ADC8E9') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target hyperv
 ```
 
 ## Proxmox VE 8 or 9, from this PC
@@ -22,7 +22,7 @@ The script runs on the PC and reaches the host over SSH as `root`. Put your host
 `<name or IP>`:
 
 ```powershell
-$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v17/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '26170E9DB593B53A7B6B8CE302757A0DEC10B53F79060CC23F1E07DFD434DACF') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target proxmox -ProxmoxHost <name or IP>
+$f="$env:TEMP\kit-bootstrap.ps1"; iwr -UseBasicParsing https://github.com/JeffBasso/continuo/releases/download/bootstrap-v19/kit-bootstrap.ps1 -OutFile $f; if ((Get-FileHash $f).Hash -ne '2CB02E4BA0F7E8E05D262EC829493254FE8F1E13E696D4211ADF3D3CF2ADC8E9') { throw 'kit-bootstrap.ps1: hash mismatch, not run' }; powershell -NoProfile -ExecutionPolicy Bypass -File $f -Target proxmox -ProxmoxHost <name or IP>
 ```
 
 The paste checks the file's SHA-256 before it runs anything. If the hash doesn't match, it stops and runs nothing.
