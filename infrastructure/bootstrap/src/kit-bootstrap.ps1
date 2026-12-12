@@ -563,6 +563,22 @@ function Set-KbOwnerOnlyAcl([string]$Path) {
     if ($acl -is [Security.AccessControl.DirectorySecurity]) { [IO.Directory]::SetAccessControl($Path, $acl) } else { [IO.File]::SetAccessControl($Path, $acl) }
 }
 
+# $true when the folder gives $Sid an Allow rule with Modify on itself and, inherited, on every folder and file in it
+# (the Hyper-V VMs' folder, so a run without UAC can remove a VM's files an elevated run made).
+function Test-KbFolderModify([string]$Path, [string]$Sid) {
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    $need = [Security.AccessControl.FileSystemRights]::Modify
+    $inherit = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $rules = (Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])
+    foreach ($r in $rules) {
+        if ($r.IdentityReference.Value -ne $Sid -or $r.AccessControlType -ne 'Allow') { continue }
+        if (($r.FileSystemRights -band $need) -ne $need -or ($r.InheritanceFlags -band $inherit) -ne $inherit) { continue }
+        if ($r.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { continue }
+        return $true
+    }
+    return $false
+}
+
 # ---- Credential Manager: generic credentials through CredWriteW / CredReadW (never cmdkey: it can't read a
 # secret back, and it would put the secret on a command line).
 function Initialize-KbCred {
@@ -1366,8 +1382,42 @@ function Get-KbFreeDiskGiB([string]$Path) {
     return [math]::Floor($d.AvailableFreeSpace / 1GB)
 }
 function Get-KbHvFeatureState {
-    $f = Get-WindowsOptionalFeature -Online -FeatureName 'Microsoft-Hyper-V' -ErrorAction Stop
-    return [string]$f.State
+    if (Test-KbAdmin) {
+        $f = Get-WindowsOptionalFeature -Online -FeatureName 'Microsoft-Hyper-V' -ErrorAction Stop
+        return [string]$f.State
+    }
+    # DISM needs elevation; Win32_OptionalFeature doesn't. It has no "pending" state, so an enabled feature
+    # whose service isn't there yet is the restart still to come.
+    $f = @(Get-CimInstance -ClassName Win32_OptionalFeature -Filter "Name='Microsoft-Hyper-V'" -ErrorAction Stop)[0]
+    $vmms = [bool](Get-Service -Name 'vmms' -ErrorAction SilentlyContinue)
+    return (ConvertFrom-KbHvInstallState -InstallState $(if ($f) { [int]$f.InstallState } else { 0 }) -VmmsPresent $vmms)
+}
+function ConvertFrom-KbHvInstallState([int]$InstallState, [bool]$VmmsPresent) {
+    switch ($InstallState) {
+        1 { if ($VmmsPresent) { return 'Enabled' } else { return 'EnablePending' } }
+        2 { return 'Disabled' }
+        default { return 'Unknown' }
+    }
+}
+
+# ---- Hyper-V work without UAC. A run needs no administrator rights when this account's sign-in carries
+# Hyper-V Administrators (S-1-5-32-578), it may change the VMs' folder (its own inherited Modify rule there), Hyper-V
+# is on and kit-nat is already set up. Anything else asks for UAC as before.
+$script:KbHvAdminsSid = 'S-1-5-32-578'
+function Get-KbHvTokenSids { return @([Security.Principal.WindowsIdentity]::GetCurrent().Groups | ForEach-Object { $_.Value }) }
+function Get-KbHvUserSid { return [Security.Principal.WindowsIdentity]::GetCurrent().User.Value }
+function Test-KbHvRight { return (@(Get-KbHvTokenSids) -contains $script:KbHvAdminsSid) }
+
+# '' when the run can go on without UAC, otherwise the first reason it can't.
+function Get-KbHvNoAdminBlocker([hashtable]$Config) {
+    if (-not (Test-KbHvRight)) { return 'this sign-in has no Hyper-V Administrators rights' }
+    $root = (Get-KbPaths).VmRoot
+    if (-not (Test-KbFolderModify -Path $root -Sid (Get-KbHvUserSid))) { return "this account has no Modify rights on $root" }
+    $null = Set-KbHvConfig $Config
+    try { $s = Get-KbHvFeatureState } catch { return "can't read Hyper-V's state" }
+    if ($s -ne 'Enabled') { return "Hyper-V is $s" }
+    if ((Test-KbHvNat) -ne 'done') { return "$($Config.Switch) isn't set up yet" }
+    return ''
 }
 function Enable-KbHvFeature { $null = Enable-WindowsOptionalFeature -Online -All -FeatureName 'Microsoft-Hyper-V' -NoRestart -ErrorAction Stop }
 function Test-KbPing([string]$Address) { return [bool](Test-Connection -ComputerName $Address -Count 2 -Quiet -ErrorAction SilentlyContinue) }
@@ -1820,6 +1870,8 @@ function Remove-KbHvRun([hashtable]$Config) {
 # The cluster steps, Cilium, Flux (the last cluster steps), then the MCP phase on this target's kubeconfig.
 $script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbCiliumSteps -Config $Config -Kubeconfig $k; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbMcpSteps -Config $Config -Target (Get-KbHvFiles).Slot -Kubeconfig $k }
 $script:KbRemovers['hyperv'] = { param($Config) Remove-KbHvRun $Config }
+if ($null -eq $script:KbNoAdmin) { $script:KbNoAdmin = @{} }
+$script:KbNoAdmin['hyperv'] = { param($Config) Get-KbHvNoAdminBlocker $Config }
 
 # ---- src/20-Proxmox.ps1 ----
 # The Proxmox target: check-first steps from a Proxmox VE host to a Ready
@@ -3443,11 +3495,6 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         if ($temperament -and $temperament -notmatch '^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$') { Write-KbLine fail "-Temperament must be <owner>/<name> of a GitHub repo, not '$temperament'; nothing was changed"; return 1 }
         if ($Bound['Throwaway'] -and $environment -eq 'prod') { Write-KbLine fail '-Throwaway -Environment prod: a throwaway is always test; nothing was changed'; return 1 }
 
-        # Hyper-V needs admin; the Proxmox target runs over SSH as the user. -WhatIf only looks.
-        if ($target -eq 'hyperv' -and -not $whatIf) {
-            if (Invoke-KbElevated (ConvertTo-KbArgumentList $Bound)) { return [int]$script:KbElevatedExit }
-        }
-
         $over = @{}
         foreach ($k in 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'ProxmoxIp') { if ($Bound.ContainsKey($k)) { $over[$k] = $Bound[$k] } }
         $config = Get-KbConfig $over
@@ -3457,6 +3504,23 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         $config.MemoryGiBGiven = $Bound.ContainsKey('MemoryGiB')
         $config.Temperament = $temperament
         $config.Environment = $environment
+
+        # Hyper-V needs admin, unless the target says this PC is set up for its work without it; the Proxmox
+        # target runs over SSH as the user. -WhatIf only looks.
+        if ($target -eq 'hyperv' -and -not $whatIf) {
+            $blocker = $null   # stays $null when already admin: Invoke-KbElevated then carries on here
+            if (-not (Test-KbAdmin)) {
+                $blocker = 'this build has no check for it'
+                if ($script:KbNoAdmin -and $script:KbNoAdmin.ContainsKey($target)) {
+                    try { $blocker = [string]@(& $script:KbNoAdmin[$target] $config)[-1] } catch { $blocker = "the check failed: $($_.Exception.Message)" }
+                }
+                if ($blocker) { Write-KbLine info "${target}: administrator rights needed ($blocker)" }
+                else { Write-KbLine info "${target}: Hyper-V rights and kit-nat are in place, so no UAC" }
+            }
+            if ($blocker -ne '') {
+                if (Invoke-KbElevated (ConvertTo-KbArgumentList $Bound)) { return [int]$script:KbElevatedExit }
+            }
+        }
 
         # -Uninstall: the target's uninstaller reverts only the host changes its record lists.
         if ($Bound['Uninstall']) {

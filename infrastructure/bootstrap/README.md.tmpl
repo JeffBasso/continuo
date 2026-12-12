@@ -29,7 +29,9 @@ The paste checks the file's SHA-256 before it runs anything. If the hash doesn't
 
 ## What it asks you
 - **Hyper-V:** one UAC prompt. If Hyper-V is off, it turns it on and asks "restart now? (Y/n)"; after you sign in
-  again it carries on by itself.
+  again it carries on by itself. A later run asks for none when your account is in Hyper-V Administrators (sign out
+  and in after adding it), has Modify on `C:\ProgramData\pcb-kit\bootstrap\vms`, and the `kit-nat` switch is there;
+  it says which of these is missing when it does ask.
 - **Proxmox:** no UAC. On first contact it prints the host's key fingerprint and pins it, then `ssh` asks for the
   host's root password once, to add the script's own SSH key. Later runs don't ask. If the host's key ever changes,
   the run stops and names the `known_hosts` file; it never accepts a changed key.
