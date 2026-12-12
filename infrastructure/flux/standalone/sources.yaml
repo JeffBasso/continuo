@@ -262,3 +262,23 @@ spec:
   sourceRef:
     kind: GitRepository
     name: continuo
+---
+# The USB stick's alerts: a CronJob reading the Proxmox host's backup-status objects.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: garage-alerts
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: garage-setup
+  interval: 1h
+  path: ./infrastructure/garage/src/alerts
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      GARAGE_ALERTS_SCHEDULE: "0 7 * * *"

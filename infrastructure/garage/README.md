@@ -15,7 +15,15 @@ buckets and keys backups need, Longhorn's backups pointed at it, and metrics for
 - `src/keys/`: only for a cluster with no private repo. A Job (`garage_keys.py --apply`) makes the three Secrets below
   when they are missing and never changes one that exists.
 - `src/longhorn/`: Longhorn's default BackupTarget, `s3://longhorn@garage/` with Secret `longhorn-garage`.
-- `tests/chainsaw/`: `installed`, `buckets`, `longhorn-backup`. `tests/vendor.sh` checks the pins against upstream;
+- `src/alerts/`: the USB stick's alert CronJob (`backup_alerts.py`, daily at `GARAGE_ALERTS_SCHEDULE`). A host that
+  copies `postgres` and `longhorn` to a USB stick writes `backup-status/proxmox.json` and `drill.json`; the job reads
+  them with `backup-status-reader`, keeps one issue open per ongoing incident (`stick: copy failed`, `no copy`,
+  `nearly full`, `drill failed`, `no drill`, `can't read status`, `missing`, `alert token expiring`) and closes it on
+  the next good result. It files nothing without the optional Secret `backup-alerts` (key `token`; key `label`, if
+  there, labels the issues). Its gauges go to
+  `OTEL_EXPORTER_OTLP_ENDPOINT` when set, else to its log.
+- `tests/chainsaw/`: `installed`, `buckets`, `longhorn-backup`, `alerts` (against a fake GitHub; the real status
+  objects are put back). `tests/vendor.sh` checks the pins against upstream;
   `tests/check-sums.sh` checks `src/SHA256SUMS`.
 
 ## Buckets and keys
@@ -35,15 +43,16 @@ buckets and keys backups need, Longhorn's backups pointed at it, and metrics for
 |---|---|
 | `garage/garage-secrets` | `rpcSecret` (64 hex), `adminToken`, `metricsToken` |
 | `garage/garage-keys` | `<key>-id` (`GK` + 24 hex) and `<key>-secret` (64 hex), for each key above |
+| `garage/backup-alerts` | optional: `token`, the alert job's GitHub token (Issues read and write on one repo), and `label`, the issues' label |
 | `longhorn-system/longhorn-garage` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (`longhorn-writer`'s), `AWS_ENDPOINTS` (`http://garage-s3.garage.svc.cluster.local:3900`) |
 
 A private repo brings them SOPS-encrypted: `python3 src/keys/garage_keys.py --print | sops --encrypt ...` makes fresh
 values without writing them to disk.
 
 ## Flux
-`infrastructure/flux/standalone` applies four Kustomizations: `garage-keys` (`src/keys`, after `longhorn`), `garage`
+`infrastructure/flux/standalone` applies five Kustomizations: `garage-keys` (`src/keys`, after `longhorn`), `garage`
 (`src/release`, never pruned, after `longhorn-jobs` and `garage-keys`), `garage-setup` (`src/setup`, `force: true`, after
-`garage`) and `garage-longhorn` (`src/longhorn`, after `garage-setup`). The `garage` namespace (Pod Security
+`garage`) `garage-longhorn` (`src/longhorn`, after `garage-setup`) and `garage-alerts` (`src/alerts`, after `garage-setup`). The `garage` namespace (Pod Security
 `restricted`) is the environment's. A private repo's `clusters/<env>` holds the same, without `garage-keys`.
 
 ## Values
@@ -57,6 +66,7 @@ values without writing them to disk.
 | `GARAGE_QUOTA_LONGHORN` | `garage-setup` | `15GiB` | `4GiB` | |
 | `GARAGE_QUOTA_DRILL_RESTORE` | `garage-setup` | `36GiB` | `9GiB` | |
 | `GARAGE_QUOTA_CHAINSAW`, `_BACKUP_STATUS` | `garage-setup` | `512MiB` | the same | |
+| `GARAGE_ALERTS_SCHEDULE` | `garage-alerts` | `0 7 * * *` | the same | when the alert job reads the statuses |
 
 ## The setup Job
 It reruns when its script, plan or values change, and an hour after it last finished. To rerun it now:

@@ -1,0 +1,198 @@
+# The USB stick's alert CronJob (spec 6.7) against a fake GitHub: for each failure (a stale
+# night, a failed night, a nearly full stick, a failed drill, no drill, an unreadable status) a status is written to
+# backup-status with backup-status-writer, the CronJob's own pod runs once as a Job with GITHUB_API pointed at the
+# fake, and exactly one issue with the right title must be opened; then a good status closes it. The real status
+# objects are saved first and put back at the end, and the real backup-alerts Secret is never read or changed.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: alerts
+spec:
+  description: One issue per incident from the status objects, closed by the next good result.
+  timeouts:
+    exec: 15m
+    cleanup: 2m
+  steps:
+    - name: incidents open and close issues
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n garage delete pod garage-alerts-s3 fake-github --ignore-not-found --wait=true > /dev/null
+              kubectl -n garage apply -f - > /dev/null <<'EOF'
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: garage-alerts-s3
+                namespace: garage
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: s3
+                    image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+                    command: ["/bin/sh", "-c", "sleep 3600"]
+                    env:
+                      - {name: RCLONE_CONFIG, value: /dev/null}
+                      - {name: RCLONE_S3_PROVIDER, value: Other}
+                      - {name: RCLONE_S3_ENDPOINT, value: "http://garage-s3.garage.svc.cluster.local:3900"}
+                      - {name: RCLONE_S3_REGION, value: garage}
+                      - {name: RCLONE_S3_FORCE_PATH_STYLE, value: "true"}
+                      - {name: RCLONE_S3_NO_CHECK_BUCKET, value: "true"}
+                      - name: RCLONE_S3_ACCESS_KEY_ID
+                        valueFrom: {secretKeyRef: {name: garage-keys, key: backup-status-writer-id}}
+                      - name: RCLONE_S3_SECRET_ACCESS_KEY
+                        valueFrom: {secretKeyRef: {name: garage-keys, key: backup-status-writer-secret}}
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      capabilities: {drop: [ALL]}
+              ---
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: fake-github
+                namespace: garage
+                labels: {app.kubernetes.io/name: fake-github}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: gh
+                    image: python:3.15.3-alpine3.25@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+                    command: ["python3", "-c"]
+                    args:
+                      - |
+                        import http.server, json
+                        S = {"issues": {}, "calls": [], "n": 0}
+                        class H(http.server.BaseHTTPRequestHandler):
+                            def send(self, code, obj, extra=()):
+                                b = json.dumps(obj).encode()
+                                self.send_response(code)
+                                for k, v in (("Content-Type", "application/json"), ("Content-Length", str(len(b)))) + tuple(extra):
+                                    self.send_header(k, v)
+                                self.end_headers()
+                                self.wfile.write(b)
+                            def body(self):
+                                n = int(self.headers.get("Content-Length") or 0)
+                                return json.loads(self.rfile.read(n)) if n else None
+                            def do_GET(self):
+                                p = self.path.split("?")[0]
+                                if p == "/user":
+                                    return self.send(200, {"login": "kit-bot"}, (("github-authentication-token-expiration", "2099-01-01 00:00:00 UTC"),))
+                                if p == "/calls":
+                                    return self.send(200, S)
+                                if p.endswith("/issues"):
+                                    return self.send(200, [dict(i, number=int(n)) for n, i in S["issues"].items() if i["state"] == "open"])
+                                self.send(404, {})
+                            def do_POST(self):
+                                b = self.body()
+                                if self.path == "/reset":
+                                    S["calls"].clear()
+                                    return self.send(200, {})
+                                S["calls"].append(["POST", self.path, b])
+                                if self.path.endswith("/issues"):
+                                    S["n"] += 1
+                                    S["issues"][str(S["n"])] = {"title": b["title"], "body": b["body"], "state": "open"}
+                                    return self.send(201, {"number": S["n"]})
+                                self.send(201, {})
+                            def do_PATCH(self):
+                                b = self.body()
+                                S["calls"].append(["PATCH", self.path, b])
+                                S["issues"][self.path.rsplit("/", 1)[1]]["state"] = b.get("state", "open")
+                                self.send(200, {})
+                        http.server.ThreadingHTTPServer(("", 8080), H).serve_forever()
+                    ports: [{containerPort: 8080}]
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities: {drop: [ALL]}
+              ---
+              apiVersion: v1
+              kind: Service
+              metadata:
+                name: fake-github
+                namespace: garage
+              spec:
+                selector: {app.kubernetes.io/name: fake-github}
+                ports: [{port: 8080, targetPort: 8080}]
+              EOF
+              kubectl -n garage wait --for=condition=Ready pod/garage-alerts-s3 pod/fake-github --timeout=180s > /dev/null
+
+              s3() { kubectl -n garage exec -i garage-alerts-s3 -- rclone --retries 1 "$@"; }
+              gh() { kubectl -n garage exec fake-github -- python3 -c "import sys, urllib.request; print(urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:8080' + sys.argv[1], data=b'{}' if sys.argv[2] == 'POST' else None)).read().decode())" "$1" "$2"; }
+              ago() { date -u -d "@$(( $(date +%s) - $1 * 3600 ))" +%Y-%m-%dT%H:%M:%SZ; }
+              night() { printf '{"ran_at":"%s","result":"%s","error":"%s","stick_used_pct":%s,"missing_nights":0,"snapshots_kept":14,"added_bytes":1,"repo_bytes":2}' "$(ago "$1")" "$2" "$3" "$4" | s3 rcat :s3:backup-status/proxmox.json; }
+              drill() { printf '{"ran_at":"%s","drill_result":"%s","error":"%s","objects":1,"bytes":1}' "$(ago "$1")" "$2" "$3" | s3 rcat :s3:backup-status/drill.json; }
+              n=0
+              run_job() {
+                n=$((n + 1)); job="backup-alerts-chainsaw-$n"
+                kubectl -n garage get cronjob backup-alerts -o json | jq --arg name "$job" '{apiVersion: "batch/v1", kind: "Job",
+                  metadata: {name: $name, namespace: "garage", labels: {"kit-chainsaw": "alerts"}},
+                  spec: (.spec.jobTemplate.spec | .template.spec.containers[0].env |= (map(select(.name != "GITHUB_TOKEN"))
+                    + [{name: "GITHUB_TOKEN", value: "chainsaw-token"},
+                       {name: "GITHUB_API", value: "http://fake-github.garage.svc.cluster.local:8080"}]))}' | kubectl apply -f - > /dev/null
+                kubectl -n garage wait --for=condition=complete "job/$job" --timeout=180s > /dev/null || {
+                  kubectl -n garage logs "job/$job" || true; echo "FAIL: job $job didn't complete"; exit 1; }
+                kubectl -n garage logs "job/$job"
+              }
+              expect_opened() {   # expect_opened <title>: exactly one issue opened since the last reset, with that title
+                got="$(gh /calls GET | jq -r '[.calls[] | select(.[0] == "POST" and (.[1] | endswith("/issues")))] | map(.[2].title) | join(",")')"
+                [ "$got" = "$1" ] || { echo "FAIL: expected one issue '$1', got '$got'"; exit 1; }
+                echo "ok: opened '$1'"
+              }
+
+              # The real status objects, put back at the end (an empty file: there was none).
+              s3 cat :s3:backup-status/proxmox.json > /tmp/alerts-orig-proxmox.json 2>/dev/null || : > /tmp/alerts-orig-proxmox.json
+              s3 cat :s3:backup-status/drill.json > /tmp/alerts-orig-drill.json 2>/dev/null || : > /tmp/alerts-orig-drill.json
+
+              check() {   # check <title> <night args> <drill args>
+                gh /reset POST > /dev/null
+                night $2; drill $3
+                run_job
+                expect_opened "$1"
+                # The next good night and drill close it.
+                gh /reset POST > /dev/null
+                night 3 ok "" 40; drill 26 ok ""
+                run_job
+                closed="$(gh /calls GET | jq '[.calls[] | select(.[0] == "PATCH" and .[2].state == "closed")] | length')"
+                [ "$closed" = 1 ] || { echo "FAIL: '$1' wasn't closed by a good result"; exit 1; }
+                echo "ok: closed '$1'"
+              }
+              check "stick: no copy"      "30 ok x 40"               "26 ok x"
+              check "stick: copy failed"  "3 error restic-failed 40" "26 ok x"
+              check "stick: nearly full"  "3 ok x 85"                "26 ok x"
+              check "stick: drill failed" "3 ok x 40"                "26 mismatch differs"
+              check "stick: no drill"     "3 ok x 40"                "220 ok x"
+
+              # An unreadable status.
+              gh /reset POST > /dev/null
+              printf 'not json' | s3 rcat :s3:backup-status/proxmox.json
+              run_job
+              expect_opened "stick: can't read status"
+              echo "ok: every incident opened one issue"
+      finally:
+        - script:
+            content: |
+              set -u
+              s3() { kubectl -n garage exec -i garage-alerts-s3 -- rclone --retries 1 "$@"; }
+              for f in proxmox drill; do
+                if [ -s "/tmp/alerts-orig-$f.json" ]; then s3 rcat ":s3:backup-status/$f.json" < "/tmp/alerts-orig-$f.json"
+                else s3 deletefile ":s3:backup-status/$f.json" 2>/dev/null || true; fi
+                rm -f "/tmp/alerts-orig-$f.json"
+              done
+              kubectl -n garage delete job -l kit-chainsaw=alerts --ignore-not-found > /dev/null
+              kubectl -n garage delete pod garage-alerts-s3 fake-github --ignore-not-found > /dev/null
+              kubectl -n garage delete service fake-github --ignore-not-found > /dev/null

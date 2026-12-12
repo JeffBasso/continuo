@@ -11,3 +11,5 @@ Releases are tagged `garage-v<n>`.
 - For a cluster with no private repo, the garage-keys Job makes the Secrets when they are missing.
 - Longhorn's backup target is `s3://longhorn@garage/`.
 - Cluster tests `installed`, `buckets` and `longhorn-backup`.
+- The USB stick's alert CronJob `backup-alerts` (`src/alerts`, Flux `garage-alerts`): one issue per ongoing
+  incident from `backup-status`, closed on the next good result; gauges over OTLP or to its log; cluster test `alerts`.

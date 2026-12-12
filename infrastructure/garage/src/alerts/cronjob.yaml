@@ -1,0 +1,83 @@
+# The USB stick's alerts (spec 6.7): reads backup-status with backup-status-reader after the Proxmox host's 03:30
+# copy and Sunday 05:00 drill, keeps one issue per ongoing incident (labelled with the Secret's optional `label`) and
+# exports the gauges. Without the optional backup-alerts Secret (a throwaway, CI) it checks and reports, and files nothing.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: backup-alerts
+  namespace: garage
+spec:
+  schedule: "${GARAGE_ALERTS_SCHEDULE:=0 7 * * *}"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: backup-alerts
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: alerts
+              image: python:3.15.3-alpine3.25@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+              command: ["python3", "/script/backup_alerts.py"]
+              env:
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+                - name: S3_ENDPOINT
+                  value: http://garage-s3.garage.svc.cluster.local:3900
+                - name: S3_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: garage-keys
+                      key: backup-status-reader-id
+                - name: S3_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: garage-keys
+                      key: backup-status-reader-secret
+                - name: GITHUB_REPO
+                  value: JeffBasso/pcb-design-kit
+                - name: GITHUB_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: backup-alerts
+                      key: token
+                      optional: true
+                - name: GITHUB_LABEL
+                  valueFrom:
+                    secretKeyRef:
+                      name: backup-alerts
+                      key: label
+                      optional: true
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 128Mi
+              volumeMounts:
+                - name: script
+                  mountPath: /script
+                  readOnly: true
+          volumes:
+            - name: script
+              configMap:
+                name: backup-alerts-script

@@ -24,6 +24,113 @@ param(
 
 $script:KbBuilt = $true
 $script:KbData = @{}
+$script:KbData['cloud-init/backup-tunnel.sh'] = @'
+#!/usr/bin/env bash
+# backup-tunnel.sh: the VM's side of the USB stick backups. The bootstrap's backup tunnel step pipes it
+# to the VM over SSH and runs it under sudo:
+#   bash -s -- state <garage-s3 clusterIP> <key type> <key base64>   prints user=, keys= and sshd= lines
+#   bash -s -- apply <garage-s3 clusterIP> <key type> <key base64>   makes them so; says what changed
+# It makes the `kit-backup` user (no password, no shell, no sudo, no groups; `*` in shadow, not the locked `!` useradd
+# leaves, because an sshd without PAM refuses every key of a locked account), gives it the Proxmox host's one tunnel key,
+# restricted to a local forward to <clusterIP>:3900, and an sshd Match block that allows nothing else. The tunnel rides
+# the VM's existing port 22: nothing new opens. sshd -t checks the block before sshd reloads; a block it refuses is
+# taken out again (the old one put back), so sshd never reloads a broken config. Exit 3 with one line: refused.
+# Not `backup`: Debian and Ubuntu already have a system user by that name (home /var/backups). A kit-backup user with
+# another home is someone else's: state says user=other and apply refuses it.
+# BT_ROOT prefixes every path (the tests).
+set -u
+
+R="${BT_ROOT:-}"
+U=kit-backup
+HOME_DIR=/var/lib/kit-backup
+KEYS="$R$HOME_DIR/.ssh/authorized_keys"
+DROPIN="$R/etc/ssh/sshd_config.d/60-kit-backup.conf"
+
+refuse() { echo "backup-tunnel: $*" >&2; exit 3; }
+
+[ "$#" -eq 4 ] || refuse "usage: backup-tunnel.sh state|apply <clusterIP> <key type> <key base64>"
+cmd="$1" ip="$2" ktype="$3" kb64="$4"
+case "$cmd" in state|apply) ;; *) refuse "unknown command '$cmd'" ;; esac
+[[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || refuse "'$ip' isn't an IPv4 address"
+[ "$ktype" = ssh-ed25519 ] || refuse "the tunnel key must be ssh-ed25519, not '$ktype'"
+[[ "$kb64" =~ ^[A-Za-z0-9+/]+=*$ ]] || refuse "the tunnel key isn't base64"
+
+want_keys() { printf 'restrict,port-forwarding,permitopen="%s:3900" %s %s kit-usb-backup\n' "$ip" "$ktype" "$kb64"; }
+want_dropin() {
+  cat <<EOF
+# The USB stick backups' tunnel: the Proxmox host's kit-backup user may only forward to Garage's
+# S3 endpoint. Written by the bootstrap's backup tunnel step; it rewrites this file on every run.
+Match User $U
+    AllowTcpForwarding local
+    PermitOpen $ip:3900
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitTTY no
+    ForceCommand /bin/false
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+Match all
+EOF
+}
+# same <file> <function>: 0 the file holds exactly what the function prints, 1 missing, 2 something else
+same() {
+  [ -f "$1" ] || return 1
+  [ "$(cat "$1")" = "$("$2")" ] && return 0
+  return 2
+}
+word() { case "$1" in 0) echo ok ;; 1) echo missing ;; *) echo other ;; esac; }
+# locked: 0 when kit-backup's shadow entry starts with ! (useradd's default), which an sshd without PAM refuses keys for
+locked() { case "$(getent shadow "$U" 2>/dev/null | cut -d: -f2)" in '!'*) return 0 ;; *) return 1 ;; esac; }
+# user_home: kit-backup's home from passwd; empty when there is no such user
+user_home() { getent passwd "$U" 2>/dev/null | cut -d: -f6; }
+
+if [ "$cmd" = state ]; then
+  h="$(user_home)"
+  if [ -z "$h" ]; then echo user=no; elif [ "$h" != "$HOME_DIR" ]; then echo user=other; elif locked; then echo user=locked; else echo user=yes; fi
+  same "$KEYS" want_keys; echo "keys=$(word $?)"
+  same "$DROPIN" want_dropin; echo "sshd=$(word $?)"
+  exit 0
+fi
+
+changed=0
+umask 077
+h="$(user_home)"
+if [ -z "$h" ]; then
+  useradd --system --shell /usr/sbin/nologin --no-create-home --home-dir "$HOME_DIR" "$U" ||
+    refuse "useradd $U failed"
+  echo "made the $U user"; changed=1
+elif [ "$h" != "$HOME_DIR" ]; then
+  refuse "a user $U already exists with home $h, not $HOME_DIR: it isn't the kit's, so nothing was changed"
+fi
+if locked; then
+  usermod -p '*' "$U" || refuse "usermod -p '*' $U failed"
+  echo "unlocked the $U user (no password; keys only)"; changed=1
+fi
+if ! same "$KEYS" want_keys; then
+  mkdir -p "${KEYS%/*}" && chmod 755 "$R$HOME_DIR" && chmod 700 "${KEYS%/*}" || refuse "couldn't make ${KEYS%/*}"
+  want_keys > "$KEYS.new" && chmod 600 "$KEYS.new" && mv "$KEYS.new" "$KEYS" || refuse "couldn't write $KEYS"
+  chown -R "$U:$U" "${KEYS%/*}" || refuse "couldn't give ${KEYS%/*} to $U"
+  echo "set the $U user's tunnel key"; changed=1
+fi
+if ! same "$DROPIN" want_dropin; then
+  old=""
+  [ -f "$DROPIN" ] && old="$(cat "$DROPIN")"
+  umask 022
+  want_dropin > "$DROPIN.new" && chmod 644 "$DROPIN.new" && mv "$DROPIN.new" "$DROPIN" || refuse "couldn't write $DROPIN"
+  if ! err="$(sshd -t 2>&1)"; then
+    if [ -n "$old" ]; then printf '%s\n' "$old" > "$DROPIN"; else rm -f "$DROPIN"; fi
+    refuse "sshd -t refused the backup block, so it was taken out again: $(printf '%s' "$err" | head -n 1)"
+  fi
+  if systemctl is-active --quiet ssh; then
+    systemctl reload ssh || refuse "systemctl reload ssh failed"
+  fi
+  echo "wrote $DROPIN (sshd -t passed)"; changed=1
+fi
+[ "$changed" = 1 ] || echo "backup tunnel: no change"
+exit 0
+'@
 $script:KbData['cloud-init/bootstrap.sh.tmpl'] = @'
 #!/bin/bash
 # kit-bootstrap's in-VM step, run once by cloud-init's runcmd.
@@ -2737,9 +2844,9 @@ function Uninstall-KbPxHostChanges([hashtable]$Config) {
     return 0
 }
 
-# The cluster steps (Longhorn's disk among them, after K3s Ready), Cilium, Longhorn's node, Flux (the last cluster steps), then the MCP phase on this
-# slot's kubeconfig.
-$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbCiliumSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbLonghornSteps -Config $Config -Target proxmox -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
+# The cluster steps (Longhorn's disk among them, after K3s Ready), Cilium, Longhorn's node, Flux, the USB stick backups'
+# tunnel (the last cluster steps; kept VMs only), then the MCP phase on this slot's kubeconfig.
+$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbCiliumSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbLonghornSteps -Config $Config -Target proxmox -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbBackupTunnelSteps -Config $Config; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
 $script:KbRemovers['proxmox'] = { param($Config) Remove-KbPxRun $Config }
 $script:KbUninstallers['proxmox'] = { param($Config) Uninstall-KbPxHostChanges $Config }
 
@@ -3757,6 +3864,174 @@ function Get-KbLonghornSteps([hashtable]$Config, [string]$Target, [ValidateSet('
         'node' { return $node }
         default { return @($disk + $node) }
     }
+}
+
+# ---- src/39-BackupTunnel.ps1 ----
+# The USB stick backups' tunnel: Proxmox only, kept VMs only, after Flux, on every paste. The Proxmox
+# host's usb-backup step (host/proxmox/claude-proxmox-setup.sh) makes /etc/kit-backup with the tunnel's SSH key; this
+# step then
+#   1. puts the kit-backup user on the VM: cloud-init/backup-tunnel.sh over the bootstrap's SSH, under sudo, with the
+#      host's public key and garage-s3's fixed clusterIP (forward to that one port, nothing else, no shell);
+#   2. tells the host where the VM is: /etc/kit-backup/vm, its VMID, address and the SSH host key the bootstrap pinned;
+#   3. copies the host's alert token (/etc/kit-backup/github-token, pasted there by hand) into Secret
+#      garage/backup-alerts, for the cluster's stick alerts.
+# Before the host step has run, every step is skipped with the reason and the paste still passes. Secrets travel only
+# on stdin and are registered, so no line shows them. The host's Garage keys are pasted by hand until they come from SOPS.
+
+$script:KbBackupClusterIp = '10.43.0.39'
+
+function Set-KbBackupConfig([hashtable]$Config) { $script:KbBackup = @{ Config = $Config } }
+
+# ---- Seams the tests stand in for.
+# A file under /etc/kit-backup on the host, or $null when it isn't there.
+function Get-KbBackupHostFile([string]$Name) {
+    if ($Name -notmatch '^[a-z0-9_.-]+$') { throw "bad host file name $Name" }
+    $f = "/etc/kit-backup/$Name"
+    $r = Invoke-KbPx -AllowFail -Command "if [ -f $f ]; then cat $f; else echo kit-backup-missing >&2; exit 3; fi"
+    if ($r.Exit -eq 3 -and [string]$r.Err -match 'kit-backup-missing') { return $null }
+    if ($r.Exit -ne 0) { throw "reading $f on $($script:KbPxConfig.ProxmoxHost) failed (exit $($r.Exit)): $(Hide-KbSecret ([string]$r.Err).Trim())" }
+    return [string]$r.Out
+}
+
+function Invoke-KbBackupTunnelNode([string]$Command, [string[]]$Arguments = @()) {
+    $body = (Get-KbDataText 'cloud-init/backup-tunnel.sh') -replace "`r`n", "`n"
+    $line = ((@('sudo', 'bash', '-s', '--', $Command) + @($Arguments)) | Where-Object { $_ }) -join ' '
+    return (Invoke-KbSsh -HostName (Get-KbPxRecord).Address -Command $line -InputText $body -Options @("HostKeyAlias=$((Get-KbPxFiles).Alias)") -TimeoutSec 300)
+}
+
+function Invoke-KbBackupKubectl([string[]]$ArgumentList, [string]$InputText) {
+    return (Invoke-KbProcess -FilePath (Get-KbKubectlPath) -ArgumentList (@('--kubeconfig', (Get-KbPxFiles).Kubeconfig) + @($ArgumentList)) -InputText $InputText -TimeoutSec 120)
+}
+
+# ---- The tunnel key, from the host: @{ Type; Key } or $null.
+function Get-KbBackupTunnelKey {
+    $t = Get-KbBackupHostFile 'tunnel_ed25519.pub'
+    if (-not $t) { return $null }
+    $p = @($t.Trim() -split '\s+')
+    if ($p.Count -lt 2 -or $p[0] -ne 'ssh-ed25519' -or $p[1] -notmatch '^[A-Za-z0-9+/]+=*$') {
+        throw "/etc/kit-backup/tunnel_ed25519.pub on $($script:KbPxConfig.ProxmoxHost) isn't an ssh-ed25519 public key"
+    }
+    return @{ Type = $p[0]; Key = $p[1] }
+}
+
+function New-KbBackupNotYet {
+    return @{ State = 'skipped'; Reason = "no USB stick backups on $($script:KbPxConfig.ProxmoxHost) yet: run the host script's usb-backup step first" }
+}
+
+# ---- Step 1: the kit-backup user on the VM.
+function Get-KbBackupTunnelArgs([hashtable]$Key) { return @($script:KbBackupClusterIp, $Key.Type, $Key.Key) }
+
+function Test-KbBackupTunnelUser {
+    $k = Get-KbBackupTunnelKey
+    if (-not $k) { return (New-KbBackupNotYet) }
+    $r = Invoke-KbBackupTunnelNode -Command 'state' -Arguments (Get-KbBackupTunnelArgs $k)
+    if ($r.Exit -ne 0) { return (New-KbUnknown "reading the VM's kit-backup user failed (exit $($r.Exit)): $(([string]$r.Err).Trim())") }
+    $s = @{}
+    foreach ($l in (([string]$r.Out) -split "`r?`n")) { if ($l -match '^([a-z]+)=(.*)$') { $s[$Matches[1]] = $Matches[2] } }
+    if ($s.user -eq 'yes' -and $s.keys -eq 'ok' -and $s.sshd -eq 'ok') { return 'done' }
+    return 'todo'
+}
+
+function Set-KbBackupTunnelUser {
+    $k = Get-KbBackupTunnelKey
+    $r = Invoke-KbBackupTunnelNode -Command 'apply' -Arguments (Get-KbBackupTunnelArgs $k)
+    if ($r.Exit -ne 0) {
+        $why = ([string]$r.Err).Trim()
+        if (-not $why) { $why = "the VM's backup-tunnel.sh apply failed (exit $($r.Exit))" }
+        throw $why
+    }
+    foreach ($l in (([string]$r.Out) -split "`r?`n")) { if ($l.Trim()) { Write-KbLine info $l.Trim() } }
+}
+
+# ---- Step 2: /etc/kit-backup/vm on the host.
+function Get-KbBackupVmText {
+    $rec = Get-KbPxRecord
+    $alias = (Get-KbPxFiles).Alias
+    $line = @(Get-KbKnownHostLines | Where-Object { ($_ -split '\s+')[0] -eq $alias })
+    if (-not $line.Count) { throw "the VM's host key isn't in the bootstrap's known_hosts ($alias)" }
+    $p = @($line[0] -split '\s+')
+    return "vmid=$([int]$rec.VmId)`naddress=$([string]$rec.Address)`nhostkey=$($p[1]) $($p[2])`n"
+}
+
+function Write-KbBackupHostFile([string]$Name, [string]$Text) {
+    $null = Invoke-KbPx -Command "umask 077 && cat > /etc/kit-backup/$Name.new && mv /etc/kit-backup/$Name.new /etc/kit-backup/$Name" -InputText $Text
+}
+
+function Test-KbBackupVmFile {
+    if (-not (Get-KbBackupTunnelKey)) { return (New-KbBackupNotYet) }
+    $have = Get-KbBackupHostFile 'vm'
+    if ($have -and (($have -replace "`r`n", "`n") -eq (Get-KbBackupVmText))) { return 'done' }
+    return 'todo'
+}
+
+# ---- Step 3: the alert token, host to cluster.
+function Get-KbBackupHostToken {
+    $t = Get-KbBackupHostFile 'github-token'
+    if (-not $t -or -not $t.Trim()) { return $null }
+    $t = $t.Trim()
+    Register-KbSecret $t
+    return $t
+}
+
+# The label the alert issues get: alert_label= in the host's /etc/kit-backup/config (none: the issues get no label).
+function Get-KbBackupHostLabel {
+    $c = Get-KbBackupHostFile 'config'
+    if (-not $c) { return '' }
+    $l = ''
+    foreach ($line in ($c -split "`r?`n")) { if ($line -match '^alert_label=(.*)$') { $l = $Matches[1].Trim() } }
+    if ($l -notmatch '^[A-Za-z0-9 _.-]{0,50}$') { throw "alert_label in the host's /etc/kit-backup/config isn't a plain label: $l" }
+    return $l
+}
+
+function Test-KbBackupToken {
+    if (-not (Get-KbBackupTunnelKey)) { return (New-KbBackupNotYet) }
+    $t = Get-KbBackupHostToken
+    if (-not $t) { return @{ State = 'skipped'; Reason = "no alert token on $($script:KbPxConfig.ProxmoxHost) yet: the host script's usb-backup step asks for it" } }
+    $ns = Invoke-KbBackupKubectl -ArgumentList @('get', 'namespace', 'garage', '-o', 'name', '--request-timeout=20s')
+    if ($ns.Exit -ne 0) {
+        if ([string]$ns.Err -match 'NotFound|not found') { return @{ State = 'skipped'; Reason = 'Flux hasn''t made the garage namespace yet; the next paste copies the alert token' } }
+        return (New-KbUnknown "kubectl get namespace garage: $(Hide-KbSecret ([string]$ns.Err).Trim())")
+    }
+    $r = Invoke-KbBackupKubectl -ArgumentList @('get', 'secret', 'backup-alerts', '-n', 'garage', '-o', 'jsonpath={.data.token} {.data.label}', '--request-timeout=20s')
+    if ($r.Exit -ne 0) {
+        if ([string]$r.Err -match 'NotFound|not found') { return 'todo' }
+        return (New-KbUnknown "kubectl get secret backup-alerts: $(Hide-KbSecret ([string]$r.Err).Trim())")
+    }
+    $parts = @(([string]$r.Out).Trim() -split ' ') + @('', '')
+    $have = @(foreach ($p in $parts[0..1]) { try { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) } catch { '' } })
+    if ($have[0] -eq $t -and $have[1] -eq (Get-KbBackupHostLabel)) { return 'done' }
+    return 'todo'
+}
+
+function Set-KbBackupToken {
+    $t = Get-KbBackupHostToken
+    if ($t -match '["\\\r\n]') { throw 'the alert token on the host holds a quote, a backslash or a newline' }
+    $yaml = @(
+        'apiVersion: v1'
+        'kind: Secret'
+        'metadata:'
+        '  name: backup-alerts'
+        '  namespace: garage'
+        '  labels:'
+        '    app.kubernetes.io/managed-by: kit-bootstrap'
+        'type: Opaque'
+        'stringData:'
+        "  token: `"$t`""
+        "  label: `"$(Get-KbBackupHostLabel)`""
+    ) -join "`n"
+    $r = Invoke-KbBackupKubectl -ArgumentList @('apply', '-f', '-') -InputText ($yaml + "`n")
+    if ($r.Exit -ne 0) { throw "kubectl apply of Secret garage/backup-alerts failed: $(Hide-KbSecret ([string]$r.Err).Trim())" }
+    Write-KbLine info 'copied the alert token into Secret garage/backup-alerts'
+}
+
+function Get-KbBackupTunnelSteps([hashtable]$Config) {
+    Set-KbBackupConfig $Config
+    if ($Config.Throwaway) { return @() }
+    return @(
+        (New-KbStep -Name 'Backup tunnel user' -Phase cluster -Check { Test-KbBackupTunnelUser } -Do { Set-KbBackupTunnelUser })
+        (New-KbStep -Name 'Backup VM on the host' -Phase cluster -Check { Test-KbBackupVmFile } -Do { Write-KbBackupHostFile 'vm' (Get-KbBackupVmText) })
+        (New-KbStep -Name 'Backup alert token' -Phase cluster -Check { Test-KbBackupToken } -Do { Set-KbBackupToken })
+    )
 }
 
 # ---- src/40-Flux.ps1 ----
