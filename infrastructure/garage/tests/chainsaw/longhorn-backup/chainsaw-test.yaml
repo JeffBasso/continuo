@@ -1,0 +1,122 @@
+# Longhorn backs up to Garage (spec 5.4): its default BackupTarget is s3://longhorn@garage/ with longhorn-garage and
+# reports available, and a real backup of a new 1 GiB volume (a VolumeSnapshot of a test-only class with type bak)
+# completes. The backup job runs on group default. Values: LONGHORN_BACKUP_GROUP.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: longhorn-backup
+spec:
+  description: Longhorn's backup target is Garage's longhorn bucket, it is available, and a volume backs up to it.
+  timeouts:
+    exec: 12m
+    cleanup: 3m
+  steps:
+    - name: the backup target is Garage, and available
+      try:
+        - script:
+            env:
+              - name: GROUP
+                value: ($values.LONGHORN_BACKUP_GROUP)
+            content: |
+              set -eu
+              [ "$GROUP" = default ] || { echo "LONGHORN_BACKUP_GROUP is '$GROUP', want default"; exit 1; }
+              got="$(kubectl -n longhorn-system get backuptarget default -o jsonpath='{.spec.backupTargetURL} {.spec.credentialSecret}')"
+              [ "$got" = "s3://longhorn@garage/ longhorn-garage" ] || { echo "the backup target is '$got'"; exit 1; }
+              # Ask for a sync now rather than wait for the next poll.
+              kubectl -n longhorn-system patch backuptarget default --type merge \
+                -p "{\"spec\":{\"syncRequestedAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}}" > /dev/null
+              for _ in $(seq 1 90); do
+                [ "$(kubectl -n longhorn-system get backuptarget default -o jsonpath='{.status.available}')" = true ] && {
+                  echo "backup target s3://longhorn@garage/: available"; exit 0; }
+                sleep 2
+              done
+              echo "the backup target isn't available:"
+              kubectl -n longhorn-system get backuptarget default -o json | jq '.status'
+              exit 1
+    - name: a volume backs up to it
+      try:
+        - script:
+            content: |
+              set -eu
+              ns="$NAMESPACE"
+              kubectl apply -f - > /dev/null <<EOF
+              apiVersion: snapshot.storage.k8s.io/v1
+              kind: VolumeSnapshotClass
+              metadata:
+                name: garage-chainsaw-backup
+              driver: driver.longhorn.io
+              deletionPolicy: Delete
+              parameters:
+                type: bak
+              EOF
+              kubectl -n "$ns" apply -f - > /dev/null <<EOF
+              apiVersion: v1
+              kind: PersistentVolumeClaim
+              metadata:
+                name: data
+              spec:
+                accessModes: [ReadWriteOnce]
+                storageClassName: longhorn
+                resources: {requests: {storage: 1Gi}}
+              ---
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: writer
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  fsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: c
+                    image: docker.io/library/busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+                    command: ["sh", "-c", "head -c 1048576 /dev/urandom > /data/f && sync"]
+                    resources:
+                      requests: {cpu: 10m, memory: 8Mi}
+                      limits: {memory: 32Mi}
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+                    volumeMounts:
+                      - {name: data, mountPath: /data}
+                volumes:
+                  - name: data
+                    persistentVolumeClaim: {claimName: data}
+              EOF
+              kubectl -n "$ns" wait --for=jsonpath='{.status.phase}'=Succeeded pod/writer --timeout=300s
+              kubectl -n "$ns" apply -f - > /dev/null <<EOF
+              apiVersion: snapshot.storage.k8s.io/v1
+              kind: VolumeSnapshot
+              metadata:
+                name: backup
+              spec:
+                volumeSnapshotClassName: garage-chainsaw-backup
+                source: {persistentVolumeClaimName: data}
+              EOF
+              ready=""
+              for _ in $(seq 1 180); do
+                ready="$(kubectl -n "$ns" get volumesnapshot backup -o jsonpath='{.status.readyToUse}')"
+                [ "$ready" = true ] && break
+                sleep 2
+              done
+              if [ "$ready" != true ]; then
+                echo "the backup isn't readyToUse"
+                kubectl -n "$ns" describe volumesnapshot backup | tail -n 20
+                kubectl -n longhorn-system get backups.longhorn.io -o wide || true
+                exit 1
+              fi
+              vol="$(kubectl -n "$ns" get pvc data -o jsonpath='{.spec.volumeName}')"
+              kubectl -n longhorn-system get backups.longhorn.io -l backup-volume="$vol" \
+                -o jsonpath='{range .items[*]}{.metadata.name} {.status.state} {.status.url}{"\n"}{end}'
+              echo "a backup of $vol is in Garage's longhorn bucket"
+      cleanup:
+        - script:
+            content: kubectl delete volumesnapshotclass garage-chainsaw-backup --ignore-not-found > /dev/null

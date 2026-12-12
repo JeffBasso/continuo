@@ -1,0 +1,151 @@
+# The buckets and the grants of spec 5.3, through garage-s3 with rclone (pinned, in a restricted pod in garage):
+# the chainsaw key puts, gets back the same bytes and deletes an object; it can't put to postgres; backup-reader can
+# list postgres but not put to it; drill-reader can't put to drill-restore. Then a second run of the setup Job
+# changes nothing. Garage's memory is printed idle and after a 256 MiB upload, for its request and limit.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: buckets
+spec:
+  description: Each key can do what the spec's table grants it and nothing else; the setup is idempotent.
+  timeouts:
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: memory, idle
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n garage top pod -l app.kubernetes.io/name=garage --containers || echo "no metrics yet"
+    - name: what each key can do
+      try:
+        - script:
+            content: |
+              set -eu
+              pod=garage-chainsaw-s3
+              kubectl -n garage delete pod "$pod" --ignore-not-found --wait=true > /dev/null
+              # The pod reads each key as <KEY>_ID and <KEY>_SECRET: a copy of garage-keys under those names.
+              kubectl -n garage get secret garage-keys -o json | jq '{apiVersion: "v1", kind: "Secret", type: "Opaque",
+                metadata: {name: "garage-keys-env", namespace: "garage"},
+                data: (.data | with_entries(.key |= (ascii_upcase | gsub("-"; "_"))))}' | kubectl apply -f - > /dev/null
+              kubectl -n garage apply -f - > /dev/null <<'EOF'
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: garage-chainsaw-s3
+                namespace: garage
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 65534
+                  runAsGroup: 65534
+                  seccompProfile:
+                    type: RuntimeDefault
+                containers:
+                  - name: s3
+                    image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+                    command: ["/bin/sh", "-c"]
+                    args:
+                      - |
+                        set -eu
+                        g() {   # g <key> <rclone args>: rclone as that key, against garage-s3
+                          k="$(echo "$1" | tr 'a-z-' 'A-Z_')"; shift
+                          # No double dollar here: Kubernetes turns it into one in a pod's args.
+                          eval "id=\"\${${k}_ID}\" secret=\"\${${k}_SECRET}\""
+                          rclone --config /dev/null --retries 1 --low-level-retries 1 --s3-no-check-bucket \
+                            --s3-provider Other --s3-endpoint http://garage-s3.garage.svc.cluster.local:3900 \
+                            --s3-region garage --s3-force-path-style --s3-access-key-id "$id" \
+                            --s3-secret-access-key "$secret" "$@"
+                        }
+                        refused() {   # refused <what> <key> <rclone args>: the call must fail
+                          what="$1"; shift
+                          if g "$@" > /tmp/out 2>&1; then echo "FAIL: $what was allowed"; exit 1; fi
+                          echo "ok: $what is refused"
+                        }
+                        # Give Garage's S3 side up to 2 minutes to answer the chainsaw key.
+                        n=0
+                        until g chainsaw lsf :s3:chainsaw > /tmp/out 2>&1; do
+                          n=$((n + 1))
+                          [ "$n" -lt 60 ] || { echo "FAIL: the chainsaw key can't list its bucket:"; cat /tmp/out; exit 1; }
+                          sleep 2
+                        done
+                        echo "ok: the chainsaw key answers (after $n retries)"
+                        head -c 1048576 /dev/urandom > /tmp/obj
+                        g chainsaw copyto /tmp/obj :s3:chainsaw/probe
+                        g chainsaw cat :s3:chainsaw/probe > /tmp/back
+                        cmp /tmp/obj /tmp/back
+                        g chainsaw deletefile :s3:chainsaw/probe
+                        [ -z "$(g chainsaw lsf :s3:chainsaw)" ] || { echo "FAIL: chainsaw/probe is still there"; exit 1; }
+                        echo "ok: chainsaw put, got back the same 1 MiB, deleted"
+                        refused "chainsaw putting to postgres" chainsaw copyto /tmp/obj :s3:postgres/probe
+                        g backup-reader lsf :s3:postgres > /dev/null
+                        echo "ok: backup-reader lists postgres"
+                        refused "backup-reader putting to postgres" backup-reader copyto /tmp/obj :s3:postgres/probe
+                        refused "drill-reader putting to drill-restore" drill-reader copyto /tmp/obj :s3:drill-restore/probe
+                        head -c 268435456 /dev/urandom > /tmp/big
+                        g chainsaw copyto /tmp/big :s3:chainsaw/load
+                        g chainsaw deletefile :s3:chainsaw/load
+                        echo "ok: 256 MiB through chainsaw and back out"
+                    env:
+                      - {name: HOME, value: /tmp}
+                    envFrom:
+                      - secretRef: {name: garage-keys-env}
+                    resources:
+                      requests: {cpu: 50m, memory: 64Mi}
+                      limits: {memory: 256Mi}
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities:
+                        drop: ["ALL"]
+                    volumeMounts:
+                      - {name: tmp, mountPath: /tmp}
+                volumes:
+                  - name: tmp
+                    emptyDir: {sizeLimit: 600Mi}
+              EOF
+              phase=""
+              for _ in $(seq 1 240); do
+                phase="$(kubectl -n garage get pod "$pod" -o jsonpath='{.status.phase}')"
+                [ "$phase" = Succeeded ] || [ "$phase" = Failed ] && break
+                sleep 2
+              done
+              kubectl -n garage logs "$pod" || true
+              [ "$phase" = Succeeded ] || { echo "the S3 pod is '$phase', want Succeeded"; kubectl -n garage describe pod "$pod" | tail -n 20; exit 1; }
+      cleanup:
+        - script:
+            content: kubectl -n garage delete pod/garage-chainsaw-s3 secret/garage-keys-env --ignore-not-found > /dev/null
+      catch:
+        - script:
+            content: kubectl -n garage get events --sort-by=.lastTimestamp | tail -n 20
+        - script:
+            content: |
+              echo "--- the setup Job's log"; kubectl -n garage logs job/garage-setup --tail=60 || true
+              echo "--- Garage's log"; kubectl -n garage logs statefulset/garage -c garage --tail=60 || true
+    - name: a second setup run changes nothing
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n garage delete job garage-setup-rerun --ignore-not-found --wait=true > /dev/null
+              kubectl -n garage get job garage-setup -o json | jq '
+                .metadata = {name: "garage-setup-rerun", namespace: "garage"}
+                | del(.status, .spec.selector, .spec.template.metadata.labels, .spec.ttlSecondsAfterFinished)' \
+                | kubectl create -f - > /dev/null
+              kubectl -n garage wait --for=condition=complete job/garage-setup-rerun --timeout=300s
+              last="$(kubectl -n garage logs job/garage-setup-rerun | tail -n 1)"
+              kubectl -n garage logs job/garage-setup-rerun
+              [ "$last" = "garage-setup: 0 changes, 0 drift" ] || { echo "the second run ended '$last'"; exit 1; }
+      cleanup:
+        - script:
+            content: kubectl -n garage delete job garage-setup-rerun --ignore-not-found > /dev/null
+    - name: memory, after the load
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n garage top pod -l app.kubernetes.io/name=garage --containers || echo "no metrics yet"

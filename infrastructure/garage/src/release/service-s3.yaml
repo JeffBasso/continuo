@@ -1,0 +1,20 @@
+# Garage's S3 API, the one endpoint everything uses, on a fixed clusterIP (GARAGE_S3_CLUSTER_IP): the Proxmox host's
+# SSH tunnel forwards to exactly this address, so it must never change. 10.43.0.39 is in the first 256
+# addresses of K3s's 10.43.0.0/16, the band Kubernetes leaves for fixed addresses. ClusterIP only: never a NodePort,
+# hostPort or LoadBalancer, which would reach the LAN.
+apiVersion: v1
+kind: Service
+metadata:
+  name: garage-s3
+  namespace: garage
+spec:
+  type: ClusterIP
+  clusterIP: "${GARAGE_S3_CLUSTER_IP:=10.43.0.39}"
+  ports:
+    - name: s3-api
+      port: 3900
+      targetPort: 3900
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: garage
+    app.kubernetes.io/instance: garage

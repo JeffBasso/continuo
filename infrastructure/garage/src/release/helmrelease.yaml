@@ -1,0 +1,154 @@
+# Garage v2.6.0 (chart 0.10.7) for one node: one StatefulSet pod, replication_factor 1, metadata and data on Longhorn.
+# The image and the chart's init image by digest. Values (postBuild.substitute), each with its default here:
+#   GARAGE_VOLUME_SIZE                        the data volume (the metadata one is 1 Gi)
+#   GARAGE_MEMORY_REQUEST, GARAGE_MEMORY_LIMIT  measured on the Chainsaw run (docs/features/garage.md)
+# The secrets come from Secret garage-secrets (rpcSecret, adminToken, metricsToken): SOPS in a private repo, or the
+# garage-keys Job on a cluster with none.
+# The post-renderer keeps Garage's volumes out of every Longhorn recurring job (no snapshots, no backups: Garage is the
+# backup store), drops the chart's own S3 Service (garage-s3 is the one S3 endpoint) and tells a scraper where the
+# metrics are.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: garage
+  namespace: garage
+spec:
+  interval: 1h
+  timeout: 10m
+  chart:
+    spec:
+      chart: ./script/helm/garage
+      reconcileStrategy: Revision
+      sourceRef:
+        kind: GitRepository
+        name: garage-chart
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    garage:
+      replicationFactor: "1"
+      existingRpcSecret: garage-secrets
+      noClusterRole: true
+      # Our own garage.toml: no [kubernetes_discovery] (one node needs none, and Garage would make a CRD), no web
+      # endpoint. The init container puts rpc_secret in; the tokens come from the environment below.
+      garageTomlString: |
+        metadata_dir = "/mnt/meta"
+        data_dir = "/mnt/data"
+        db_engine = "lmdb"
+        metadata_auto_snapshot_interval = "6h"
+        block_size = "1M"
+        replication_factor = 1
+        consistency_mode = "consistent"
+        compression_level = 1
+        rpc_bind_addr = "[::]:3901"
+        rpc_secret = "__RPC_SECRET_REPLACE__"
+
+        [s3_api]
+        s3_region = "garage"
+        api_bind_addr = "[::]:3900"
+        root_domain = ".s3.garage.internal"
+
+        [admin]
+        api_bind_addr = "[::]:3903"
+    deployment:
+      kind: StatefulSet
+      replicaCount: 1
+    persistence:
+      enabled: true
+      meta:
+        storageClass: longhorn
+        size: 1Gi
+      data:
+        storageClass: longhorn
+        size: "${GARAGE_VOLUME_SIZE:=80Gi}"
+    image:
+      repository: dxflrs/amd64_garage
+      tag: v2.6.0@sha256:353a3f29291482faa51ef34de76508e0df448d37842eeeef5f0b69a5f9274eb3
+    initImage:
+      repository: busybox
+      tag: 1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+    environment:
+      - name: GARAGE_ADMIN_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: garage-secrets
+            key: adminToken
+      - name: GARAGE_METRICS_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: garage-secrets
+            key: metricsToken
+    podSecurityContext:
+      runAsUser: 1000
+      runAsGroup: 1000
+      fsGroup: 1000
+      fsGroupChangePolicy: OnRootMismatch
+      runAsNonRoot: true
+      seccompProfile:
+        type: RuntimeDefault
+    securityContext:
+      allowPrivilegeEscalation: false
+      capabilities:
+        drop:
+          - ALL
+      readOnlyRootFilesystem: true
+    resources:
+      requests:
+        cpu: 50m
+        memory: "${GARAGE_MEMORY_REQUEST:=128Mi}"
+      limits:
+        memory: "${GARAGE_MEMORY_LIMIT:=512Mi}"
+    # TCP only: /health answers 503 until the setup Job assigns the layout, and the Job waits for the pod.
+    livenessProbe:
+      tcpSocket:
+        port: 3903
+      initialDelaySeconds: 10
+      periodSeconds: 30
+    readinessProbe:
+      tcpSocket:
+        port: 3900
+      periodSeconds: 10
+    service:
+      type: ClusterIP
+      admin:
+        enabled: true
+    monitoring:
+      metrics:
+        enabled: true
+  postRenderers:
+    - kustomize:
+        patches:
+          - target:
+              kind: StatefulSet
+              name: garage
+            patch: |
+              - op: add
+                path: /spec/volumeClaimTemplates/0/metadata/labels
+                value:
+                  recurring-job.longhorn.io/source: enabled
+                  recurring-job-group.longhorn.io/garage: enabled
+              - op: add
+                path: /spec/volumeClaimTemplates/1/metadata/labels
+                value:
+                  recurring-job.longhorn.io/source: enabled
+                  recurring-job-group.longhorn.io/garage: enabled
+          - patch: |
+              $patch: delete
+              apiVersion: v1
+              kind: Service
+              metadata:
+                name: garage
+          - target:
+              kind: Service
+              name: garage-metrics
+            patch: |
+              - op: add
+                path: /metadata/annotations/prometheus.io~1port
+                value: "3903"
+              - op: add
+                path: /metadata/annotations/prometheus.io~1path
+                value: /metrics

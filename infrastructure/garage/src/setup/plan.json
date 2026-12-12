@@ -1,0 +1,13 @@
+{
+  "buckets": ["postgres", "longhorn", "chainsaw", "backup-status", "drill-restore"],
+  "keys": {
+    "postgres-writer": {"postgres": "rw"},
+    "longhorn-writer": {"longhorn": "rw"},
+    "chainsaw": {"chainsaw": "rw"},
+    "backup-reader": {"postgres": "r", "longhorn": "r"},
+    "backup-status-writer": {"backup-status": "rw"},
+    "drill-writer": {"drill-restore": "rw"},
+    "backup-status-reader": {"backup-status": "r"},
+    "drill-reader": {"drill-restore": "r"}
+  }
+}

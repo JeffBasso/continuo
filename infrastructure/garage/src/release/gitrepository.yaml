@@ -1,0 +1,15 @@
+# Garage publishes no Helm repository: its chart is script/helm/garage in its own Git repository. Pinned by commit,
+# the one tag v2.6.0 points to (tests/vendor.sh checks it); only the chart's folder is fetched.
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: GitRepository
+metadata:
+  name: garage-chart
+  namespace: garage
+spec:
+  interval: 24h
+  url: https://git.deuxfleurs.fr/Deuxfleurs/garage.git
+  ref:
+    commit: 9a4a1a2bdb0641f859f4458ff1e19f00a378e25c
+  ignore: |
+    /*
+    !/script/helm/garage/

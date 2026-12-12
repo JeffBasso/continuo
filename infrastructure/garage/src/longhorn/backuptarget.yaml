@@ -1,0 +1,15 @@
+# Longhorn's backups go to Garage's longhorn bucket (spec 5.4): the default BackupTarget, which Longhorn makes empty,
+# points at s3://longhorn@garage/ (bucket longhorn, region garage) with Secret longhorn-garage in longhorn-system
+# (longhorn-writer's key and the garage-s3 endpoint). Flux takes over these fields; never pruned, since Longhorn owns
+# the object.
+apiVersion: longhorn.io/v1beta2
+kind: BackupTarget
+metadata:
+  name: default
+  namespace: longhorn-system
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  backupTargetURL: s3://longhorn@garage/
+  credentialSecret: longhorn-garage
+  pollInterval: 5m0s

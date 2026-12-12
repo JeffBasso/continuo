@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Only for a cluster with no private repo (the standalone entry, CI, a throwaway): makes Garage's Secrets in the
+# cluster, each only if it is missing. A private repo leaves this out and brings the same Secrets with SOPS.
+resources:
+  - rbac.yaml
+  - job.yaml
+configMapGenerator:
+  - name: garage-keys-script
+    namespace: garage
+    files:
+      - garage_keys.py
+    options:
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled

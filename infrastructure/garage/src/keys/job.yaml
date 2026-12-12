@@ -1,0 +1,48 @@
+# Makes garage-secrets, garage-keys and longhorn-garage when they are missing (garage_keys.py --apply).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: garage-keys
+  namespace: garage
+spec:
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: garage-keys
+    spec:
+      restartPolicy: Never
+      serviceAccountName: garage-keys
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: keys
+          image: python:3.15.3-alpine3.25@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+          command: ["python3", "/script/garage_keys.py", "--apply"]
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: script
+              mountPath: /script
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: garage-keys-script

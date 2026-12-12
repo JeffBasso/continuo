@@ -1,0 +1,83 @@
+# Runs garage_setup.py against Garage's admin API. Idempotent: a rerun changes nothing and says so. It reruns when its
+# script, plan or values change, and an hour after it finished (ttlSecondsAfterFinished deletes it; Flux recreates
+# it). Values (postBuild.substitute), each with its default here: GARAGE_CAPACITY (the layout's capacity) and one
+# quota per bucket, GARAGE_QUOTA_<BUCKET>.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: garage-setup
+  namespace: garage
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: garage-setup
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: setup
+          image: python:3.15.3-alpine3.25@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+          command: ["python3", "/setup/garage_setup.py"]
+          env:
+            - name: PYTHONDONTWRITEBYTECODE
+              value: "1"
+            - name: GARAGE_ADMIN_URL
+              value: http://garage-admin.garage.svc.cluster.local:3903
+            - name: GARAGE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: garage-secrets
+                  key: adminToken
+            - name: GARAGE_PLAN
+              value: /setup/plan.json
+            - name: GARAGE_KEYS_DIR
+              value: /keys
+            - name: GARAGE_ZONE
+              value: kit
+            - name: GARAGE_CAPACITY
+              value: "${GARAGE_CAPACITY:=80GiB}"
+            - name: GARAGE_QUOTA_POSTGRES
+              value: "${GARAGE_QUOTA_POSTGRES:=20GiB}"
+            - name: GARAGE_QUOTA_LONGHORN
+              value: "${GARAGE_QUOTA_LONGHORN:=15GiB}"
+            - name: GARAGE_QUOTA_DRILL_RESTORE
+              value: "${GARAGE_QUOTA_DRILL_RESTORE:=36GiB}"
+            - name: GARAGE_QUOTA_CHAINSAW
+              value: "${GARAGE_QUOTA_CHAINSAW:=512MiB}"
+            - name: GARAGE_QUOTA_BACKUP_STATUS
+              value: "${GARAGE_QUOTA_BACKUP_STATUS:=512MiB}"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: setup
+              mountPath: /setup
+              readOnly: true
+            - name: keys
+              mountPath: /keys
+              readOnly: true
+      volumes:
+        - name: setup
+          configMap:
+            name: garage-setup
+        - name: keys
+          secret:
+            secretName: garage-keys

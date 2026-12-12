@@ -1,0 +1,88 @@
+# Garage is installed as the spec says: the HelmRelease Ready with one pod; garage-s3 answers on its fixed clusterIP
+# (GARAGE_S3_CLUSTER_IP) from the node and nothing in garage reaches past the node (no NodePort, LoadBalancer,
+# externalIP, hostPort or host network); the setup Job finished; Garage's volumes are in no Longhorn recurring job.
+# Values: GARAGE_S3_CLUSTER_IP.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: installed
+spec:
+  description: Garage is Ready on its fixed clusterIP, reachable from nowhere past the node, set up, and out of Longhorn's jobs.
+  timeouts:
+    assert: 5m
+    exec: 5m
+  steps:
+    - name: the release
+      try:
+        - assert:
+            resource:
+              apiVersion: helm.toolkit.fluxcd.io/v2
+              kind: HelmRelease
+              metadata:
+                name: garage
+                namespace: garage
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: StatefulSet
+              metadata:
+                name: garage
+                namespace: garage
+              spec:
+                replicas: 1
+              status:
+                readyReplicas: 1
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: garage-setup
+                namespace: garage
+              status:
+                succeeded: 1
+    - name: garage-s3 on its clusterIP, and nothing past the node
+      try:
+        - script:
+            env:
+              - name: WANT_IP
+                value: ($values.GARAGE_S3_CLUSTER_IP)
+            content: |
+              set -eu
+              got="$(kubectl -n garage get service garage-s3 -o json \
+                | jq -r '"\(.spec.type) \(.spec.clusterIP) \([.spec.ports[] | "\(.port)/\(.protocol)"] | join(","))"')"
+              [ "$got" = "ClusterIP $WANT_IP 3900/TCP" ] || { echo "garage-s3 is '$got', want 'ClusterIP $WANT_IP 3900/TCP'"; exit 1; }
+              open="$(kubectl -n garage get services -o json | jq -r '.items[]
+                | select(.spec.type != "ClusterIP" or (.spec.externalIPs // [] | length) > 0
+                         or ([.spec.ports[]? | select(.nodePort)] | length) > 0) | .metadata.name')"
+              [ -z "$open" ] || { echo "services reachable past the node: $open"; exit 1; }
+              host="$(kubectl -n garage get pods -o json | jq -r '.items[] | select(.spec.hostNetwork == true
+                or ([.spec.containers[], (.spec.initContainers // [])[] | .ports[]? | select(.hostPort)] | length) > 0)
+                | .metadata.name')"
+              [ -z "$host" ] || { echo "pods on the host's network or ports: $host"; exit 1; }
+              # The node itself (this runner) reaches it: any HTTP answer from Garage's S3 API will do.
+              code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://$WANT_IP:3900/" || true)"
+              case "$code" in 2??|3??|4??) ;; *) echo "http://$WANT_IP:3900/ answered '$code' from the node"; exit 1 ;; esac
+              echo "garage-s3: ClusterIP $WANT_IP:3900, answers the node with HTTP $code; nothing past the node"
+    - name: Garage's volumes are in no Longhorn recurring job
+      try:
+        - script:
+            content: |
+              set -eu
+              for _ in $(seq 1 30); do
+                bad=""
+                for v in $(kubectl -n garage get pvc -o jsonpath='{.items[*].spec.volumeName}'); do
+                  labels="$(kubectl -n longhorn-system get volumes.longhorn.io "$v" -o json | jq -r '.metadata.labels // {} | to_entries[]
+                    | select((.key | startswith("recurring-job")) and .key != "recurring-job.longhorn.io/source")
+                    | "\(.key)=\(.value)"' | sort | tr '\n' ' ')"
+                  [ "$labels" = "recurring-job-group.longhorn.io/garage=enabled " ] || bad="$bad
+              $v: $labels"
+                done
+                [ -n "$(kubectl -n garage get pvc -o name)" ] && [ -z "$bad" ] && { echo "Garage's volumes: only in group garage, which no job runs"; exit 0; }
+                sleep 2
+              done
+              echo "Garage's Longhorn volumes have other recurring-job labels than group garage:$bad"
+              exit 1

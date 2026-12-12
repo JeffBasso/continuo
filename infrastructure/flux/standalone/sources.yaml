@@ -115,7 +115,7 @@ spec:
       LONGHORN_REPLICAS: "1"
 ---
 # What needs Longhorn running: its snapshot schedule and backup job, the VolumeSnapshotClass, and local-path no
-# longer the default class. Backups are off (their group, backup-off, has no volume) until a backup target exists.
+# longer the default class. Backups run on every volume in group default (Garage's own volumes aren't in it).
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
@@ -137,4 +137,93 @@ spec:
       LONGHORN_SNAPSHOT_KEEP: "24"
       LONGHORN_BACKUP_CRON: "0 3 * * *"
       LONGHORN_BACKUP_KEEP: "14"
-      LONGHORN_BACKUP_GROUP: "backup-off"
+      LONGHORN_BACKUP_GROUP: "default"
+---
+# Garage, the cluster's S3 backup shelf, in four stages. First its Secrets, made in the cluster when missing (a cluster
+# with a private repo brings them with SOPS instead and has no garage-keys).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: garage-keys
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: longhorn
+  interval: 1h
+  path: ./infrastructure/garage/src/keys
+  prune: true
+  wait: true
+  force: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+---
+# Garage itself (its HelmRelease) and garage-s3 on its fixed clusterIP. Never pruned: taking it out of Git must not
+# delete the backups. A throwaway's Garage is a quarter of prod's 80 GiB, so it fits a CI runner's disk.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: garage
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: longhorn-jobs
+    - name: garage-keys
+  interval: 1h
+  timeout: 15m
+  path: ./infrastructure/garage/src/release
+  prune: false
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      GARAGE_VOLUME_SIZE: "20Gi"
+      GARAGE_S3_CLUSTER_IP: "10.43.0.39"
+      GARAGE_MEMORY_REQUEST: "128Mi"
+      GARAGE_MEMORY_LIMIT: "512Mi"
+---
+# The layout, buckets, keys, grants and quotas. force: a changed script or value recreates the Job.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: garage-setup
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: garage
+  interval: 10m
+  timeout: 10m
+  path: ./infrastructure/garage/src/setup
+  prune: true
+  wait: true
+  force: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      GARAGE_CAPACITY: "20GiB"
+      GARAGE_QUOTA_POSTGRES: "5GiB"
+      GARAGE_QUOTA_LONGHORN: "4GiB"
+      GARAGE_QUOTA_DRILL_RESTORE: "9GiB"
+      GARAGE_QUOTA_CHAINSAW: "512MiB"
+      GARAGE_QUOTA_BACKUP_STATUS: "512MiB"
+---
+# Longhorn's backup target: Garage's longhorn bucket.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: garage-longhorn
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: garage-setup
+  interval: 1h
+  path: ./infrastructure/garage/src/longhorn
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo

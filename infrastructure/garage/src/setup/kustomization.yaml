@@ -1,0 +1,16 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The setup Job: layout, buckets, keys, grants and quotas (spec 5.3). The script and plan are a ConfigMap whose name
+# carries their hash, so a change to either changes the Job; the Flux Kustomization applying this has force: true
+# and recreates it. The ConfigMap is never substituted (Flux leaves ${...} in the script alone).
+resources:
+  - job.yaml
+configMapGenerator:
+  - name: garage-setup
+    namespace: garage
+    files:
+      - garage_setup.py
+      - plan.json
+    options:
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled

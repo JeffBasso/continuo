@@ -4,4 +4,5 @@ kind: Kustomization
 # objects the bootstrap made, so Flux owns them from here on.
 resources:
   - namespace-hello.yaml
+  - namespace-garage.yaml
   - sources.yaml
