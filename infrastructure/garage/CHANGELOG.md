@@ -13,3 +13,6 @@ Releases are tagged `garage-v<n>`.
 - Cluster tests `installed`, `buckets` and `longhorn-backup`.
 - The USB stick's alert CronJob `backup-alerts` (`src/alerts`, Flux `garage-alerts`): one issue per ongoing
   incident from `backup-status`, closed on the next good result; gauges over OTLP or to its log; cluster test `alerts`.
+- The alert job watches the host the `backup-alerts` Secret's optional `host` names (`proxmox`, the default, or
+  `hyperv`): it reads `backup-status/<host>.json`, and a Hyper-V cluster's issues carry their host in the marker and
+  the title, so they never touch the Proxmox cluster's.

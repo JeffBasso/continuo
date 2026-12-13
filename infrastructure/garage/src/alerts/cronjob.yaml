@@ -1,5 +1,5 @@
-# The USB stick's alerts (spec 6.7): reads backup-status with backup-status-reader after the Proxmox host's 03:30
-# copy and Sunday 05:00 drill, keeps one issue per ongoing incident (labelled with the Secret's optional `label`) and
+# The USB stick's alerts (spec 6.7): reads backup-status with backup-status-reader after the host's 03:30 copy and
+# Sunday 05:00 drill (the Secret's optional `host`: proxmox, the default, or hyperv), keeps one issue per ongoing incident (labelled with the Secret's optional `label`) and
 # exports the gauges. Without the optional backup-alerts Secret (a throwaway, CI) it checks and reports, and files nothing.
 apiVersion: batch/v1
 kind: CronJob
@@ -60,6 +60,12 @@ spec:
                     secretKeyRef:
                       name: backup-alerts
                       key: label
+                      optional: true
+                - name: BACKUP_HOST
+                  valueFrom:
+                    secretKeyRef:
+                      name: backup-alerts
+                      key: host
                       optional: true
               securityContext:
                 allowPrivilegeEscalation: false

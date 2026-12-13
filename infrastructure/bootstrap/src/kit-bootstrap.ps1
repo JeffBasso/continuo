@@ -19,7 +19,9 @@ param(
     [switch]$RemoveData,
     [switch]$Uninstall,
     [switch]$WhatIf,
-    [switch]$Resume
+    [switch]$Resume,
+    [switch]$UsbBackup,
+    [string]$AlertLabel
 )
 
 $script:KbBuilt = $true
@@ -495,6 +497,652 @@ $script:KbData['defaults.psd1'] = @'
     ContinuoUrl    = 'https://github.com/JeffBasso/continuo.git'
 }
 '@
+$script:KbData['hyperv/kit-usb-backup.ps1'] = @'
+# The Hyper-V PC's USB stick backup (spec docs/superpowers/specs/2026-12-12-garage-usb-hyperv-design.md, 5 and 6).
+# Two scheduled tasks run it as SYSTEM: -Mode nightly (03:30) and -Mode drill (Sunday 05:00). The Hyper-V paste copies
+# it to C:\ProgramData\kit-backup and writes everything it reads there. Windows PowerShell 5.1.
+#
+# A night: take the lock, open the SSH tunnel to Garage (kit-backup@<vm>, forward to 10.43.0.39:3900 only), find the
+# stick by its volume UniqueId, ask Garage with backup-reader, check the PC's disk, rclone sync the postgres and longhorn
+# buckets into mirror\, make room on the stick (never below min_keep), restic backup mirror\, forget to keep_nights,
+# check, and on every exit path write backup-status/hyperv.json (and the stick's status.json).
+# A drill: restore the newest snapshot into drill\, compare it with the snapshot, copy it into drill-restore, compare
+# again, restic check --read-data-subset=n/4, delete drill\, write backup-status/drill.json.
+#
+# No secret is ever on a command line or in a file outside the protected ones: restic gets its password and rclone its
+# keys through their own processes' environment (RESTIC_PASSWORD, RCLONE_CONFIG_<REMOTE>_*).
+param(
+    [ValidateSet('nightly', 'drill')][string]$Mode,
+    [string]$Root = 'C:\ProgramData\kit-backup',
+    [switch]$NoRun
+)
+
+$ErrorActionPreference = 'Stop'
+
+$script:KubRoot = $Root
+$script:KubKeyNames = @('backup-reader', 'backup-status-writer', 'drill-writer')
+$script:KubGiB = [long]1073741824
+$script:KubDefaults = @{
+    keep_nights = '14'; min_keep = '3'; alert_pct = '80'; read_data_parts = '4'
+    reserve_min_bytes = [string](10 * $script:KubGiB); pc_reserve_bytes = [string](20 * $script:KubGiB)
+    max_runtime = '3h'; cluster_ip = '10.43.0.39'; local_port = '13900'
+}
+
+# ---------- small helpers ----------
+function Read-KubKv([string]$Path) {
+    $h = @{}
+    if (-not (Test-Path -LiteralPath $Path)) { return $h }
+    foreach ($l in [IO.File]::ReadAllLines($Path)) { if ($l -match '^([A-Za-z0-9_.-]+)=(.*)$') { $h[$Matches[1]] = $Matches[2] } }
+    return $h
+}
+
+function Write-KubKv([string]$Path, [hashtable]$Values) {
+    $text = (@($Values.Keys | Sort-Object | ForEach-Object { "$_=$($Values[$_])" }) -join "`n") + "`n"
+    [IO.File]::WriteAllText("$Path.new", $text)
+    Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
+}
+
+function Get-KubCfg([string]$Name) {
+    if ($script:KubConfig.ContainsKey($Name) -and $script:KubConfig[$Name] -ne '') { return [string]$script:KubConfig[$Name] }
+    return [string]$script:KubDefaults[$Name]
+}
+
+function Get-KubState([string]$Name) { $s = Read-KubKv (Join-Path $script:KubRoot 'state'); if ($s.ContainsKey($Name)) { return $s[$Name] } return '' }
+function Set-KubState([string]$Name, [string]$Value) {
+    $p = Join-Path $script:KubRoot 'state'; $s = Read-KubKv $p; $s[$Name] = $Value; Write-KubKv $p $s
+}
+
+function Write-KubLog([string]$Text) {
+    $line = "$((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) $Text"
+    if ($script:KubLogFile) { Add-Content -LiteralPath $script:KubLogFile -Value $line -Encoding UTF8 }
+    Write-Host $line   # never the pipeline: callers return values
+}
+
+function ConvertTo-KubSeconds([string]$Text) {
+    if ($Text -match '^(\d+)h$') { return [int]$Matches[1] * 3600 }
+    if ($Text -match '^(\d+)m$') { return [int]$Matches[1] * 60 }
+    if ($Text -match '^(\d+)s?$') { return [int]$Matches[1] }
+    throw "max_runtime $Text isn't 3h, 90m or 600s"
+}
+
+# Windows command-line quoting for one argument (CommandLineToArgvW rules).
+function ConvertTo-KubArg([string]$Arg) {
+    if ($Arg -ne '' -and $Arg -notmatch '[\s"]') { return $Arg }
+    $bs = [char]92
+    $out = '"'; $slashes = 0
+    foreach ($c in $Arg.ToCharArray()) {
+        if ($c -eq $bs) { $slashes++; continue }
+        if ($c -eq '"') { $out += ([string]$bs * ($slashes * 2 + 1)) + '"'; $slashes = 0; continue }
+        $out += ([string]$bs * $slashes) + $c; $slashes = 0
+    }
+    return $out + ([string]$bs * ($slashes * 2)) + '"'
+}
+
+function Format-KubWhy([string]$Text) {
+    $t = (@($Text -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -Last 3) -join ' '
+    if ($t.Length -gt 400) { $t = $t.Substring(0, 400) }
+    return $t
+}
+
+# ---------- seams (tests stand in for these) ----------
+function Unprotect-KubFile([string]$Path) {
+    Add-Type -AssemblyName System.Security
+    $b = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($Path), $null,
+        [Security.Cryptography.DataProtectionScope]::LocalMachine)
+    return [Text.Encoding]::UTF8.GetString($b)
+}
+
+# Runs one program to the end or the run's deadline: @{ Exit; Out; Err }. Exit 124 = stopped at the deadline.
+function Invoke-KubTool([string]$Exe, [string[]]$Arguments, [hashtable]$Env, [string]$InputText) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $Exe
+    $psi.Arguments = (@($Arguments | ForEach-Object { ConvertTo-KubArg $_ }) -join ' ')
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = [bool]$InputText
+    if ($Env) { foreach ($k in $Env.Keys) { $psi.EnvironmentVariables[$k] = [string]$Env[$k] } }
+    $p = [Diagnostics.Process]::Start($psi)
+    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+    if ($InputText) { $p.StandardInput.Write($InputText); $p.StandardInput.Close() }
+    $ms = [int][math]::Max(60000, ($script:KubDeadline - (Get-Date)).TotalMilliseconds)
+    if (-not $p.WaitForExit($ms)) {
+        try { $p.Kill() } catch { }
+        $p.WaitForExit(30000) | Out-Null
+        return @{ Exit = 124; Out = ''; Err = 'timed out' }
+    }
+    $p.WaitForExit()
+    return @{ Exit = $p.ExitCode; Out = $o.Result; Err = $e.Result }
+}
+
+function Test-KubPort([int]$Port) {
+    $c = New-Object Net.Sockets.TcpClient
+    try { $c.Connect('127.0.0.1', $Port); return $true } catch { return $false } finally { $c.Close() }
+}
+
+function Start-KubTunnel {
+    if ($env:KUB_NO_TUNNEL -eq '1') {
+        if ($script:KubRoot -like "$env:ProgramData*") { throw 'KUB_NO_TUNNEL is only for tests, never under ProgramData' }
+        return $null
+    }
+    $vm = Get-KubCfg 'vm_address'
+    if (-not $vm) { throw 'no vm_address in config yet (run the Hyper-V paste)' }
+    $port = [int](Get-KubCfg 'local_port')
+    $errFile = Join-Path $script:KubRoot 'run\ssh.err'
+    $a = @('-N', '-i', (Join-Path $script:KubRoot 'tunnel_ed25519'), '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes',
+        '-o', 'StrictHostKeyChecking=yes', '-o', "UserKnownHostsFile=$(Join-Path $script:KubRoot 'known_hosts')",
+        '-o', 'HostKeyAlias=kit-vm', '-o', 'ExitOnForwardFailure=yes', '-o', 'ServerAliveInterval=30',
+        '-o', 'ConnectTimeout=20', '-L', "127.0.0.1:${port}:$(Get-KubCfg 'cluster_ip'):3900", "kit-backup@$vm")
+    $ssh = Join-Path $env:SystemRoot 'System32\OpenSSH\ssh.exe'
+    $p = Start-Process -FilePath $ssh -ArgumentList (@($a | ForEach-Object { ConvertTo-KubArg $_ })) -WindowStyle Hidden `
+        -RedirectStandardError $errFile -PassThru
+    for ($i = 0; $i -lt 40; $i++) {
+        if (Test-KubPort $port) { return $p }
+        if ($p.HasExited) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+    $why = ''; if (Test-Path -LiteralPath $errFile) { $why = Format-KubWhy ([IO.File]::ReadAllText($errFile)) }
+    throw "tunnel to kit-backup@$vm failed: $why"
+}
+
+function Stop-KubTunnel($Process) { if ($Process) { try { if (-not $Process.HasExited) { $Process.Kill() } } catch { } } }
+
+# The stick: the volume with this UniqueId and a drive letter, or $null.
+function Get-KubStick([string]$UniqueId) {
+    $v = @(Get-Volume | Where-Object { $_.UniqueId -eq $UniqueId -and $_.DriveLetter })
+    if (-not $v.Count) { return $null }
+    return @{ Letter = [string]$v[0].DriveLetter; Label = $v[0].FileSystemLabel; FileSystem = $v[0].FileSystem
+        Size = [long]$v[0].Size; Free = [long]$v[0].SizeRemaining }
+}
+
+function Get-KubPcFree { $d = (Split-Path -Qualifier $script:KubRoot).TrimEnd(':'); return [long](Get-Volume -DriveLetter $d).SizeRemaining }
+
+function Get-KubDirBytes([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return [long]0 }
+    $s = [long]0
+    foreach ($f in @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue)) { $s += $f.Length }
+    return $s
+}
+
+function Wait-KubLock { Start-Sleep -Seconds 30 }
+
+function Write-KubS3Status([string]$Key, [string]$Json) {
+    $r = Invoke-KubRclone @('rcat', "backup_status_writer:backup-status/$Key") $Json
+    if ($r.Exit -ne 0) { Write-KubLog "couldn't write backup-status/${Key}: $(Format-KubWhy $r.Err)" }
+}
+
+# ---------- restic and rclone ----------
+function Get-KubSecrets {
+    $pw = (Unprotect-KubFile (Join-Path $script:KubRoot 'restic-password')).Trim()
+    $k = @{}
+    foreach ($l in ((Unprotect-KubFile (Join-Path $script:KubRoot 'garage-keys')) -split "`r?`n")) {
+        if ($l -match '^([a-z-]+)-(id|secret)=(.+)$') { $k["$($Matches[1])-$($Matches[2])"] = $Matches[3].Trim() }
+    }
+    foreach ($n in $script:KubKeyNames) {
+        if (-not $k.ContainsKey("$n-id") -or -not $k.ContainsKey("$n-secret")) { throw "garage-keys has no $n (run the Hyper-V paste)" }
+    }
+    return @{ Password = $pw; Keys = $k }
+}
+
+function Get-KubToolEnv {
+    $e = @{ RCLONE_CONFIG = (Join-Path $script:KubRoot 'rclone-empty.conf'); RESTIC_CACHE_DIR = (Join-Path $script:KubRoot 'cache\restic')
+        RESTIC_PASSWORD = $script:KubSecrets.Password }
+    if ($script:KubStick) { $e.RESTIC_REPOSITORY = "$($script:KubStick.Letter):\restic" }
+    $port = Get-KubCfg 'local_port'
+    foreach ($n in $script:KubKeyNames) {
+        $r = 'RCLONE_CONFIG_' + ($n -replace '-', '_').ToUpper() + '_'
+        $e["${r}TYPE"] = 's3'; $e["${r}PROVIDER"] = 'Other'; $e["${r}ENDPOINT"] = "http://127.0.0.1:$port"
+        $e["${r}REGION"] = 'garage'; $e["${r}FORCE_PATH_STYLE"] = 'true'; $e["${r}NO_CHECK_BUCKET"] = 'true'
+        $e["${r}ACCESS_KEY_ID"] = $script:KubSecrets.Keys["$n-id"]; $e["${r}SECRET_ACCESS_KEY"] = $script:KubSecrets.Keys["$n-secret"]
+    }
+    return $e
+}
+
+function Invoke-KubRestic([string[]]$Arguments) { return (Invoke-KubTool (Join-Path $script:KubRoot 'bin\restic.exe') $Arguments (Get-KubToolEnv) '') }
+function Invoke-KubRclone([string[]]$Arguments, [string]$InputText = '') {
+    return (Invoke-KubTool (Join-Path $script:KubRoot 'bin\rclone.exe') (@($Arguments) + @('--retries', '2', '--low-level-retries', '3')) (Get-KubToolEnv) $InputText)
+}
+
+function Get-KubWhy($Result, [string]$What) {
+    if ($Result.Exit -eq 124) { return "${What}: timed out (the run's deadline)" }
+    return "${What}: $(Format-KubWhy ([string]$Result.Err + ' ' + [string]$Result.Out))"
+}
+
+# @{ Count; Oldest; Newest; OldestId; NewestId }
+function Get-KubSnapshots {
+    $r = Invoke-KubRestic @('snapshots', '--tag', 'nightly', '--json')
+    $s = @()
+    # 5.1's ConvertFrom-Json emits a JSON array as one object: assign first, then enumerate.
+    if ($r.Exit -eq 0 -and $r.Out.Trim()) { $all = ConvertFrom-Json $r.Out; $s = @($all | Where-Object { $_ } | Sort-Object time) }
+    if (-not $s.Count) { return @{ Count = 0; Oldest = ''; Newest = ''; OldestId = ''; NewestId = '' } }
+    return @{ Count = $s.Count; Oldest = [string]$s[0].time; Newest = [string]$s[-1].time; OldestId = [string]$s[0].id; NewestId = [string]$s[-1].id }
+}
+
+# The stick's reserve, as on Proxmox: reserve_min_bytes, at most a tenth of the stick, or twice a usual night's packed
+# additions when that's larger.
+function Get-KubReserve([long]$ReserveMin, [long]$LastAdded, [long]$StickSize) {
+    $r = $ReserveMin
+    if ($r -gt [long]($StickSize / 10)) { $r = [long]($StickSize / 10) }
+    if (2 * $LastAdded -gt $r) { $r = 2 * $LastAdded }
+    return $r
+}
+
+# Differences between two "<path> <size>" lists, at most three, for the error.
+function Compare-KubListing([string[]]$Want, [string[]]$Have) {
+    $d = @(Compare-Object -ReferenceObject @($Want | Sort-Object) -DifferenceObject @($Have | Sort-Object) -CaseSensitive)
+    return @($d | Select-Object -First 3 | ForEach-Object { if ($_.SideIndicator -eq '<=') { "missing $($_.InputObject)" } else { "extra $($_.InputObject)" } })
+}
+
+function Get-KubFolderListing([string]$Path) {
+    $base = (Resolve-Path -LiteralPath $Path).ProviderPath.TrimEnd('\') + '\'
+    return @(Get-ChildItem -LiteralPath $Path -Recurse -File -Force | ForEach-Object { "$($_.FullName.Substring($base.Length).Replace('\', '/')) $($_.Length)" })
+}
+
+# restic's path for mirror\ inside a snapshot: C:\ProgramData\kit-backup\mirror -> /C/ProgramData/kit-backup/mirror
+function Get-KubSnapshotPath { $m = Join-Path $script:KubRoot 'mirror'; return '/' + ($m -replace ':', '' -replace '\\', '/') }
+
+function Update-KubStickSpace {
+    $s = Get-KubStick (Get-KubCfg 'stick_id')
+    if (-not $s) { return }
+    $used = $s.Size - $s.Free
+    $script:KubStatus.stick_used_bytes = $used; $script:KubStatus.stick_free_bytes = $s.Free
+    $script:KubStatus.stick_used_pct = if ($s.Size -gt 0) { [long][math]::Round($used * 100.0 / $s.Size) } else { 0 }
+}
+
+# ---------- the night ----------
+function Invoke-KubNightly {
+    $st = $script:KubStatus
+    $script:KubStick = Get-KubStick (Get-KubCfg 'stick_id')
+    if (-not $script:KubStick) {
+        $script:KubRun.Result = 'missing'; $script:KubRun.Error = "the stick (volume $(Get-KubCfg 'stick_id')) isn't plugged in"
+        $m = Get-KubState 'missing_nights'; if (-not $m) { $m = '0' }
+        $st.missing_nights = [long]$m + 1; Set-KubState 'missing_nights' ([string]$st.missing_nights)
+        return
+    }
+    Set-KubState 'missing_nights' '0'; $st.missing_nights = 0
+    $null = Invoke-KubRestic @('unlock')
+    foreach ($b in 'postgres', 'longhorn') {
+        $r = Invoke-KubRclone @('lsf', '--max-depth', '1', "backup_reader:$b")
+        if ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r "Garage refused backup-reader on $b"; return }
+    }
+    # The PC's disk: the mirror grows by what the buckets hold beyond it, and pc_reserve_bytes must stay free.
+    $want = [long]0
+    foreach ($b in 'postgres', 'longhorn') {
+        $r = Invoke-KubRclone @('size', '--json', "backup_reader:$b")
+        if ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r "rclone size $b"; return }
+        $want += [long](ConvertFrom-Json $r.Out).bytes
+    }
+    $grow = $want - (Get-KubDirBytes (Join-Path $script:KubRoot 'mirror'))
+    if ($grow -lt 0) { $grow = 0 }
+    $free = Get-KubPcFree
+    if ($free - $grow -lt [long](Get-KubCfg 'pc_reserve_bytes')) {
+        $script:KubRun.Error = "the PC's disk is full: $free bytes free, the mirror needs $grow more and $(Get-KubCfg 'pc_reserve_bytes') must stay free"
+        return
+    }
+    foreach ($b in 'postgres', 'longhorn') {
+        $r = Invoke-KubRclone @('sync', "backup_reader:$b", (Join-Path $script:KubRoot "mirror\$b"), '--fast-list')
+        if ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r "rclone sync $b"; return }
+    }
+    # Room on the stick before the backup, never below min_keep.
+    $keep = Get-KubCfg 'keep_nights'; $minKeep = [int](Get-KubCfg 'min_keep')
+    $added = Get-KubState 'last_added_bytes'; if (-not $added) { $added = '0' }
+    $reserve = Get-KubReserve ([long](Get-KubCfg 'reserve_min_bytes')) ([long]$added) $script:KubStick.Size
+    $snaps = Get-KubSnapshots
+    $before = $snaps.Count
+    while ($snaps.Count -gt 0) {
+        $s = Get-KubStick (Get-KubCfg 'stick_id')
+        if (-not $s) { $script:KubRun.Error = 'the stick went away during the run'; return }
+        if ($s.Free -ge $reserve) { break }
+        if ($snaps.Count -le $minKeep) {
+            $script:KubRun.Result = 'no-space'
+            $script:KubRun.Error = "$($s.Free) bytes free on the stick, $reserve needed, and only $($snaps.Count) snapshots left (never fewer than $minKeep)"
+            Update-KubStickSpace; return
+        }
+        $r = Invoke-KubRestic @('forget', $snaps.OldestId, '--prune')
+        if ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r "restic forget $($snaps.OldestId)"; return }
+        Write-KubLog "forgot snapshot $($snaps.OldestId) to make room"
+        $snaps = Get-KubSnapshots
+    }
+    $r = Invoke-KubRestic @('backup', (Join-Path $script:KubRoot 'mirror'), '--tag', 'nightly', '--compression', 'auto', '--json')
+    if ($r.Exit -eq 3) { $st.warning = "restic backup: some files couldn't be read: $(Format-KubWhy $r.Err)" }
+    elseif ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r 'restic backup'; return }
+    foreach ($l in ($r.Out -split "`r?`n")) {
+        if ($l -notmatch '"message_type"\s*:\s*"summary"') { continue }
+        $j = ConvertFrom-Json $l
+        $st.snapshot_id = [string]$j.snapshot_id
+        $a = 0; if ($j.PSObject.Properties['data_added_packed']) { $a = $j.data_added_packed } elseif ($j.PSObject.Properties['data_added']) { $a = $j.data_added }
+        $st.added_bytes = [long]$a
+    }
+    if ($before -gt 0 -and $null -ne $st.added_bytes) { Set-KubState 'last_added_bytes' ([string]$st.added_bytes) }
+    $r = Invoke-KubRestic @('forget', '--tag', 'nightly', '--keep-last', $keep, '--prune')
+    if ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r 'restic forget'; return }
+    $r = Invoke-KubRestic @('check')
+    if ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r 'restic check'; return }
+    $snaps = Get-KubSnapshots
+    $st.snapshots_kept = $snaps.Count; $st.oldest_snapshot = $snaps.Oldest; $st.newest_snapshot = $snaps.Newest
+    $st.repo_bytes = Get-KubDirBytes "$($script:KubStick.Letter):\restic"
+    Update-KubStickSpace
+    $script:KubRun.Result = 'ok'
+}
+
+# ---------- the drill ----------
+function Invoke-KubDrill {
+    $st = $script:KubStatus
+    $script:KubStick = Get-KubStick (Get-KubCfg 'stick_id')
+    if (-not $script:KubStick) { $script:KubRun.Result = 'missing'; $script:KubRun.Error = "the stick (volume $(Get-KubCfg 'stick_id')) isn't plugged in"; return }
+    $null = Invoke-KubRestic @('unlock')
+    $snaps = Get-KubSnapshots
+    if (-not $snaps.Count) { $script:KubRun.Result = 'restore-failed'; $script:KubRun.Error = 'no nightly snapshot on the stick to restore'; return }
+    $st.snapshot_id = $snaps.NewestId; $st.snapshot_time = $snaps.Newest
+    $prefix = Get-KubSnapshotPath
+    $r = Invoke-KubRestic @('ls', '--json', '--recursive', $snaps.NewestId, $prefix)
+    if ($r.Exit -ne 0) { $script:KubRun.Result = 'restore-failed'; $script:KubRun.Error = Get-KubWhy $r 'restic ls'; return }
+    $want = @()
+    $bytes = [long]0
+    foreach ($l in ($r.Out -split "`r?`n")) {
+        if (-not $l.Trim()) { continue }
+        $j = ConvertFrom-Json $l
+        if (-not $j.PSObject.Properties['type'] -or $j.type -ne 'file') { continue }
+        if (-not $j.path.StartsWith("$prefix/")) { continue }
+        $want += "$($j.path.Substring($prefix.Length + 1)) $([long]$j.size)"; $bytes += [long]$j.size
+    }
+    $st.objects = $want.Count; $st.bytes = $bytes
+    if ((Get-KubPcFree) - $bytes -lt [long](Get-KubCfg 'pc_reserve_bytes')) {
+        $script:KubRun.Error = "the PC's disk is full: the drill needs $bytes bytes and $(Get-KubCfg 'pc_reserve_bytes') must stay free"; return
+    }
+    $scratch = Join-Path $script:KubRoot 'drill'
+    if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force }
+    $null = New-Item -ItemType Directory -Path $scratch
+    $r = Invoke-KubRestic @('restore', "$($snaps.NewestId):$prefix", '--target', $scratch)
+    if ($r.Exit -ne 0) { $script:KubRun.Result = 'restore-failed'; $script:KubRun.Error = Get-KubWhy $r 'restic restore'; return }
+    $d = Compare-KubListing $want (Get-KubFolderListing $scratch)
+    if ($d.Count) { $script:KubRun.Result = 'mismatch'; $script:KubRun.Error = "the restore doesn't match the snapshot: $($d -join '; ')"; return }
+    $r = Invoke-KubRclone @('delete', 'drill_writer:drill-restore', '--rmdirs')
+    if ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r 'emptying drill-restore'; return }
+    $r = Invoke-KubRclone @('copy', $scratch, 'drill_writer:drill-restore')
+    if ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r 'copying into drill-restore'; return }
+    $r = Invoke-KubRclone @('lsjson', '-R', '--files-only', 'drill_writer:drill-restore')
+    if ($r.Exit -ne 0) { $script:KubRun.Error = Get-KubWhy $r 'listing drill-restore'; return }
+    $all = ConvertFrom-Json $r.Out
+    $have = @($all | Where-Object { $_ } | ForEach-Object { "$($_.Path) $([long]$_.Size)" })
+    $d = Compare-KubListing $want $have
+    if ($d.Count) { $script:KubRun.Result = 'mismatch'; $script:KubRun.Error = "drill-restore doesn't match the snapshot: $($d -join '; ')"; return }
+    $parts = [int](Get-KubCfg 'read_data_parts'); $part = Get-KubState 'read_part'; if (-not $part) { $part = '0' }
+    $part = ([int]$part % $parts) + 1
+    $r = Invoke-KubRestic @('check', "--read-data-subset=$part/$parts")
+    if ($r.Exit -eq 124) { $script:KubRun.Error = Get-KubWhy $r 'restic check'; return }
+    if ($r.Exit -ne 0) { $script:KubRun.Result = 'check-failed'; $script:KubRun.Error = Get-KubWhy $r "restic check --read-data-subset=$part/$parts"; return }
+    Set-KubState 'read_part' ([string]$part)
+    $script:KubRun.Result = 'ok'
+}
+
+# ---------- the run ----------
+function ConvertTo-KubJson($Status) {
+    $o = [ordered]@{}
+    foreach ($k in @($Status.Keys | Sort-Object)) { $o[$k] = $Status[$k] }
+    return (ConvertTo-Json -InputObject $o -Compress)
+}
+
+function Write-KubStickStatus([string]$Json) {
+    $s = Get-KubStick (Get-KubCfg 'stick_id')
+    if (-not $s) { return }
+    $f = "$($s.Letter):\status.json"
+    $all = [ordered]@{}
+    try {
+        if (Test-Path -LiteralPath $f) { $old = ConvertFrom-Json ([IO.File]::ReadAllText($f)); foreach ($p in $old.PSObject.Properties) { $all[$p.Name] = $p.Value } }
+    } catch { }
+    $all[$script:KubMode] = ConvertFrom-Json $Json
+    try { [IO.File]::WriteAllText("$f.new", (ConvertTo-Json -InputObject $all -Depth 4)); Move-Item -LiteralPath "$f.new" -Destination $f -Force }
+    catch { Write-KubLog "couldn't write the stick's status.json: $($_.Exception.Message)" }
+}
+
+function Enter-KubLock {
+    $p = Join-Path $script:KubRoot 'run.lock'
+    while ($true) {
+        try { return [IO.File]::Open($p, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch [IO.IOException] {
+            if ((Get-Date) -ge $script:KubDeadline) { throw 'the other run held the lock until the deadline' }
+            Write-KubLog 'the other run holds the lock; waiting'
+            Wait-KubLock
+        }
+    }
+}
+
+function Invoke-KubRun([string]$RunMode) {
+    $script:KubMode = $RunMode
+    $script:KubConfig = Read-KubKv (Join-Path $script:KubRoot 'config')
+    if (-not $script:KubConfig.ContainsKey('stick_id')) { throw "no $script:KubRoot\config with stick_id: run the Hyper-V paste first" }
+    foreach ($d in 'run', 'log', 'cache', 'mirror') { $null = New-Item -ItemType Directory -Force -Path (Join-Path $script:KubRoot $d) }
+    $empty = Join-Path $script:KubRoot 'rclone-empty.conf'; if (-not (Test-Path -LiteralPath $empty)) { [IO.File]::WriteAllText($empty, '') }
+    $script:KubLogFile = Join-Path $script:KubRoot "log\$RunMode-$((Get-Date).ToString('yyyyMMdd-HHmmss')).log"
+    @(Get-ChildItem -LiteralPath (Join-Path $script:KubRoot 'log') -Filter '*.log' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 29) |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    $script:KubDeadline = (Get-Date).AddSeconds((ConvertTo-KubSeconds (Get-KubCfg 'max_runtime')) - 900)
+    $script:KubRun = @{ Result = 'error'; Error = '' }
+    $script:KubStatus = @{ host = 'hyperv' }
+    $script:KubStick = $null
+    $script:KubSecrets = $null
+    $tunnel = $null; $lock = $null
+    try {
+        $lock = Enter-KubLock
+        $script:KubSecrets = Get-KubSecrets
+        $tunnel = Start-KubTunnel
+        $script:KubTunnelUp = $true
+        if ($RunMode -eq 'nightly') { Invoke-KubNightly } else { Invoke-KubDrill }
+    } catch {
+        if (-not $script:KubRun.Error) { $script:KubRun.Error = $_.Exception.Message }
+    } finally {
+        if ($RunMode -eq 'drill') {
+            $scratch = Join-Path $script:KubRoot 'drill'
+            if (Test-Path -LiteralPath $scratch) { Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction SilentlyContinue }
+            $script:KubStatus.drill_result = $script:KubRun.Result
+        } else { $script:KubStatus.result = $script:KubRun.Result }
+        $script:KubStatus.error = if ($script:KubRun.Error) { $script:KubRun.Error } else { $null }
+        $script:KubStatus.ran_at = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+        $json = ConvertTo-KubJson $script:KubStatus
+        try { Write-KubStickStatus $json } catch { }
+        if ($script:KubSecrets -and ($tunnel -or $env:KUB_NO_TUNNEL -eq '1')) {
+            $key = if ($RunMode -eq 'drill') { 'drill.json' } else { 'hyperv.json' }
+            try { Write-KubS3Status $key $json } catch { Write-KubLog "couldn't write the status: $($_.Exception.Message)" }
+        } else { Write-KubLog 'no tunnel, so the status went only to the stick; the cluster reports the stale status' }
+        Stop-KubTunnel $tunnel
+        $script:KubSecrets = $null
+        if ($lock) { $lock.Dispose() }
+        Write-KubLog "kit-usb-backup ${RunMode}: $json"
+    }
+    if ($script:KubRun.Result -eq 'ok') { return 0 } return 1
+}
+
+if (-not $NoRun) {
+    if (-not $Mode) { Write-Error 'usage: kit-usb-backup.ps1 -Mode nightly|drill'; exit 2 }
+    $code = Invoke-KubRun $Mode
+    exit $code
+}
+'@
+$script:KbData['hyperv/stick/RESTORE.md'] = @'
+# KITBACKUP: getting the cluster's data back from this stick
+
+This stick holds an encrypted restic repository (`restic/`) with up to 14 nightly copies of the cluster's
+Garage buckets `postgres` (CloudNativePG's base backups and WAL) and `longhorn` (Longhorn's volume backups).
+The Hyper-V PC writes it at 03:30 every night and test-restores the newest copy every Sunday at 05:00.
+
+You need the **restic password**: 1Password, entry "Hyper-V PC, USB stick restic password" (also in the
+Emergency Kit export). Without it nothing here can be read.
+
+`status.json` says when the last copy and the last drill ran and how they went.
+
+## On a Windows PC
+
+1. Plug the stick in and open PowerShell in its folder (say `E:\`).
+2. Restore the newest copy into a folder:
+
+       powershell -ExecutionPolicy Bypass -File E:\restore.ps1 -Target C:\restore
+
+   It asks for the password (hidden), lists the copies, and restores the newest into `C:\restore\postgres` and
+   `C:\restore\longhorn`. `-Snapshot <id>` picks an older one from the list.
+3. To put them straight back into a new cluster's Garage, add `-UploadTo http://<garage>:3900`. It asks for an
+   access key and secret (hidden) with write access to the `postgres` and `longhorn` buckets.
+
+## On Linux or a Mac
+
+    bash /media/<you>/KITBACKUP/restore.sh --target ~/restore [--snapshot <id>] [--upload-to http://<garage>:3900]
+
+## Then
+
+Restore the cluster from those buckets the usual way: CloudNativePG's `bootstrap.recovery` from the `postgres`
+bucket, and Longhorn's backup target pointed at the `longhorn` bucket (see the kit's `docs/features/garage.md`).
+
+The programs are on the stick in `tools/`, each checked against `tools/SHA256SUMS`: restic and rclone for
+Windows, Linux and macOS (Apple silicon and Intel). The scripts never put the password or a key on a command line.
+'@
+$script:KbData['hyperv/stick/restore.ps1'] = @'
+# restore.ps1 - gets the cluster's Garage buckets back from this USB stick. See RESTORE.md.
+#   powershell -ExecutionPolicy Bypass -File E:\restore.ps1 -Target C:\restore [-Snapshot <id>] [-UploadTo http://<garage>:3900]
+# The restic password and any Garage key are asked for hidden and never put on a command line: the password goes to
+# a temp file restic reads (deleted at the end), the key to rclone's environment (cleared at the end).
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Target,
+    [string]$Snapshot = 'latest',
+    [string]$Stick = $PSScriptRoot,
+    [string]$UploadTo,
+    [string]$ResticPath,
+    [string]$RclonePath
+)
+$ErrorActionPreference = 'Stop'
+
+function Get-StickTool([string]$Name, [string]$Given) {
+    # restic.exe / rclone.exe: the one given, else the one on the stick (unzipped to a temp folder), else PATH.
+    if ($Given) { return $Given }
+    $zip = Get-ChildItem (Join-Path $Stick 'tools') -Filter "$Name*windows*amd64.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($zip) {
+        $dir = Join-Path $env:TEMP ('kit-tools-' + $Name)
+        Expand-Archive -Path $zip.FullName -DestinationPath $dir -Force
+        $exe = Get-ChildItem $dir -Recurse -Filter "$Name*.exe" | Select-Object -First 1
+        if ($exe) { return $exe.FullName }
+    }
+    $cmd = Get-Command "$Name.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw "$Name not found: not on the stick (tools\) and not on PATH."
+}
+function ConvertFrom-Secure([securestring]$Secure) {
+    $b = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Secure)
+    try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($b) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($b) }
+}
+
+$repo = Join-Path $Stick 'restic'
+if (-not (Test-Path (Join-Path $repo 'config'))) { throw "There's no restic repository on the stick at $repo." }
+$restic = Get-StickTool 'restic' $ResticPath
+
+$pwFile = Join-Path $env:TEMP ('kit-restic-' + [guid]::NewGuid().ToString('N'))
+try {
+    [IO.File]::WriteAllText($pwFile, (ConvertFrom-Secure (Read-Host -AsSecureString 'The stick''s restic password (1Password)')))
+    $env:RESTIC_PASSWORD_FILE = $pwFile
+    Write-Host 'The copies on the stick:'
+    & $restic -r $repo snapshots --tag nightly
+    if ($LASTEXITCODE) { throw "restic couldn't open the repository (wrong password?)." }
+    New-Item -ItemType Directory -Path $Target -Force | Out-Null
+    & $restic -r $repo restore "${Snapshot}:/C/ProgramData/kit-backup/mirror" --target $Target
+    if ($LASTEXITCODE) { throw "restic restore failed (exit $LASTEXITCODE)." }
+    Write-Host "Restored into $Target (postgres and longhorn)."
+} finally {
+    Remove-Item $pwFile -Force -ErrorAction SilentlyContinue
+    Remove-Item Env:\RESTIC_PASSWORD_FILE -ErrorAction SilentlyContinue
+}
+
+if ($UploadTo) {
+    $rclone = Get-StickTool 'rclone' $RclonePath
+    $vars = @{
+        RCLONE_CONFIG_GARAGE_TYPE = 's3'; RCLONE_CONFIG_GARAGE_PROVIDER = 'Other'; RCLONE_CONFIG_GARAGE_REGION = 'garage'
+        RCLONE_CONFIG_GARAGE_FORCE_PATH_STYLE = 'true'; RCLONE_CONFIG_GARAGE_ENDPOINT = $UploadTo
+        RCLONE_CONFIG_GARAGE_ACCESS_KEY_ID = (ConvertFrom-Secure (Read-Host -AsSecureString 'Garage access key ID'))
+        RCLONE_CONFIG_GARAGE_SECRET_ACCESS_KEY = (ConvertFrom-Secure (Read-Host -AsSecureString 'Garage secret key'))
+    }
+    try {
+        foreach ($k in $vars.Keys) { Set-Item "Env:\$k" $vars[$k] }
+        foreach ($b in 'postgres', 'longhorn') {
+            & $rclone copy (Join-Path $Target $b) "garage:$b" --progress
+            if ($LASTEXITCODE) { throw "rclone couldn't copy $b to $UploadTo (exit $LASTEXITCODE)." }
+        }
+        Write-Host "Copied postgres and longhorn to $UploadTo."
+    } finally {
+        foreach ($k in $vars.Keys) { Remove-Item "Env:\$k" -ErrorAction SilentlyContinue }
+    }
+}
+'@
+$script:KbData['hyperv/stick/restore.sh'] = @'
+#!/usr/bin/env bash
+# restore.sh - gets the cluster's Garage buckets back from this USB stick on Linux or a Mac.
+#   bash restore.sh --target DIR [--snapshot ID] [--upload-to http://<garage>:3900] [--restic PATH] [--rclone PATH]
+# The password and any Garage key are read hidden and never put on a command line: the password goes to a temp file
+# restic reads (deleted on exit), the key to rclone's environment. See RESTORE.md.
+set -euo pipefail
+STICK="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TARGET=""; SNAPSHOT=latest; UPLOAD=""; RESTIC=""; RCLONE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --target) TARGET="$2"; shift ;;
+    --snapshot) SNAPSHOT="$2"; shift ;;
+    --upload-to) UPLOAD="$2"; shift ;;
+    --restic) RESTIC="$2"; shift ;;
+    --rclone) RCLONE="$2"; shift ;;
+    --stick) STICK="$2"; shift ;;
+    *) echo "usage: bash restore.sh --target DIR [--snapshot ID] [--upload-to URL]" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ -n "$TARGET" ] || { echo "usage: bash restore.sh --target DIR [--snapshot ID] [--upload-to URL]" >&2; exit 2; }
+REPO="$STICK/restic"
+[ -f "$REPO/config" ] || { echo "There's no restic repository on the stick at $REPO." >&2; exit 1; }
+WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT
+chmod 700 "$WORK"
+
+tool() { # name given: the one given, else the stick's for this OS (unpacked into WORK), else PATH
+  local name="$1" given="$2" os arch f
+  if [ -n "$given" ]; then printf '%s' "$given"; return; fi
+  os="$(uname -s)"; arch="$(uname -m)"
+  case "$os/$arch/$name" in
+    Linux/x86_64/restic) f="$(ls "$STICK"/tools/restic_*_linux_amd64.bz2 2>/dev/null | head -n 1)" ;;
+    Darwin/arm64/restic) f="$(ls "$STICK"/tools/restic_*_darwin_arm64.bz2 2>/dev/null | head -n 1)" ;;
+    Darwin/x86_64/restic) f="$(ls "$STICK"/tools/restic_*_darwin_amd64.bz2 2>/dev/null | head -n 1)" ;;
+    Linux/x86_64/rclone) f="$(ls "$STICK"/tools/rclone-*-linux-amd64.zip 2>/dev/null | head -n 1)" ;;
+    Darwin/arm64/rclone) f="$(ls "$STICK"/tools/rclone-*-osx-arm64.zip 2>/dev/null | head -n 1)" ;;
+    Darwin/x86_64/rclone) f="$(ls "$STICK"/tools/rclone-*-osx-amd64.zip 2>/dev/null | head -n 1)" ;;
+    *) f="" ;;
+  esac
+  if [ -n "$f" ]; then
+    case "$f" in
+      *.bz2) bunzip2 -c "$f" > "$WORK/$name" ;;
+      *.zip) unzip -p "$f" '*/rclone' > "$WORK/$name" ;;
+    esac
+    chmod 700 "$WORK/$name"; printf '%s' "$WORK/$name"; return
+  fi
+  command -v "$name" || { echo "$name not found: not on the stick (tools/) and not on PATH." >&2; exit 1; }
+}
+RESTIC="$(tool restic "$RESTIC")"
+
+IFS= read -rsp "The stick's restic password (1Password): " pw; echo
+( umask 077; printf '%s\n' "$pw" > "$WORK/pw" ); pw=""
+export RESTIC_PASSWORD_FILE="$WORK/pw"
+echo "The copies on the stick:"
+"$RESTIC" -r "$REPO" snapshots --tag nightly
+mkdir -p "$TARGET"
+"$RESTIC" -r "$REPO" restore "$SNAPSHOT:/C/ProgramData/kit-backup/mirror" --target "$TARGET"
+unset RESTIC_PASSWORD_FILE
+echo "Restored into $TARGET (postgres and longhorn)."
+
+if [ -n "$UPLOAD" ]; then
+  RCLONE="$(tool rclone "$RCLONE")"
+  IFS= read -rsp "Garage access key ID: " kid; echo
+  IFS= read -rsp "Garage secret key: " ksec; echo
+  export RCLONE_CONFIG_GARAGE_TYPE=s3 RCLONE_CONFIG_GARAGE_PROVIDER=Other RCLONE_CONFIG_GARAGE_REGION=garage \
+    RCLONE_CONFIG_GARAGE_FORCE_PATH_STYLE=true RCLONE_CONFIG_GARAGE_ENDPOINT="$UPLOAD" \
+    RCLONE_CONFIG_GARAGE_ACCESS_KEY_ID="$kid" RCLONE_CONFIG_GARAGE_SECRET_ACCESS_KEY="$ksec"
+  kid=""; ksec=""
+  for b in postgres longhorn; do "$RCLONE" copy "$TARGET/$b" "garage:$b"; done
+  echo "Copied postgres and longhorn to $UPLOAD."
+fi
+'@
 $script:KbData['pins.psd1'] = @'
 # Versions and digests for every download the bootstrap makes. Change by PR only.
 # Each pin: Url, Sha256 (64 hex, lower case) and Source (where the digest was read). Every value below was checked
@@ -576,7 +1224,52 @@ $script:KbData['pins.psd1'] = @'
             ExeSha256 = '90a3f6b0f668691bc5b9d7750fdf5e885cafff729e6a5409b8f5bb6ed27fc5db'
             Source    = 'computed by downloading it, 2026-12-06 (1Password publishes no digest); op.exe is Authenticode-signed by AgileBits'
         }
+        # The USB stick backups on the Hyper-V PC. The same versions and digests as the Proxmox host script's
+        # (host/proxmox/claude-proxmox-setup.sh, kb_stick_tools and RESTIC_PIN_*/RCLONE_PIN_*); a test checks they match.
+        # restic-windows and rclone-windows run the PC's nightly job; all eight go onto the stick's tools\.
+        'restic-windows' = @{
+            Url    = 'https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_windows_amd64.zip'
+            Sha256 = 'bba9061c3dce081701ab353ec8cb73a78be73b71a538aad560f2d1067602b7fe'
+            Source = 'host/proxmox/claude-proxmox-setup.sh kb_stick_tools'
+        }
+        'rclone-windows' = @{
+            Url    = 'https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-windows-amd64.zip'
+            Sha256 = 'dd427474e0cdb8bf1461c742340c893f153ec7bede92e5c1c80659248ec1dfa8'
+            Source = 'host/proxmox/claude-proxmox-setup.sh kb_stick_tools'
+        }
+        'stick-restic-linux' = @{
+            Url    = 'https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_linux_amd64.bz2'
+            Sha256 = '0ccd9fa7885074a24603b051e01bf9bd8b5e45d6a1791e9d9887e9e9372107f7'
+            Source = 'host/proxmox/claude-proxmox-setup.sh RESTIC_PIN_LINUX_SHA'
+        }
+        'stick-restic-darwin-arm64' = @{
+            Url    = 'https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_darwin_arm64.bz2'
+            Sha256 = '0962c515acd9fb6937a658e9d8505200f72a6a0c6a2d334c0290b8002377dfb7'
+            Source = 'host/proxmox/claude-proxmox-setup.sh kb_stick_tools'
+        }
+        'stick-restic-darwin-amd64' = @{
+            Url    = 'https://github.com/restic/restic/releases/download/v0.20.0/restic_0.20.0_darwin_amd64.bz2'
+            Sha256 = '21f0070ef2bc6f3da2e33c070628e3e026e5237ba5fcddb1f9e0e8cabdd809d5'
+            Source = 'host/proxmox/claude-proxmox-setup.sh kb_stick_tools'
+        }
+        'stick-rclone-linux' = @{
+            Url    = 'https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-linux-amd64.zip'
+            Sha256 = '76e009a1d5d9325eeec3f9e0f6140c48f7b06a8cc66cec4d8ce8f1024ffa6c31'
+            Source = 'host/proxmox/claude-proxmox-setup.sh RCLONE_PIN_LINUX_SHA'
+        }
+        'stick-rclone-osx-arm64' = @{
+            Url    = 'https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-osx-arm64.zip'
+            Sha256 = 'f8a11796fca19cf93e8f2ea9975c63ce976b48975af3f3ccf734441479eac292'
+            Source = 'host/proxmox/claude-proxmox-setup.sh kb_stick_tools'
+        }
+        'stick-rclone-osx-amd64' = @{
+            Url    = 'https://github.com/rclone/rclone/releases/download/v1.76.1/rclone-v1.76.1-osx-amd64.zip'
+            Sha256 = 'e87e6578a46f1f4fc6c47f06cc998b738c6ef4499ead8409f1a85fef63386213'
+            Source = 'host/proxmox/claude-proxmox-setup.sh kb_stick_tools'
+        }
     }
+    ResticVersion = '0.20.0'
+    RcloneVersion = '1.76.1'
 }
 '@
 
@@ -2198,9 +2891,9 @@ function Remove-KbHvRun([hashtable]$Config) {
     return 0
 }
 
-# The cluster steps (Longhorn's disk among them, after K3s Ready), Cilium, Longhorn's node, Flux (the last cluster steps), then the MCP phase on this
-# target's kubeconfig.
-$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbCiliumSteps -Config $Config -Kubeconfig $k; Get-KbLonghornSteps -Config $Config -Target hyperv -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbMcpSteps -Config $Config -Target (Get-KbHvFiles).Slot -Kubeconfig $k }
+# The cluster steps (Longhorn's disk among them, after K3s Ready), Cilium, Longhorn's node, Flux, the USB stick backups
+# (41-UsbBackupHyperV.ps1, the last cluster steps), then the MCP phase on this target's kubeconfig.
+$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbCiliumSteps -Config $Config -Kubeconfig $k; Get-KbLonghornSteps -Config $Config -Target hyperv -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbUsbBackupHvSteps -Config $Config; Get-KbMcpSteps -Config $Config -Target (Get-KbHvFiles).Slot -Kubeconfig $k }
 $script:KbRemovers['hyperv'] = { param($Config) Remove-KbHvRun $Config }
 if ($null -eq $script:KbNoAdmin) { $script:KbNoAdmin = @{} }
 $script:KbNoAdmin['hyperv'] = { param($Config) Get-KbHvNoAdminBlocker $Config }
@@ -3867,7 +4560,9 @@ function Get-KbLonghornSteps([hashtable]$Config, [string]$Target, [ValidateSet('
 }
 
 # ---- src/39-BackupTunnel.ps1 ----
-# The USB stick backups' tunnel: Proxmox only, kept VMs only, after Flux, on every paste. The Proxmox
+# The USB stick backups' tunnel: kept VMs only, after Flux, on every paste. These three steps are Proxmox's; the
+# Hyper-V PC's own steps (41-UsbBackupHyperV.ps1) reuse the tunnel user step with Set-KbBackupConfig -Target
+# hyperv. The Proxmox
 # host's usb-backup step (host/proxmox/claude-proxmox-setup.sh) makes /etc/kit-backup with the tunnel's SSH key; this
 # step then
 #   1. puts the kit-backup user on the VM: cloud-init/backup-tunnel.sh over the bootstrap's SSH, under sudo, with the
@@ -3880,7 +4575,10 @@ function Get-KbLonghornSteps([hashtable]$Config, [string]$Target, [ValidateSet('
 
 $script:KbBackupClusterIp = '10.43.0.39'
 
-function Set-KbBackupConfig([hashtable]$Config) { $script:KbBackup = @{ Config = $Config } }
+# Target proxmox (this file's three steps) or hyperv (41-UsbBackupHyperV.ps1 reuses the tunnel user step: the key is the
+# PC's own C:\ProgramData\kit-backup\tunnel_ed25519.pub and the VM is reached at its fixed address).
+function Set-KbBackupConfig([hashtable]$Config, [string]$Target = 'proxmox') { $script:KbBackup = @{ Config = $Config; Target = $Target } }
+function Test-KbBackupHv { return ($script:KbBackup -and $script:KbBackup.Target -eq 'hyperv') }
 
 # ---- Seams the tests stand in for.
 # A file under /etc/kit-backup on the host, or $null when it isn't there.
@@ -3896,6 +4594,7 @@ function Get-KbBackupHostFile([string]$Name) {
 function Invoke-KbBackupTunnelNode([string]$Command, [string[]]$Arguments = @()) {
     $body = (Get-KbDataText 'cloud-init/backup-tunnel.sh') -replace "`r`n", "`n"
     $line = ((@('sudo', 'bash', '-s', '--', $Command) + @($Arguments)) | Where-Object { $_ }) -join ' '
+    if (Test-KbBackupHv) { return (Invoke-KbSsh -HostName $script:KbHvConfig.Address -Command $line -InputText $body -TimeoutSec 300) }
     return (Invoke-KbSsh -HostName (Get-KbPxRecord).Address -Command $line -InputText $body -Options @("HostKeyAlias=$((Get-KbPxFiles).Alias)") -TimeoutSec 300)
 }
 
@@ -3905,16 +4604,24 @@ function Invoke-KbBackupKubectl([string[]]$ArgumentList, [string]$InputText) {
 
 # ---- The tunnel key, from the host: @{ Type; Key } or $null.
 function Get-KbBackupTunnelKey {
-    $t = Get-KbBackupHostFile 'tunnel_ed25519.pub'
+    if (Test-KbBackupHv) {
+        $f = Join-Path (Get-KbUsbRoot) 'tunnel_ed25519.pub'
+        $t = if (Test-Path -LiteralPath $f) { [IO.File]::ReadAllText($f) } else { $null }
+        $where = $f
+    } else {
+        $t = Get-KbBackupHostFile 'tunnel_ed25519.pub'
+        $where = "/etc/kit-backup/tunnel_ed25519.pub on $($script:KbPxConfig.ProxmoxHost)"
+    }
     if (-not $t) { return $null }
     $p = @($t.Trim() -split '\s+')
     if ($p.Count -lt 2 -or $p[0] -ne 'ssh-ed25519' -or $p[1] -notmatch '^[A-Za-z0-9+/]+=*$') {
-        throw "/etc/kit-backup/tunnel_ed25519.pub on $($script:KbPxConfig.ProxmoxHost) isn't an ssh-ed25519 public key"
+        throw "$where isn't an ssh-ed25519 public key"
     }
     return @{ Type = $p[0]; Key = $p[1] }
 }
 
 function New-KbBackupNotYet {
+    if (Test-KbBackupHv) { return @{ State = 'skipped'; Reason = 'no tunnel key in C:\ProgramData\kit-backup yet: the USB backup folder step makes it' } }
     return @{ State = 'skipped'; Reason = "no USB stick backups on $($script:KbPxConfig.ProxmoxHost) yet: run the host script's usb-backup step first" }
 }
 
@@ -4348,6 +5055,520 @@ function Get-KbFluxSteps([hashtable]$Config, [string]$Kubeconfig) {
     return $steps
 }
 
+# ---- src/41-UsbBackupHyperV.ps1 ----
+# The USB stick backups on the Hyper-V PC (spec docs/superpowers/specs/2026-12-12-garage-usb-hyperv-design.md,
+# section 4): kept VMs only, after Flux, on every paste. Asked once; every step reads first, so a rerun changes nothing.
+#   USB backup answer    ask "Set up the USB stick backups on this PC? (y/n)" once, kept in the run record (UsbBackup);
+#                        -UsbBackup asks again
+#   USB backup tools     restic and rclone for Windows into C:\ProgramData\kit-backup\bin, checked by sha256
+#   USB backup folder    the folder (SYSTEM and Administrators only), its config, the tunnel's SSH key
+#   USB backup password  the restic password, shown once for 1Password and the Emergency Kit, then DPAPI-protected
+#   USB stick            pick the stick (exFAT, KITBACKUP; never formatted), restic init, the restore files and tools
+#   Backup tunnel user   the VM's forward-only kit-backup user (39-BackupTunnel.ps1, with the PC's own key)
+#   Backup VM on the PC  the VM's address and pinned host key for the nightly job's tunnel
+#   Backup Garage keys   backup-reader, backup-status-writer and drill-writer from Secret garage/garage-keys
+#   Backup alert token   the GitHub token (Credential Manager) into Secret garage/backup-alerts, host hyperv, with the
+#                        issues' label from -AlertLabel (kept in the config as alert_label)
+#   USB backup tasks     the job script and the two SYSTEM tasks, \pcb-kit\KitUsbBackup and \pcb-kit\KitUsbDrill
+# The job itself is bootstrap\hyperv\kit-usb-backup.ps1. No secret is ever on a command line or in the log.
+
+$script:KbUsbKeyNames = @('backup-reader', 'backup-status-writer', 'drill-writer')
+$script:KbUsbTokenTarget = 'pcb-kit/backup/alert-token'
+$script:KbUsbTasks = @(
+    @{ Name = 'KitUsbBackup'; Mode = 'nightly'; Trigger = 'daily 03:30' }
+    @{ Name = 'KitUsbDrill'; Mode = 'drill'; Trigger = 'Sunday 05:00' }
+)
+$script:KbUsbStickFiles = @('RESTORE.md', 'restore.ps1', 'restore.sh')
+
+function Set-KbUsbConfig([hashtable]$Config) { $script:KbUsb = @{ Config = $Config; AskedNow = $false } }
+
+# ---- Seams the tests stand in for.
+function Get-KbUsbRoot { return (Join-Path $env:ProgramData 'kit-backup') }
+# Volumes with a drive letter on a USB disk: @{ Letter; Label; FileSystem; Size; UniqueId }.
+function Get-KbUsbVolumes {
+    $out = @()
+    foreach ($v in @(Get-Volume | Where-Object { $_.DriveLetter })) {
+        $disk = Get-Partition -DriveLetter $v.DriveLetter -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue
+        if (-not $disk -or [string]$disk.BusType -ne 'USB') { continue }
+        $out += @{ Letter = [string]$v.DriveLetter; Label = [string]$v.FileSystemLabel; FileSystem = [string]$v.FileSystem; Size = [long]$v.Size; UniqueId = [string]$v.UniqueId }
+    }
+    return $out
+}
+function Protect-KbUsbFile([string]$Path, [string]$Text) {
+    Add-Type -AssemblyName System.Security
+    $b = [Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes($Text), $null, [Security.Cryptography.DataProtectionScope]::LocalMachine)
+    [IO.File]::WriteAllBytes("$Path.new", $b)
+    Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
+}
+function Unprotect-KbUsbFile([string]$Path) {
+    Add-Type -AssemblyName System.Security
+    $b = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($Path), $null, [Security.Cryptography.DataProtectionScope]::LocalMachine)
+    return [Text.Encoding]::UTF8.GetString($b)
+}
+function Set-KbUsbAcl([string]$Path) { Set-Acl -LiteralPath $Path -AclObject (New-KbUsbAcl) }
+function Test-KbUsbAcl([string]$Path) { return (Test-KbUsbAclObject (Get-Acl -LiteralPath $Path)) }
+function Invoke-KbUsbKubectl([string[]]$ArgumentList, [string]$InputText) {
+    return (Invoke-KbProcess -FilePath (Get-KbKubectlPath) -ArgumentList (@('--kubeconfig', (Get-KbHvFiles).Kubeconfig) + @($ArgumentList)) -InputText $InputText -TimeoutSec 120)
+}
+function Invoke-KbUsbRestic([string[]]$ArgumentList, [hashtable]$Env) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = Join-Path (Get-KbUsbRoot) 'bin\restic.exe'
+    $psi.Arguments = $ArgumentList -join ' '
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    foreach ($k in $Env.Keys) { $psi.EnvironmentVariables[$k] = [string]$Env[$k] }
+    $p = [Diagnostics.Process]::Start($psi)
+    $o = $p.StandardOutput.ReadToEndAsync(); $e = $p.StandardError.ReadToEndAsync()
+    $p.WaitForExit()
+    return @{ Exit = $p.ExitCode; Out = $o.Result; Err = $e.Result }
+}
+function Get-KbUsbTask([string]$Name) { return (Get-ScheduledTask -TaskPath '\pcb-kit\' -TaskName $Name -ErrorAction SilentlyContinue) }
+function Register-KbUsbTask([hashtable]$Task, [string]$Description) {
+    $script = Join-Path (Get-KbUsbRoot) 'kit-usb-backup.ps1'
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`" -Mode $($Task.Mode)"
+    $trigger = if ($Task.Mode -eq 'nightly') { New-ScheduledTaskTrigger -Daily -At '03:30' } else { New-ScheduledTaskTrigger -Weekly -DaysOfWeek Sunday -At '05:00' }
+    $settings = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 3) -MultipleInstances IgnoreNew
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $null = Register-ScheduledTask -TaskPath '\pcb-kit\' -TaskName $Task.Name -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description $Description -Force
+}
+
+# ---- The folder's ACL: inheritance off, full control for SYSTEM and Administrators only.
+function New-KbUsbAcl {
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $admins = New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'
+    $acl.SetOwner($admins)
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid),
+                    'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+    }
+    return $acl
+}
+function Test-KbUsbAclObject($Acl) {
+    if (-not $Acl.AreAccessRulesProtected) { return $false }
+    $rules = @($Acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    $sids = @($rules | ForEach-Object { $_.IdentityReference.Value } | Sort-Object -Unique)
+    if (($sids -join ',') -ne 'S-1-5-18,S-1-5-32-544') { return $false }
+    foreach ($r in $rules) { if ($r.AccessControlType -ne 'Allow' -or $r.FileSystemRights -ne 'FullControl') { return $false } }
+    return $true
+}
+
+# ---- The answer and the gate every later step checks first.
+# The answer is the run record's UsbBackup, yes or no; -Remove forgets it with the record.
+function Get-KbUsbAnswer {
+    $r = Get-KbHvRecord
+    if (-not $r) { return '' }
+    return [string]$r.UsbBackup
+}
+function Get-KbUsbGate {
+    $a = Get-KbUsbAnswer
+    # The folder is open only to SYSTEM and Administrators, and a paste set up for Hyper-V work without UAC runs
+    # unelevated: then skip, never fail, so the rest of the paste (the MCP phase) still runs.
+    if ($a -eq 'yes' -and -not (Test-KbAdmin)) { return @{ State = 'skipped'; Reason = 'the USB stick backups need the paste run as administrator; this run was not elevated, so they were left as they are' } }
+    if ($a -eq 'yes') { return $null }
+    if ($a -eq 'no') { return @{ State = 'skipped'; Reason = 'you said no to USB stick backups on this PC; run the paste with -UsbBackup to set them up' } }
+    return @{ State = 'skipped'; Reason = 'USB stick backups not set up: run the paste at the keyboard to answer' }
+}
+function Test-KbUsbAnswer {
+    if ($script:KbUsb.AskedNow) { return 'done' }
+    $a = Get-KbUsbAnswer
+    if ($a -and -not $script:KbUsb.Config.UsbBackup) { return 'done' }
+    if (-not (Test-KbKeyInput)) { return @{ State = 'skipped'; Reason = 'USB stick backups: no one at the keyboard to answer, so nothing was set up' } }
+    return 'todo'
+}
+function Set-KbUsbAnswer {
+    $r = ([string](Read-KbHost 'Set up the USB stick backups on this PC: a nightly encrypted copy of Garage to the stick? (y/n)')).Trim()
+    $a = if ($r -match '^(y|yes)$') { 'yes' } else { 'no' }
+    $rec = Get-KbHvRecord
+    if (-not $rec) { throw 'this PC has no Hyper-V run record yet, so the answer has nowhere to go' }
+    $rec.UsbBackup = $a
+    Save-KbRunRecord $rec
+    $script:KbUsb.AskedNow = $true
+    Write-KbLine info "USB stick backups: $a"
+}
+
+# ---- Config: key=value, defaults filled in, values the paste owns overwritten.
+function Read-KbUsbKv([string]$Path) {
+    $h = @{}
+    if (Test-Path -LiteralPath $Path) { foreach ($l in [IO.File]::ReadAllLines($Path)) { if ($l -match '^([A-Za-z0-9_.-]+)=(.*)$') { $h[$Matches[1]] = $Matches[2] } } }
+    return $h
+}
+function Write-KbUsbKv([string]$Path, [hashtable]$Values) {
+    $t = (@($Values.Keys | Sort-Object | ForEach-Object { "$_=$($Values[$_])" }) -join "`n") + "`n"
+    [IO.File]::WriteAllText("$Path.new", $t)
+    Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
+}
+function Get-KbUsbConfigPath { return (Join-Path (Get-KbUsbRoot) 'config') }
+function Get-KbUsbDefaults {
+    $g = [long]1073741824
+    return @{ keep_nights = '14'; min_keep = '3'; alert_pct = '80'; read_data_parts = '4'; reserve_min_bytes = [string](10 * $g)
+        pc_reserve_bytes = [string](20 * $g); max_runtime = '3h'; cluster_ip = $script:KbBackupClusterIp; local_port = '13900' }
+}
+
+# ---- Step: tools.
+function Get-KbUsbToolPins {
+    $p = Get-KbPins
+    return @{ restic = $p['restic-windows']; rclone = $p['rclone-windows'] }
+}
+function Get-KbUsbToolsText { $p = Get-KbUsbToolPins; return "restic=$($p.restic.Sha256)`nrclone=$($p.rclone.Sha256)`n" }
+function Test-KbUsbTools {
+    $g = Get-KbUsbGate; if ($g) { return $g }
+    $bin = Join-Path (Get-KbUsbRoot) 'bin'
+    foreach ($f in 'restic.exe', 'rclone.exe', 'versions') { if (-not (Test-Path -LiteralPath (Join-Path $bin $f))) { return 'todo' } }
+    if ([IO.File]::ReadAllText((Join-Path $bin 'versions')) -ne (Get-KbUsbToolsText)) { return 'todo' }
+    return 'done'
+}
+function Set-KbUsbTools {
+    $root = Get-KbUsbRoot
+    if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Force -Path $root | Out-Null; Set-KbUsbAcl $root }
+    $bin = Join-Path $root 'bin'
+    if (-not (Test-Path -LiteralPath $bin)) { New-Item -ItemType Directory -Force -Path $bin | Out-Null }
+    $pins = Get-KbUsbToolPins
+    foreach ($tool in 'restic', 'rclone') {
+        $pin = $pins[$tool]
+        $zip = Save-KbDownload -Pin $pin -Name ([IO.Path]::GetFileName(([Uri]$pin.Url).AbsolutePath))
+        $tmp = Join-Path (Get-KbPaths).Cache "$tool-unzip"
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+        Expand-KbZip $zip $tmp
+        $exe = @(Get-ChildItem -LiteralPath $tmp -Recurse -File -Filter "$tool*.exe")
+        if ($exe.Count -ne 1) { throw "$tool's zip holds $($exe.Count) $tool*.exe files, not one" }
+        Copy-Item -LiteralPath $exe[0].FullName -Destination (Join-Path $bin "$tool.exe") -Force
+        Remove-Item -LiteralPath $tmp -Recurse -Force
+    }
+    [IO.File]::WriteAllText((Join-Path $bin 'versions'), (Get-KbUsbToolsText))
+    Write-KbLine info "restic $((Get-KbPinData).ResticVersion) and rclone $((Get-KbPinData).RcloneVersion) are in $bin"
+}
+
+# ---- Step: folder, config and tunnel key.
+function Test-KbUsbFolder {
+    $g = Get-KbUsbGate; if ($g) { return $g }
+    $root = Get-KbUsbRoot
+    if (-not (Test-Path -LiteralPath $root) -or -not (Test-KbUsbAcl $root)) { return 'todo' }
+    foreach ($f in 'tunnel_ed25519', 'tunnel_ed25519.pub') { if (-not (Test-Path -LiteralPath (Join-Path $root $f))) { return 'todo' } }
+    $c = Read-KbUsbKv (Get-KbUsbConfigPath)
+    foreach ($k in (Get-KbUsbDefaults).Keys) { if (-not $c.ContainsKey($k)) { return 'todo' } }
+    return 'done'
+}
+function Set-KbUsbFolder {
+    $root = Get-KbUsbRoot
+    if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Force -Path $root | Out-Null }
+    Set-KbUsbAcl $root
+    $key = Join-Path $root 'tunnel_ed25519'
+    if (-not (Test-Path -LiteralPath $key)) {
+        foreach ($p in $key, "$key.pub") { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
+        Invoke-KbUsbSshKeygen $key
+        Write-KbLine info "made the tunnel's SSH key ($key.pub)"
+    }
+    $c = Read-KbUsbKv (Get-KbUsbConfigPath)
+    $d = Get-KbUsbDefaults
+    foreach ($k in $d.Keys) { if (-not $c.ContainsKey($k)) { $c[$k] = $d[$k] } }
+    Write-KbUsbKv (Get-KbUsbConfigPath) $c
+}
+function Invoke-KbUsbSshKeygen([string]$Path) {
+    & ssh-keygen.exe -q -t ed25519 -N '""' -C kit-usb-backup@hyperv -f $Path
+    if ($LASTEXITCODE) { throw "ssh-keygen failed (exit $LASTEXITCODE)" }
+}
+
+# ---- Step: the restic password.
+function Get-KbUsbPasswordPath { return (Join-Path (Get-KbUsbRoot) 'restic-password') }
+function Test-KbUsbPassword {
+    $g = Get-KbUsbGate; if ($g) { return $g }
+    if (Test-Path -LiteralPath (Get-KbUsbPasswordPath)) { return 'done' }
+    if (-not (Test-KbKeyInput)) { return @{ State = 'skipped'; Reason = 'the restic password is shown once and needs you at the keyboard; run the paste there' } }
+    return 'todo'
+}
+function New-KbUsbPassword {
+    $b = New-Object byte[] 32
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($b) } finally { $rng.Dispose() }
+    return [Convert]::ToBase64String($b)
+}
+# Straight to the console: never Write-KbLine, which keeps a log.
+function Show-KbUsbSecretBox([string]$Secret) {
+    $lines = @(
+        'The USB stick''s restic password. It is shown this once.'
+        'Save it now in 1Password, entry "Hyper-V PC, USB stick restic password",'
+        'and in the Emergency Kit. Without it nothing on the stick can be read.'
+        ''
+        "    $Secret"
+    )
+    $w = ($lines | Measure-Object Length -Maximum).Maximum + 2
+    Write-Host ('+' + ('-' * $w) + '+') -ForegroundColor Yellow
+    foreach ($l in $lines) { Write-Host ('| ' + $l.PadRight($w - 1) + '|') -ForegroundColor Yellow }
+    Write-Host ('+' + ('-' * $w) + '+') -ForegroundColor Yellow
+}
+function Set-KbUsbPassword {
+    $pw = New-KbUsbPassword
+    Show-KbUsbSecretBox $pw
+    Register-KbSecret $pw
+    $r = ([string](Read-KbHost 'Type stored once it is in 1Password and the Emergency Kit')).Trim()
+    if ($r -ne 'stored') { throw "the restic password wasn't saved (you typed '$r', not stored); the next paste makes a new one" }
+    Protect-KbUsbFile (Get-KbUsbPasswordPath) $pw
+    Write-KbLine info 'the restic password is saved, protected, for the nightly job'
+}
+
+# ---- Step: the stick.
+function Get-KbUsbStickVolume {
+    $id = (Read-KbUsbKv (Get-KbUsbConfigPath))['stick_id']
+    if (-not $id) { return $null }
+    return @(Get-KbUsbVolumes | Where-Object { $_.UniqueId -eq $id })[0]
+}
+# A path on the stick: a seam, since the tests have no drive letter to give it.
+function Get-KbUsbStickPath([string]$Letter, [string]$Rel) { return ("${Letter}:\" + $Rel) }
+function Test-KbUsbStickFormat($Volume) { return ($Volume.FileSystem -eq 'exFAT' -and $Volume.Label -eq 'KITBACKUP') }
+function Get-KbUsbStickTools {
+    $p = Get-KbPins
+    return @(foreach ($n in @(@('restic-windows', 'rclone-windows') + @($p.Keys | Where-Object { $_ -like 'stick-*' } | Sort-Object))) { $p[$n] })
+}
+function Test-KbUsbStickFiles([string]$Letter) {
+    foreach ($f in $script:KbUsbStickFiles) {
+        $p = Get-KbUsbStickPath $Letter $f
+        if (-not (Test-Path -LiteralPath $p)) { return $false }
+        if ([IO.File]::ReadAllText($p) -ne ((Get-KbDataText "hyperv/stick/$f") -replace "`r`n", "`n")) { return $false }
+    }
+    foreach ($t in (Get-KbUsbStickTools)) {
+        $p = Get-KbUsbStickPath $Letter ("tools\" + [IO.Path]::GetFileName(([Uri]$t.Url).AbsolutePath))
+        if (-not (Test-Path -LiteralPath $p) -or (Get-KbSha256 $p) -ne $t.Sha256) { return $false }
+    }
+    return $true
+}
+function Test-KbUsbStick {
+    $g = Get-KbUsbGate; if ($g) { return $g }
+    $id = (Read-KbUsbKv (Get-KbUsbConfigPath))['stick_id']
+    if (-not $id) {
+        if (-not (Test-KbKeyInput)) { return @{ State = 'skipped'; Reason = 'picking the stick needs you at the keyboard; run the paste there' } }
+        return 'todo'
+    }
+    $v = Get-KbUsbStickVolume
+    if (-not $v) { return @{ State = 'skipped'; Reason = "the stick ($id) isn't plugged in; the nightly copy reports it, and the next paste with it in refreshes it" } }
+    if (-not (Test-Path -LiteralPath (Get-KbUsbStickPath $v.Letter 'restic\config'))) { return 'todo' }
+    if (-not (Test-KbUsbStickFiles $v.Letter)) { return 'todo' }
+    return 'done'
+}
+function Select-KbUsbStick {
+    $vols = @(Get-KbUsbVolumes)
+    if (-not $vols.Count) { throw 'no USB drive with a drive letter is plugged in; plug the stick in and run the paste again' }
+    Write-KbLine info 'USB drives:'
+    for ($i = 0; $i -lt $vols.Count; $i++) {
+        $v = $vols[$i]
+        Write-KbLine info ("  {0}. {1}: {2} ({3}, {4:N0} GB)" -f ($i + 1), $v.Letter, $v.Label, $v.FileSystem, ($v.Size / 1e9))
+    }
+    $r = ([string](Read-KbHost "Which is the backup stick? (1-$($vols.Count))")).Trim()
+    $n = 0
+    if (-not [int]::TryParse($r, [ref]$n) -or $n -lt 1 -or $n -gt $vols.Count) { throw "'$r' isn't one of 1 to $($vols.Count); nothing was changed" }
+    return $vols[$n - 1]
+}
+function Set-KbUsbStick {
+    $c = Read-KbUsbKv (Get-KbUsbConfigPath)
+    $v = if ($c['stick_id']) { Get-KbUsbStickVolume } else { Select-KbUsbStick }
+    if (-not (Test-KbUsbStickFormat $v)) {
+        throw ("$($v.Letter): is $($v.FileSystem) labelled '$($v.Label)', not exFAT labelled KITBACKUP. Nothing was changed, and this never formats. " +
+            "If the stick holds nothing you need, format it yourself in an elevated PowerShell, then run the paste again: " +
+            "Format-Volume -DriveLetter $($v.Letter) -FileSystem exFAT -NewFileSystemLabel KITBACKUP")
+    }
+    if ($c['stick_id'] -ne $v.UniqueId) { $c['stick_id'] = $v.UniqueId; Write-KbUsbKv (Get-KbUsbConfigPath) $c; Write-KbLine info "the stick is $($v.Letter): ($($v.UniqueId))" }
+    if (-not (Test-Path -LiteralPath (Get-KbUsbStickPath $v.Letter 'restic\config'))) {
+        $pw = (Unprotect-KbUsbFile (Get-KbUsbPasswordPath)).Trim()
+        Register-KbSecret $pw
+        $r = Invoke-KbUsbRestic @('init', '--repository-version', '2') @{ RESTIC_PASSWORD = $pw; RESTIC_REPOSITORY = "$($v.Letter):\restic" }
+        if ($r.Exit -ne 0) { throw "restic init on $($v.Letter):\restic failed: $(Hide-KbSecret ([string]$r.Err).Trim())" }
+        Write-KbLine info "made the restic repository on $($v.Letter):\restic"
+    }
+    foreach ($f in $script:KbUsbStickFiles) { [IO.File]::WriteAllText((Get-KbUsbStickPath $v.Letter $f), ((Get-KbDataText "hyperv/stick/$f") -replace "`r`n", "`n")) }
+    $tools = Get-KbUsbStickPath $v.Letter 'tools'
+    if (-not (Test-Path -LiteralPath $tools)) { New-Item -ItemType Directory -Force -Path $tools | Out-Null }
+    $sums = @()
+    foreach ($t in (Get-KbUsbStickTools)) {
+        $name = [IO.Path]::GetFileName(([Uri]$t.Url).AbsolutePath)
+        $null = Save-KbDownload -Pin $t -Name $name -Directory $tools
+        $sums += "$($t.Sha256)  $name"
+    }
+    [IO.File]::WriteAllText("$tools\SHA256SUMS", (($sums -join "`n") + "`n"))
+    Write-KbLine info "the stick holds RESTORE.md, restore.ps1, restore.sh and restic and rclone for Windows, Linux and macOS"
+}
+
+# ---- Step: the VM's address and host key for the tunnel.
+function Get-KbUsbKnownHostsText {
+    $addr = [string]$script:KbHvConfig.Address
+    $line = @(Get-KbKnownHostLines | Where-Object { ($_ -split '\s+')[0] -eq $addr })
+    if (-not $line.Count) { throw "the VM's host key isn't in the bootstrap's known_hosts ($addr)" }
+    $p = @($line[0] -split '\s+')
+    return "kit-vm $($p[1]) $($p[2])`n"
+}
+function Test-KbUsbVm {
+    $g = Get-KbUsbGate; if ($g) { return $g }
+    $c = Read-KbUsbKv (Get-KbUsbConfigPath)
+    $kh = Join-Path (Get-KbUsbRoot) 'known_hosts'
+    if ($c['vm_address'] -ne [string]$script:KbHvConfig.Address -or -not (Test-Path -LiteralPath $kh)) { return 'todo' }
+    if ([IO.File]::ReadAllText($kh) -ne (Get-KbUsbKnownHostsText)) { return 'todo' }
+    return 'done'
+}
+function Set-KbUsbVm {
+    [IO.File]::WriteAllText((Join-Path (Get-KbUsbRoot) 'known_hosts'), (Get-KbUsbKnownHostsText))
+    $c = Read-KbUsbKv (Get-KbUsbConfigPath); $c['vm_address'] = [string]$script:KbHvConfig.Address; Write-KbUsbKv (Get-KbUsbConfigPath) $c
+    Write-KbLine info "the nightly job's tunnel goes to kit-backup@$($script:KbHvConfig.Address), its host key pinned"
+}
+
+# ---- Step: Garage's three host keys, from the cluster.
+function Get-KbUsbGarageKeysText {
+    $ns = Invoke-KbUsbKubectl -ArgumentList @('get', 'namespace', 'garage', '-o', 'name', '--request-timeout=20s')
+    if ($ns.Exit -ne 0) {
+        if ([string]$ns.Err -match 'NotFound|not found') { return @{ State = 'skipped'; Reason = 'Flux hasn''t made the garage namespace yet; the next paste copies the keys' } }
+        return (New-KbUnknown "kubectl get namespace garage: $(Hide-KbSecret ([string]$ns.Err).Trim())")
+    }
+    $r = Invoke-KbUsbKubectl -ArgumentList @('get', 'secret', 'garage-keys', '-n', 'garage', '-o', 'json', '--request-timeout=20s')
+    if ($r.Exit -ne 0) {
+        if ([string]$r.Err -match 'NotFound|not found') { return @{ State = 'skipped'; Reason = 'Secret garage/garage-keys isn''t there yet; the next paste copies the keys' } }
+        return (New-KbUnknown "kubectl get secret garage-keys: $(Hide-KbSecret ([string]$r.Err).Trim())")
+    }
+    $data = (ConvertFrom-Json $r.Out).data
+    $lines = @()
+    foreach ($k in $script:KbUsbKeyNames) {
+        foreach ($part in 'id', 'secret') {
+            $p = $data.PSObject.Properties["$k-$part"]
+            if (-not $p) { return (New-KbUnknown "Secret garage/garage-keys has no $k-$part") }
+            $v = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$p.Value)).Trim()
+            Register-KbSecret $v
+            $lines += "$k-$part=$v"
+        }
+    }
+    return (($lines -join "`n") + "`n")
+}
+function Test-KbUsbGarageKeys {
+    $g = Get-KbUsbGate; if ($g) { return $g }
+    $want = Get-KbUsbGarageKeysText
+    if ($want -isnot [string]) { return $want }
+    $f = Join-Path (Get-KbUsbRoot) 'garage-keys'
+    if (-not (Test-Path -LiteralPath $f)) { return 'todo' }
+    $have = try { Unprotect-KbUsbFile $f } catch { '' }
+    if ($have -ne $want) { return 'todo' }
+    return 'done'
+}
+function Set-KbUsbGarageKeys {
+    $want = Get-KbUsbGarageKeysText
+    if ($want -isnot [string]) { throw "the Garage keys can't be read: $($want.Reason)" }
+    Protect-KbUsbFile (Join-Path (Get-KbUsbRoot) 'garage-keys') $want
+    Write-KbLine info "copied backup-reader, backup-status-writer and drill-writer from Secret garage/garage-keys, protected"
+}
+
+# ---- Step: the alert token into the cluster, with host hyperv and the issues' label.
+# The label is -AlertLabel, kept as alert_label in the PC's config so a later paste needs it no more (the Proxmox
+# host's config holds its own the same way). This file is public, so it names no label itself; none means no label.
+function Get-KbUsbLabel {
+    $l = [string]$script:KbUsb.Config.AlertLabel
+    if (-not $l) { $l = [string](Read-KbUsbKv (Get-KbUsbConfigPath))['alert_label'] }
+    $l = $l.Trim()
+    if ($l -notmatch '^[A-Za-z0-9 _.-]{0,50}$') { throw "the alert label isn't a plain label: $l" }
+    return $l
+}
+function Get-KbUsbToken {
+    $s = Get-KbSecret $script:KbUsbTokenTarget
+    if ($null -eq $s) { return $null }
+    $t = (ConvertFrom-KbSecureString $s).Trim()
+    if (-not $t) { return $null }
+    Register-KbSecret $t
+    return $t
+}
+function Test-KbUsbToken {
+    $g = Get-KbUsbGate; if ($g) { return $g }
+    $ns = Invoke-KbUsbKubectl -ArgumentList @('get', 'namespace', 'garage', '-o', 'name', '--request-timeout=20s')
+    if ($ns.Exit -ne 0) {
+        if ([string]$ns.Err -match 'NotFound|not found') { return @{ State = 'skipped'; Reason = 'Flux hasn''t made the garage namespace yet; the next paste copies the alert token' } }
+        return (New-KbUnknown "kubectl get namespace garage: $(Hide-KbSecret ([string]$ns.Err).Trim())")
+    }
+    $t = Get-KbUsbToken
+    if (-not $t) {
+        if (-not (Test-KbKeyInput)) { return @{ State = 'skipped'; Reason = "no alert token in Credential Manager ($script:KbUsbTokenTarget) yet; run the paste at the keyboard to paste it" } }
+        return 'todo'
+    }
+    $r = Invoke-KbUsbKubectl -ArgumentList @('get', 'secret', 'backup-alerts', '-n', 'garage', '-o', 'jsonpath={.data.token} {.data.label} {.data.host}', '--request-timeout=20s')
+    if ($r.Exit -ne 0) {
+        if ([string]$r.Err -match 'NotFound|not found') { return 'todo' }
+        return (New-KbUnknown "kubectl get secret backup-alerts: $(Hide-KbSecret ([string]$r.Err).Trim())")
+    }
+    $parts = @(([string]$r.Out).Trim() -split ' ') + @('', '', '')
+    $have = @(foreach ($p in $parts[0..2]) { try { [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($p)) } catch { '' } })
+    $label = Get-KbUsbLabel
+    if ($have[0] -eq $t -and $have[1] -eq $label -and $have[2] -eq 'hyperv' -and [string](Read-KbUsbKv (Get-KbUsbConfigPath))['alert_label'] -eq $label) { return 'done' }
+    return 'todo'
+}
+function Set-KbUsbToken {
+    $t = Get-KbUsbToken
+    if (-not $t) {
+        $s = Read-KbSecureHost 'The stick alerts'' GitHub token (Issues read and write on JeffBasso/pcb-design-kit; kept encrypted in Credential Manager)'
+        $t = (ConvertFrom-KbSecureString $s).Trim()
+        if (-not $t) { throw 'no token pasted; the next paste asks again' }
+        Register-KbSecret $t
+        Set-KbSecret -Target $script:KbUsbTokenTarget -Value $s
+    }
+    if ($t -match '["\\\r\n]') { throw 'the alert token holds a quote, a backslash or a newline' }
+    $label = Get-KbUsbLabel
+    $yaml = @(
+        'apiVersion: v1'
+        'kind: Secret'
+        'metadata:'
+        '  name: backup-alerts'
+        '  namespace: garage'
+        '  labels:'
+        '    app.kubernetes.io/managed-by: kit-bootstrap'
+        'type: Opaque'
+        'stringData:'
+        "  token: `"$t`""
+        "  label: `"$label`""
+        '  host: "hyperv"'
+    ) -join "`n"
+    $r = Invoke-KbUsbKubectl -ArgumentList @('apply', '-f', '-') -InputText ($yaml + "`n")
+    if ($r.Exit -ne 0) { throw "kubectl apply of Secret garage/backup-alerts failed: $(Hide-KbSecret ([string]$r.Err).Trim())" }
+    $c = Read-KbUsbKv (Get-KbUsbConfigPath)
+    if ([string]$c['alert_label'] -ne $label) { $c['alert_label'] = $label; Write-KbUsbKv (Get-KbUsbConfigPath) $c }
+    $what = if ($label) { "label $label" } else { 'no label: run the paste once with -AlertLabel <label> to give the issues one' }
+    Write-KbLine info "copied the alert token into Secret garage/backup-alerts (host hyperv, $what)"
+}
+
+# ---- Step: the job script and the two tasks.
+function Get-KbUsbJobText { return ((Get-KbDataText 'hyperv/kit-usb-backup.ps1') -replace "`r?`n", "`r`n") }
+function Get-KbUsbTaskDescription {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $h = -join ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes((Get-KbUsbJobText))) | ForEach-Object { $_.ToString('x2') }) } finally { $sha.Dispose() }
+    return "pcb-kit USB stick backup: C:\ProgramData\kit-backup\kit-usb-backup.ps1 sha256=$h settings=v1"
+}
+function Test-KbUsbTasks {
+    $g = Get-KbUsbGate; if ($g) { return $g }
+    $f = Join-Path (Get-KbUsbRoot) 'kit-usb-backup.ps1'
+    if (-not (Test-Path -LiteralPath $f) -or [IO.File]::ReadAllText($f) -ne (Get-KbUsbJobText)) { return 'todo' }
+    $want = Get-KbUsbTaskDescription
+    foreach ($t in $script:KbUsbTasks) {
+        $have = Get-KbUsbTask $t.Name
+        if (-not $have -or [string]$have.Description -ne $want) { return 'todo' }
+    }
+    return 'done'
+}
+function Set-KbUsbTasks {
+    [IO.File]::WriteAllText((Join-Path (Get-KbUsbRoot) 'kit-usb-backup.ps1'), (Get-KbUsbJobText), (New-Object Text.UTF8Encoding $true))
+    $d = Get-KbUsbTaskDescription
+    foreach ($t in $script:KbUsbTasks) {
+        Register-KbUsbTask $t $d
+        Write-KbLine info "task \pcb-kit\$($t.Name): $($t.Trigger), as SYSTEM, wakes the PC, runs late after a missed start"
+    }
+}
+
+function Get-KbUsbBackupHvSteps([hashtable]$Config) {
+    Set-KbUsbConfig $Config
+    Set-KbBackupConfig $Config 'hyperv'
+    if ($Config.Throwaway) { return @() }
+    return @(
+        (New-KbStep -Name 'USB backup answer' -Phase cluster -Check { Test-KbUsbAnswer } -Do { Set-KbUsbAnswer })
+        (New-KbStep -Name 'USB backup tools' -Phase cluster -Check { Test-KbUsbTools } -Do { Set-KbUsbTools })
+        (New-KbStep -Name 'USB backup folder' -Phase cluster -Check { Test-KbUsbFolder } -Do { Set-KbUsbFolder })
+        (New-KbStep -Name 'USB backup password' -Phase cluster -Check { Test-KbUsbPassword } -Do { Set-KbUsbPassword })
+        (New-KbStep -Name 'USB stick' -Phase cluster -Check { Test-KbUsbStick } -Do { Set-KbUsbStick })
+        (New-KbStep -Name 'Backup tunnel user' -Phase cluster -Check { $g = Get-KbUsbGate; if ($g) { $g } else { Test-KbBackupTunnelUser } } -Do { Set-KbBackupTunnelUser })
+        (New-KbStep -Name 'Backup VM on the PC' -Phase cluster -Check { Test-KbUsbVm } -Do { Set-KbUsbVm })
+        (New-KbStep -Name 'Backup Garage keys' -Phase cluster -Check { Test-KbUsbGarageKeys } -Do { Set-KbUsbGarageKeys })
+        (New-KbStep -Name 'Backup alert token' -Phase cluster -Check { Test-KbUsbToken } -Do { Set-KbUsbToken })
+        (New-KbStep -Name 'USB backup tasks' -Phase cluster -Check { Test-KbUsbTasks } -Do { Set-KbUsbTasks })
+    )
+}
+
 # ---- src/99-Main.ps1 ----
 # The run, from the script's bound parameters to its exit code. build.ps1 ends
 # the built file with the call; from source, tests call Invoke-KbMain directly. A3 and B1 add their targets to
@@ -4387,6 +5608,9 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         $config.Temperament = $temperament
         $config.Environment = $environment
         $config.RemoveData = [bool]$Bound['RemoveData']
+        $config.UsbBackup = [bool]$Bound['UsbBackup']   # Hyper-V: ask the USB stick backup question again
+        $config.AlertLabel = [string]$Bound['AlertLabel']   # Hyper-V: the stick alert issues' label, kept once given
+        if ($config.AlertLabel -notmatch '^[A-Za-z0-9 _.-]{0,50}$') { Write-KbLine fail "-AlertLabel must be a plain label (letters, digits, space, _ . -), not '$($config.AlertLabel)'; nothing was changed"; return 1 }
 
         # Hyper-V needs admin, unless the target says this PC is set up for its work without it; the Proxmox
         # target runs over SSH as the user. -WhatIf only looks.

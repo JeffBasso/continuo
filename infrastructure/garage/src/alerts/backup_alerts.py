@@ -1,7 +1,8 @@
-"""The USB stick's alerts (spec 6.7): a CronJob in garage reads the Proxmox host's two status
-objects from backup-status, keeps one issue open per ongoing incident (found again by a marker in its body,
-so a repeat comments instead of filing a second), closes it when the next good result arrives, and exports the
-numbers as OTel gauges (OTLP/HTTP when OTEL_EXPORTER_OTLP_ENDPOINT is set, else one log line each).
+"""The USB stick's alerts (spec 6.7): a CronJob in garage reads its host's two status objects from
+backup-status (<host>.json and drill.json; BACKUP_HOST proxmox, the default, or hyperv), keeps one issue
+open per ongoing incident (found again by a marker in its body, so a repeat comments instead of filing a second),
+closes it when the next good result arrives, and exports the numbers as OTel gauges (OTLP/HTTP when
+OTEL_EXPORTER_OTLP_ENDPOINT is set, else one log line each), each with its host.
 
 Standard library only. Env: S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY (backup-status-reader), GITHUB_REPO,
 GITHUB_TOKEN (optional: without it the job reports and files nothing), GITHUB_LABEL (optional: the issues' label),
@@ -28,7 +29,42 @@ TITLES = {
     "token-expiring": "stick: alert token expiring",
 }
 MARK = "<!-- kit-usb-incident: {} -->"
-MARK_RE = re.compile(r"<!-- kit-usb-incident: ([a-z-]+) -->")
+MARK_RE = re.compile(r"<!-- kit-usb-incident: (?:([a-z]+)/)?([a-z-]+) -->")
+
+# The host whose copy this cluster's job watches: Secret backup-alerts' optional `host`, missing = proxmox.
+# Proxmox keeps the unprefixed markers and "stick:" titles it shipped with, so its open issues still match; every
+# other host's markers carry the host, so two clusters filing into one repository never touch each other's issues.
+HOSTS = {
+    "proxmox": {
+        "title": "stick", "where": "the Proxmox host",
+        "night": "the Proxmox host's kit-usb-backup.timer (systemctl status kit-usb-backup)",
+        "drill": "the Proxmox host's kit-usb-drill.timer",
+        "token": "paste it into the host script's step 10 and run the Proxmox paste",
+    },
+    "hyperv": {
+        "title": "stick (Hyper-V PC)", "where": "the PC",
+        "night": "the PC's KitUsbBackup task (Get-ScheduledTaskInfo -TaskPath \\pcb-kit\\ -TaskName KitUsbBackup)"
+                 " and C:\\ProgramData\\kit-backup\\log",
+        "drill": "the PC's KitUsbDrill task (Get-ScheduledTaskInfo -TaskPath \\pcb-kit\\ -TaskName KitUsbDrill)",
+        "token": "and paste it into the Hyper-V paste when it asks (remove the old one from Credential Manager,"
+                 " pcb-kit/backup/alert-token, first)",
+    },
+}
+
+
+def host_of(env) -> str:
+    h = (env.get("BACKUP_HOST") or "proxmox").strip()
+    if h not in HOSTS:
+        raise ValueError(f"BACKUP_HOST is {h!r}; it must be one of {', '.join(HOSTS)}")
+    return h
+
+
+def marker(host, inc) -> str:
+    return MARK.format(inc if host == "proxmox" else f"{host}/{inc}")
+
+
+def title(host, inc) -> str:
+    return TITLES[inc].replace("stick", HOSTS[host]["title"], 1)
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 DRILL_FAILED = {"restore-failed", "mismatch", "check-failed", "error"}
 
@@ -62,13 +98,14 @@ def parse_time(s) -> dt.datetime | None:
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
 
-def incidents(proxmox, drill, now, cfg, read_error=None, token_expiry=None) -> dict[str, str]:
-    """Incident id -> what to say about it, for each spec 6.7 row that holds now."""
+def incidents(proxmox, drill, now, cfg, read_error=None, token_expiry=None, host="proxmox") -> dict[str, str]:
+    """Incident id -> what to say about it, for each spec 6.7 row that holds now. `proxmox` is the night's status
+    for whichever host this job watches (the name is the original one)."""
+    h = HOSTS[host]
     out: dict[str, str] = {}
     if token_expiry is not None and token_expiry - now <= dt.timedelta(days=cfg.token_days):
         out["token-expiring"] = (f"The stick alerts' GitHub token expires {token_expiry:%Y-%m-%d}. Make a new one "
-                                 "(Issues read and write on JeffBasso/pcb-design-kit, one year), paste it into the "
-                                 "host script's step 10 and run the Proxmox paste.")
+                                 f"(Issues read and write on JeffBasso/pcb-design-kit, one year), {h['token']}.")
     if read_error:
         out["cant-read-status"] = f"The alert job couldn't read backup-status from Garage: {read_error}"
         return out
@@ -77,11 +114,11 @@ def incidents(proxmox, drill, now, cfg, read_error=None, token_expiry=None) -> d
     if ran is None or now - ran > dt.timedelta(hours=cfg.stale_night_hours):
         out["no-copy"] = ("No nightly copy has reported since "
                           f"{ran:%Y-%m-%d %H:%M} UTC." if ran else "No nightly copy has ever reported.") + \
-                         " Check the Proxmox host's kit-usb-backup.timer (systemctl status kit-usb-backup)."
+                         f" Check {h['night']}."
     elif p.get("result") in ("error", "no-space"):
         out["copy-failed"] = f"The {ran:%Y-%m-%d} night ended `{p.get('result')}`: {p.get('error') or 'no message'}"
     elif p.get("result") == "missing" and int(p.get("missing_nights") or 0) >= cfg.missing_days:
-        out["missing"] = f"The stick hasn't been plugged into the Proxmox host for {p.get('missing_nights')} nights."
+        out["missing"] = f"The stick hasn't been plugged into {h['where']} for {p.get('missing_nights')} nights."
     pct = p.get("stick_used_pct")
     if pct is not None and float(pct) >= cfg.alert_pct:
         out["nearly-full"] = f"The stick is {pct} % full (alert at {cfg.alert_pct:g} %). Fit a bigger stick."
@@ -90,20 +127,24 @@ def incidents(proxmox, drill, now, cfg, read_error=None, token_expiry=None) -> d
     if dran is None or now - dran > dt.timedelta(days=cfg.stale_drill_days):
         out["no-drill"] = (f"No restore drill has reported since {dran:%Y-%m-%d}." if dran
                            else "No restore drill has ever reported.") + \
-                          " Check the Proxmox host's kit-usb-drill.timer."
+                          f" Check {h['drill']}."
     elif d.get("drill_result") in DRILL_FAILED:
         out["drill-failed"] = (f"The {dran:%Y-%m-%d} drill ended `{d.get('drill_result')}`: "
                                f"{d.get('error') or 'no message'}")
     return out
 
 
-def incident_of(body) -> str | None:
+def incident_of(body, host="proxmox") -> str | None:
+    """The incident id in an issue body, when its marker is this host's (no prefix = proxmox)."""
     m = MARK_RE.search(body or "")
-    return m.group(1) if m else None
+    if not m or (m.group(1) or "proxmox") != host:
+        return None
+    return m.group(2)
 
 
-def reconcile(gh, open_now: dict[str, str]) -> list[str]:
-    """Files, comments on and closes issues so exactly the incidents in open_now are open."""
+def reconcile(gh, open_now: dict[str, str], host="proxmox") -> list[str]:
+    """Files, comments on and closes issues so exactly the incidents in open_now are open. gh.open_incidents()
+    returns only this host's issues."""
     actions = []
     existing = gh.open_incidents()
     for inc, text in sorted(open_now.items()):
@@ -111,8 +152,8 @@ def reconcile(gh, open_now: dict[str, str]) -> list[str]:
             gh.comment(existing[inc], f"Still happening ({dt.date.today():%Y-%m-%d}): {text}")
             actions.append(f"commented on #{existing[inc]} ({inc})")
         else:
-            n = gh.create(TITLES[inc], f"{MARK.format(inc)}\n{text}\n\nFiled by the USB stick's alert job. "
-                                       "It closes this issue itself once the next good result arrives.")
+            n = gh.create(title(host, inc), f"{marker(host, inc)}\n{text}\n\nFiled by the USB stick's alert job. "
+                                            "It closes this issue itself once the next good result arrives.")
             actions.append(f"opened #{n} ({inc})")
     if "cant-read-status" in open_now:
         return actions   # nothing else can be checked, so nothing else is closed
@@ -160,10 +201,10 @@ def s3_get(env, bucket, key):
 
 
 def read_statuses(env):
-    """(proxmox, drill, read_error)."""
+    """(the host's night status, drill, read_error): backup-status/<host>.json and drill.json."""
     out = []
     try:
-        for key in ("proxmox.json", "drill.json"):
+        for key in (f"{host_of(env)}.json", "drill.json"):
             raw = s3_get(env, "backup-status", key)
             try:
                 out.append(json.loads(raw) if raw is not None else None)
@@ -187,8 +228,8 @@ def parse_token_expiry(value) -> dt.datetime | None:
 
 
 class GitHub:
-    def __init__(self, token, repo, api="https://api.github.com", label=""):
-        self.token, self.repo, self.api, self.label = token, repo, api.rstrip("/"), label
+    def __init__(self, token, repo, api="https://api.github.com", label="", host="proxmox"):
+        self.token, self.repo, self.api, self.label, self.host = token, repo, api.rstrip("/"), label, host
         self.login = None
         self.expiry = None
 
@@ -218,7 +259,7 @@ class GitHub:
             q = urllib.parse.urlencode(q)
             issues, _ = self._call("GET", f"/repos/{self.repo}/issues?{q}")
             for i in issues:
-                inc = incident_of(i.get("body"))
+                inc = incident_of(i.get("body"), self.host)
                 if inc and "pull_request" not in i:
                     out.setdefault(inc, i["number"])
             if len(issues) < 100:
@@ -257,7 +298,7 @@ def metrics(proxmox, drill) -> list[tuple[str, float]]:
     return out
 
 
-def export(points, env, now) -> None:
+def export(points, env, now, host="proxmox") -> None:
     endpoint = env.get("OTEL_EXPORTER_OTLP_ENDPOINT")
     if not endpoint:
         for name, value in points:
@@ -265,7 +306,8 @@ def export(points, env, now) -> None:
         return
     ns = str(int(now.timestamp() * 1e9))
     body = {"resourceMetrics": [{
-        "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "kit-usb-backup"}}]},
+        "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "kit-usb-backup"}},
+                                    {"key": "host", "value": {"stringValue": host}}]},
         "scopeMetrics": [{"scope": {"name": "backup_alerts"}, "metrics": [
             {"name": n, "gauge": {"dataPoints": [{"asDouble": float(v), "timeUnixNano": ns}]}} for n, v in points]}]}]}
     req = urllib.request.Request(endpoint.rstrip("/") + "/v1/metrics", data=json.dumps(body).encode(),
@@ -278,25 +320,26 @@ def export(points, env, now) -> None:
 def main(now=None, env=None) -> int:
     env = os.environ if env is None else env
     now = now or dt.datetime.now(dt.timezone.utc)
+    host = host_of(env)
     proxmox, drill, read_error = read_statuses(env)
     gh = None
     if env.get("GITHUB_TOKEN"):
         gh = GitHub(env["GITHUB_TOKEN"], env.get("GITHUB_REPO", "JeffBasso/pcb-design-kit"),
-                    env.get("GITHUB_API", "https://api.github.com"), env.get("GITHUB_LABEL", ""))
+                    env.get("GITHUB_API", "https://api.github.com"), env.get("GITHUB_LABEL", ""), host)
         gh.whoami()
-    found = incidents(proxmox, drill, now, Cfg.from_env(env), read_error, gh.expiry if gh else None)
+    found = incidents(proxmox, drill, now, Cfg.from_env(env), read_error, gh.expiry if gh else None, host)
     for inc, text in sorted(found.items()):
-        print(f"{TITLES[inc]}: {text}")
+        print(f"{title(host, inc)}: {text}")
     if not found:
-        print("stick: all good")
+        print(f"{HOSTS[host]['title']}: all good")
     try:
-        export(metrics(proxmox, drill), env, now)
+        export(metrics(proxmox, drill), env, now, host)
     except Exception as e:  # noqa: BLE001 - the gauges never stop the alerts
         print(f"couldn't push the gauges: {e}", file=sys.stderr)
     if gh is None:
         print("no GitHub token: filed nothing")
         return 0
-    for a in reconcile(gh, found):
+    for a in reconcile(gh, found, host):
         print(a)
     return 0
 
