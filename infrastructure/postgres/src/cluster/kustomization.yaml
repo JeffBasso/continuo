@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The live cluster, where its backups go, its nightly backup, and who may reach it. Needs the operator, the plugin,
+# Longhorn, Garage's postgres bucket and the Secrets postgres-app, postgres-drill and postgres-s3.
+resources:
+  - networkpolicy.yaml
+  - objectstore.yaml
+  - cluster.yaml
+  - scheduledbackup.yaml

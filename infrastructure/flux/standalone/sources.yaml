@@ -282,3 +282,161 @@ spec:
   postBuild:
     substitute:
       GARAGE_ALERTS_SCHEDULE: "0 7 * * *"
+---
+# cert-manager, only for the Barman Cloud plugin's mTLS (Postgres's own TLS is CloudNativePG's). Never pruned: its
+# CRDs hold the plugin's certificates.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cert-manager
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cilium
+  interval: 1h
+  timeout: 10m
+  path: ./infrastructure/cert-manager/src/release
+  prune: false
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+---
+# The CloudNativePG operator. Never pruned: its CRDs hold the Postgres clusters.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cloudnative-pg
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cilium
+  interval: 1h
+  timeout: 10m
+  path: ./infrastructure/cloudnative-pg/src/release
+  prune: false
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+---
+# The Barman Cloud plugin, Postgres's backups: needs cert-manager for its mTLS and the operator. Never pruned: its
+# CRDs hold the ObjectStores.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: cloudnative-pg-plugin
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cert-manager
+    - name: cloudnative-pg
+  interval: 1h
+  timeout: 10m
+  path: ./infrastructure/cloudnative-pg/src/plugin
+  prune: false
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+---
+# Postgres, in four stages. First its passwords, made in the cluster when missing (a cluster with a private repo
+# brings them with SOPS instead and has no postgres-keys).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: postgres-keys
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cilium
+  interval: 1h
+  path: ./infrastructure/postgres/src/keys
+  prune: true
+  wait: true
+  force: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+---
+# The cluster, its object store, nightly backup and network policy. Never pruned: taking it out of Git must not delete
+# the database. A throwaway's volume is half of prod's 10 GiB.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: postgres
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: longhorn-jobs
+    - name: garage-setup
+    - name: garage-keys
+    - name: cloudnative-pg-plugin
+    - name: postgres-keys
+  interval: 1h
+  timeout: 20m
+  path: ./infrastructure/postgres/src/cluster
+  prune: false
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      PG_INSTANCES: "1"
+      PG_STORAGE_SIZE: "5Gi"
+      PG_MEMORY_REQUEST: "512Mi"
+      PG_MEMORY_LIMIT: "1Gi"
+      PG_RETENTION: "14d"
+      PG_BACKUP_SCHEDULE: "0 0 7 * * *"
+      PG_METRICS_NAMESPACE: "observability"
+---
+# The canary's schema (a Job) and its nightly row. force: a changed SQL file recreates the Job.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: postgres-canary
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: postgres
+  interval: 1h
+  timeout: 10m
+  path: ./infrastructure/postgres/src/canary
+  prune: true
+  wait: true
+  force: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      PG_CANARY_SCHEDULE: "30 0 * * *"
+      KIT_TZ: "America/Chicago"
+---
+# The weekly restore drill. Suspended here: a cluster with no private repo has no stick copy and files no alerts
+# (Chainsaw runs the drill itself). A private repo sets PG_DRILL_SUSPEND "false".
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: postgres-drill
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: postgres-canary
+  interval: 1h
+  timeout: 10m
+  path: ./infrastructure/postgres/src/drill
+  prune: true
+  wait: true
+  force: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      PG_DRILL_SUSPEND: "true"
+      PG_DRILL_SCHEDULE: "0 9 * * 0"
+      PG_DRILL_STICK: "true"
+      PG_STORAGE_SIZE: "5Gi"
+      KIT_TZ: "America/Chicago"

@@ -1,0 +1,52 @@
+# cert-manager is installed: its HelmRelease is Ready and the controller, webhook and cainjector are Available.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: installed
+spec:
+  description: cert-manager's HelmRelease is Ready and its three Deployments are Available.
+  timeouts:
+    assert: 5m
+  steps:
+    - name: the release
+      try:
+        - assert:
+            resource:
+              apiVersion: helm.toolkit.fluxcd.io/v2
+              kind: HelmRelease
+              metadata:
+                name: cert-manager
+                namespace: cert-manager
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+    - name: three Deployments
+      try:
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: cert-manager
+                namespace: cert-manager
+              status:
+                availableReplicas: 1
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: cert-manager-webhook
+                namespace: cert-manager
+              status:
+                availableReplicas: 1
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: cert-manager-cainjector
+                namespace: cert-manager
+              status:
+                availableReplicas: 1

@@ -8,6 +8,8 @@
     "backup-status-writer": {"backup-status": "rw"},
     "drill-writer": {"drill-restore": "rw"},
     "backup-status-reader": {"backup-status": "r"},
-    "drill-reader": {"drill-restore": "r"}
+    "drill-reader": {"drill-restore": "r"},
+    "postgres-drill-reader": {"postgres": "r", "drill-restore": "r"},
+    "postgres-drill-status": {"backup-status": "rw"}
   }
 }

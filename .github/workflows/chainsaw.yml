@@ -31,8 +31,11 @@ permissions: {}
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
+    # The VM image's own Ubuntu (noble), not ubuntu-latest: on 26.04 Postgres's pg_ctl got "Permission denied"
+    # signalling its own postmaster and socket connections hung (most likely the host's AppArmor), on a host the
+    # platform never runs.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60   # Postgres and its restore drill add about 15 minutes
     permissions:
       statuses: write
       contents: read

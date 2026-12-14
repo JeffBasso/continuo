@@ -1,0 +1,75 @@
+# cert-manager v1.21.3, installed only for the Barman Cloud plugin's mTLS (the plugin brings its own self-signed
+# Issuer and Certificates). No ClusterIssuer, no ACME, nothing for Postgres's own TLS, which stays on CloudNativePG's
+# certificates. One replica of each part; every image by digest; the CRDs come with the chart and stay if it goes.
+# Memory: limits with room over upstream's measured use (it sets none); an OOM-killed part never gets Ready.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: cert-manager
+  namespace: cert-manager
+spec:
+  interval: 1h
+  timeout: 10m
+  chart:
+    spec:
+      chart: cert-manager
+      version: "v1.21.3"
+      sourceRef:
+        kind: HelmRepository
+        name: jetstack
+  install:
+    remediation:
+      retries: 3
+  upgrade:
+    remediation:
+      retries: 3
+  values:
+    crds:
+      enabled: true
+      keep: true
+    replicaCount: 1
+    image:
+      repository: quay.io/jetstack/cert-manager-controller
+      digest: sha256:9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc
+    resources:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+    # With no ServiceMonitor the chart annotates the controller pod prometheus.io/scrape, port 9402 and path /metrics
+    # itself; the same keys in podAnnotations would be duplicates, which Helm refuses at install.
+    prometheus:
+      enabled: true
+      servicemonitor:
+        enabled: false
+      podmonitor:
+        enabled: false
+    webhook:
+      replicaCount: 1
+      image:
+        repository: quay.io/jetstack/cert-manager-webhook
+        digest: sha256:055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          memory: 128Mi
+    cainjector:
+      replicaCount: 1
+      image:
+        repository: quay.io/jetstack/cert-manager-cainjector
+        digest: sha256:083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f
+      resources:
+        requests:
+          cpu: 10m
+          memory: 64Mi
+        limits:
+          memory: 256Mi
+    acmesolver:
+      image:
+        repository: quay.io/jetstack/cert-manager-acmesolver
+        digest: sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7
+    startupapicheck:
+      enabled: false

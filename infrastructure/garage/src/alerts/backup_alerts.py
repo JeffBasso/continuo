@@ -2,7 +2,8 @@
 backup-status (<host>.json and drill.json; BACKUP_HOST proxmox, the default, or hyperv), keeps one issue
 open per ongoing incident (found again by a marker in its body, so a repeat comments instead of filing a second),
 closes it when the next good result arrives, and exports the numbers as OTel gauges (OTLP/HTTP when
-OTEL_EXPORTER_OTLP_ENDPOINT is set, else one log line each), each with its host.
+OTEL_EXPORTER_OTLP_ENDPOINT is set, else one log line each), each with its host. It also reads
+postgres-drill.json, which Postgres's weekly restore drill writes, and reports it the same way.
 
 Standard library only. Env: S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY (backup-status-reader), GITHUB_REPO,
 GITHUB_TOKEN (optional: without it the job reports and files nothing), GITHUB_LABEL (optional: the issues' label),
@@ -28,6 +29,9 @@ TITLES = {
     "cant-read-status": "stick: can't read status", "missing": "stick: missing",
     "token-expiring": "stick: alert token expiring",
 }
+# Postgres's weekly restore drill writes backup-status/postgres-drill.json; this job reports it too.
+PG_TITLES = {"postgres-drill-failed": "postgres: restore drill failed",
+             "postgres-drill-stale": "postgres: no passing drill in 8 days"}
 MARK = "<!-- kit-usb-incident: {} -->"
 MARK_RE = re.compile(r"<!-- kit-usb-incident: (?:([a-z]+)/)?([a-z-]+) -->")
 
@@ -64,6 +68,8 @@ def marker(host, inc) -> str:
 
 
 def title(host, inc) -> str:
+    if inc in PG_TITLES:   # "postgres: ..." on Proxmox, "postgres (Hyper-V PC): ..." elsewhere
+        return PG_TITLES[inc].replace("postgres", HOSTS[host]["title"].replace("stick", "postgres", 1), 1)
     return TITLES[inc].replace("stick", HOSTS[host]["title"], 1)
 EMPTY_SHA = hashlib.sha256(b"").hexdigest()
 DRILL_FAILED = {"restore-failed", "mismatch", "check-failed", "error"}
@@ -134,6 +140,27 @@ def incidents(proxmox, drill, now, cfg, read_error=None, token_expiry=None, host
     return out
 
 
+def postgres_incidents(pg, now, cfg) -> dict[str, str]:
+    """Postgres's drill: none without a status (no Postgres here, or its drill is off)."""
+    if pg is None:
+        return {}
+    out: dict[str, str] = {}
+    logs = ("Open the drill's log: `kubectl -n postgres-drill get jobs` then "
+            "`kubectl -n postgres-drill logs job/<the newest>`.")
+    if pg.get("result") == "failed":
+        failures = pg.get("failures") or ["no failure recorded"]
+        out["postgres-drill-failed"] = (f"The restore drill scheduled for {pg.get('scheduled_for') or 'an unknown time'} "
+                                        "failed:\n" + "".join(f"- {f}\n" for f in failures) + logs)
+    last_ok, installed = parse_time(pg.get("last_ok")), parse_time(pg.get("installed_at"))
+    since = last_ok or installed
+    if since is None or now - since > dt.timedelta(days=cfg.stale_drill_days):
+        out["postgres-drill-stale"] = ((f"Postgres's restore drill last passed {last_ok:%Y-%m-%d}." if last_ok else
+                                        "Postgres's restore drill has never passed"
+                                        + (f" since it was installed {installed:%Y-%m-%d}." if installed else "."))
+                                       + " " + logs)
+    return out
+
+
 def incident_of(body, host="proxmox") -> str | None:
     """The incident id in an issue body, when its marker is this host's (no prefix = proxmox)."""
     m = MARK_RE.search(body or "")
@@ -152,7 +179,7 @@ def reconcile(gh, open_now: dict[str, str], host="proxmox") -> list[str]:
             gh.comment(existing[inc], f"Still happening ({dt.date.today():%Y-%m-%d}): {text}")
             actions.append(f"commented on #{existing[inc]} ({inc})")
         else:
-            n = gh.create(title(host, inc), f"{marker(host, inc)}\n{text}\n\nFiled by the USB stick's alert job. "
+            n = gh.create(title(host, inc), f"{marker(host, inc)}\n{text}\n\nFiled by the backup alert job. "
                                             "It closes this issue itself once the next good result arrives.")
             actions.append(f"opened #{n} ({inc})")
     if "cant-read-status" in open_now:
@@ -213,6 +240,17 @@ def read_statuses(env):
     except Exception as e:  # noqa: BLE001 - any failure here is the cant-read-status incident
         return None, None, str(e) or type(e).__name__
     return out[0], out[1], None
+
+
+def read_pg_status(env):
+    """(postgres-drill.json or None, read_error)."""
+    try:
+        raw = s3_get(env, "backup-status", "postgres-drill.json")
+        return (json.loads(raw) if raw is not None else None), None
+    except ValueError:
+        return None, "backup-status/postgres-drill.json isn't JSON"
+    except Exception as e:  # noqa: BLE001 - any failure here is the cant-read-status incident
+        return None, str(e) or type(e).__name__
 
 
 # ---------- GitHub ----------
@@ -298,6 +336,16 @@ def metrics(proxmox, drill) -> list[tuple[str, float]]:
     return out
 
 
+def postgres_metrics(pg) -> list[tuple[str, float]]:
+    out = []
+    pg = pg or {}
+    if parse_time(pg.get("last_ok")):
+        out.append(("kit_postgres_drill_last_success_timestamp", parse_time(pg["last_ok"]).timestamp()))
+    if pg.get("duration_seconds") is not None:
+        out.append(("kit_postgres_drill_duration_seconds", pg["duration_seconds"]))
+    return out
+
+
 def export(points, env, now, host="proxmox") -> None:
     endpoint = env.get("OTEL_EXPORTER_OTLP_ENDPOINT")
     if not endpoint:
@@ -322,18 +370,24 @@ def main(now=None, env=None) -> int:
     now = now or dt.datetime.now(dt.timezone.utc)
     host = host_of(env)
     proxmox, drill, read_error = read_statuses(env)
+    pg, pg_error = (None, None) if read_error else read_pg_status(env)
     gh = None
     if env.get("GITHUB_TOKEN"):
         gh = GitHub(env["GITHUB_TOKEN"], env.get("GITHUB_REPO", "JeffBasso/pcb-design-kit"),
                     env.get("GITHUB_API", "https://api.github.com"), env.get("GITHUB_LABEL", ""), host)
         gh.whoami()
-    found = incidents(proxmox, drill, now, Cfg.from_env(env), read_error, gh.expiry if gh else None, host)
+    cfg = Cfg.from_env(env)
+    found = incidents(proxmox, drill, now, cfg, read_error, gh.expiry if gh else None, host)
+    if pg_error:   # the stick's rows still count; reconcile closes nothing this run
+        found["cant-read-status"] = f"The alert job couldn't read backup-status from Garage: {pg_error}"
+    elif read_error is None:
+        found.update(postgres_incidents(pg, now, cfg))
     for inc, text in sorted(found.items()):
         print(f"{title(host, inc)}: {text}")
     if not found:
         print(f"{HOSTS[host]['title']}: all good")
     try:
-        export(metrics(proxmox, drill), env, now, host)
+        export(metrics(proxmox, drill) + postgres_metrics(pg), env, now, host)
     except Exception as e:  # noqa: BLE001 - the gauges never stop the alerts
         print(f"couldn't push the gauges: {e}", file=sys.stderr)
     if gh is None:

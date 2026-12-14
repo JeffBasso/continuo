@@ -1,0 +1,50 @@
+# The Barman Cloud plugin v0.16.0 (chart 0.9.0), CloudNativePG's supported backup path: WAL archiving and base backups
+# to an object store, through a sidecar it injects into each instance pod. It runs beside the operator in cnpg-system
+# (where the operator looks for it), with its own self-signed Issuer and the two Certificates cert-manager issues for
+# the operator-plugin mTLS. Both images by digest; the sidecar's memory is set per ObjectStore.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: plugin-barman-cloud
+  namespace: cnpg-system
+spec:
+  dependsOn:
+    - name: cloudnative-pg
+      namespace: cnpg-system
+  interval: 1h
+  timeout: 10m
+  chart:
+    spec:
+      chart: plugin-barman-cloud
+      version: "0.9.0"
+      sourceRef:
+        kind: HelmRepository
+        name: cloudnative-pg
+  install:
+    crds: Create
+    remediation:
+      retries: 3
+  upgrade:
+    crds: CreateReplace
+    remediation:
+      retries: 3
+  values:
+    replicaCount: 1
+    image:
+      registry: ghcr.io
+      repository: cloudnative-pg/plugin-barman-cloud
+      tag: v0.16.0@sha256:6404a416718bd7aad943c67a25a7bb20d0558b43edfeab0bf167f013ca435882
+    sidecarImage:
+      registry: ghcr.io
+      repository: cloudnative-pg/plugin-barman-cloud-sidecar
+      tag: v0.16.0@sha256:c669259e20ed1e11fad821f735c396c19d929985aa05b9544b13ecc8b5a386d0
+    certificate:
+      createIssuer: true
+      createClientCertificate: true
+      createServerCertificate: true
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        memory: 128Mi

@@ -3,10 +3,12 @@
   garage/garage-secrets          rpcSecret (64 hex), adminToken, metricsToken
   garage/garage-keys             <key>-id (GK + 24 hex) and <key>-secret (64 hex) for every key in KEYS
   longhorn-system/longhorn-garage  longhorn-writer's key and the garage-s3 endpoint, for Longhorn's backup target
+  postgres/postgres-s3           postgres-writer's key, for Postgres's WAL archive and base backups
+  postgres-drill/postgres-drill-s3  postgres-drill-reader's and postgres-drill-status's keys, for the restore drill
 
 --apply (the garage-keys Job): creates each one that is missing, through the API with the Job's service account,
-and never changes one that exists. longhorn-garage always carries the longhorn-writer key garage-keys really holds.
---print: the three as YAML on stdout, fresh values, for a private repo's SOPS files (pipe it to sops, never to disk).
+and never changes one that exists. The last three always carry the keys garage-keys really holds.
+--print: the five as YAML on stdout, fresh values, for a private repo's SOPS files (pipe it to sops, never to disk).
 Standard library only.
 """
 import argparse
@@ -21,10 +23,11 @@ import urllib.request
 from pathlib import Path
 
 S3_ENDPOINT = "http://garage-s3.garage.svc.cluster.local:3900"
+S3_REGION = "garage"   # Garage's s3_region: a signed request naming another region is refused
 SA = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 # The setup's plan.json keys, in its order (a test keeps the two the same).
 KEYS = ["postgres-writer", "longhorn-writer", "chainsaw", "backup-reader", "backup-status-writer", "drill-writer",
-        "backup-status-reader", "drill-reader"]
+        "backup-status-reader", "drill-reader", "postgres-drill-reader", "postgres-drill-status"]
 
 
 def _secret(ns: str, name: str, data: dict) -> dict:
@@ -37,16 +40,40 @@ def _longhorn(kid: str, secret: str) -> dict:
                    {"AWS_ACCESS_KEY_ID": kid, "AWS_SECRET_ACCESS_KEY": secret, "AWS_ENDPOINTS": S3_ENDPOINT})
 
 
+def _postgres_s3(kv: dict) -> dict:
+    return _secret("postgres", "postgres-s3",
+                   {"ACCESS_KEY_ID": kv["postgres-writer-id"], "ACCESS_SECRET_KEY": kv["postgres-writer-secret"],
+                    "REGION": S3_REGION})
+
+
+def _postgres_drill_s3(kv: dict) -> dict:
+    return _secret("postgres-drill", "postgres-drill-s3",
+                   {"REGION": S3_REGION,
+                    "READER_ACCESS_KEY_ID": kv["postgres-drill-reader-id"],
+                    "READER_ACCESS_SECRET_KEY": kv["postgres-drill-reader-secret"],
+                    "STATUS_ACCESS_KEY_ID": kv["postgres-drill-status-id"],
+                    "STATUS_ACCESS_SECRET_KEY": kv["postgres-drill-status-secret"]})
+
+
+# Secrets made from garage-keys' values: their name -> (builder, the keys they need).
+DERIVED = {
+    "longhorn-garage": (lambda kv: _longhorn(kv["longhorn-writer-id"], kv["longhorn-writer-secret"]),
+                        ["longhorn-writer"]),
+    "postgres-s3": (_postgres_s3, ["postgres-writer"]),
+    "postgres-drill-s3": (_postgres_drill_s3, ["postgres-drill-reader", "postgres-drill-status"]),
+}
+
+
 def make_secrets(keys: list[str]) -> list[dict]:
-    """Fresh values for the three Secrets, in the order they are applied."""
+    """Fresh values for the five Secrets, in the order they are applied."""
     core = {"rpcSecret": secrets.token_hex(32), "adminToken": secrets.token_urlsafe(32),
             "metricsToken": secrets.token_urlsafe(32)}
     kv = {}
     for k in keys:
         kv[f"{k}-id"] = "GK" + secrets.token_hex(12)
         kv[f"{k}-secret"] = secrets.token_hex(32)
-    return [_secret("garage", "garage-secrets", core), _secret("garage", "garage-keys", kv),
-            _longhorn(kv["longhorn-writer-id"], kv["longhorn-writer-secret"])]
+    return [_secret("garage", "garage-secrets", core), _secret("garage", "garage-keys", kv)] + \
+        [build(kv) for build, _ in DERIVED.values()]
 
 
 def _request(url: str, token: str, ctx, method: str, body: dict | None = None):
@@ -64,8 +91,14 @@ def apply(api: str, token: str, ctx, wanted: list[dict]) -> list[str]:
     out, kept_keys = [], None   # kept_keys: garage-keys as the cluster already holds it
     for s in wanted:
         ns, name = s["metadata"]["namespace"], s["metadata"]["name"]
-        if name == "longhorn-garage" and kept_keys is not None:
-            s = _longhorn(kept_keys["longhorn-writer-id"], kept_keys["longhorn-writer-secret"])
+        if name in DERIVED and kept_keys is not None:
+            build, needs = DERIVED[name]
+            missing = [k for k in needs if f"{k}-id" not in kept_keys or f"{k}-secret" not in kept_keys]
+            if missing:
+                # A garage-keys made before the key was added: say so and go on (the others still matter).
+                out.append(f"{ns}/{name}: skipped, garage-keys holds no {', '.join(missing)} key")
+                continue
+            s = build(kept_keys)
         code, _ = _request(f"{api}/api/v1/namespaces/{ns}/secrets", token, ctx, "POST", s)
         if code == 201:
             out.append(f"{ns}/{name}: created")

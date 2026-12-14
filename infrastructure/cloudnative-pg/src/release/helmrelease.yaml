@@ -1,0 +1,45 @@
+# The CloudNativePG operator 1.31.0 (chart 0.30.0): one replica, a 256 Mi limit, its CRDs with the chart, the image by
+# digest. 1.31 is the last minor with the built-in Barman backups; backups here use the Barman Cloud plugin instead
+# (src/plugin), so the operator can follow upstream past 1.32. Metrics on 8080, annotated for a scraper.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: cloudnative-pg
+  namespace: cnpg-system
+spec:
+  interval: 1h
+  timeout: 10m
+  chart:
+    spec:
+      chart: cloudnative-pg
+      version: "0.30.0"
+      sourceRef:
+        kind: HelmRepository
+        name: cloudnative-pg
+  install:
+    crds: Create
+    remediation:
+      retries: 3
+  upgrade:
+    crds: CreateReplace
+    remediation:
+      retries: 3
+  values:
+    replicaCount: 1
+    image:
+      repository: ghcr.io/cloudnative-pg/cloudnative-pg
+      tag: 1.31.0@sha256:6ed63fb1eabc68487e1abdc5ca70973ccb8caced885f887a8953f0260ca9293e
+    crds:
+      create: true
+    resources:
+      requests:
+        cpu: 50m
+        memory: 128Mi
+      limits:
+        memory: 256Mi
+    monitoring:
+      podMonitorEnabled: false
+    podAnnotations:
+      prometheus.io/scrape: "true"
+      prometheus.io/port: "8080"
+      prometheus.io/path: /metrics

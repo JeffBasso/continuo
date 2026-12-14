@@ -1,0 +1,11 @@
+# The weekly restore drill's namespace: its throwaway clusters and their check pods. Pod Security restricted;
+# kit.postgres/client=true so its check pods reach the throwaways' port 5432.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: postgres-drill
+  labels:
+    kit.postgres/client: "true"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

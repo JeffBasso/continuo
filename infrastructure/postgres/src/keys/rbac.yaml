@@ -1,0 +1,59 @@
+# The postgres-keys Job may create Secrets in postgres and postgres-drill, and read back only postgres/postgres-drill
+# (to copy its password). It can't update, patch or delete any Secret, so it can never change one that exists.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: postgres-keys
+  namespace: postgres
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: postgres-keys
+  namespace: postgres
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["postgres-drill"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: postgres-keys
+  namespace: postgres
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: postgres-keys
+subjects:
+  - kind: ServiceAccount
+    name: postgres-keys
+    namespace: postgres
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: postgres-keys
+  namespace: postgres-drill
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: postgres-keys
+  namespace: postgres-drill
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: postgres-keys
+subjects:
+  - kind: ServiceAccount
+    name: postgres-keys
+    namespace: postgres

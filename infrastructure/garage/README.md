@@ -12,17 +12,20 @@ buckets and keys backups need, Longhorn's backups pointed at it, and metrics for
   the bearer token is `metricsToken`).
 - `src/setup/`: the setup Job. `garage_setup.py` brings Garage to `plan.json` through the admin API: the layout, the
   buckets, every key imported with its grants, and the quotas. It never deletes or narrows anything; drift is printed.
-- `src/keys/`: only for a cluster with no private repo. A Job (`garage_keys.py --apply`) makes the three Secrets below
-  when they are missing and never changes one that exists.
+- `src/keys/`: only for a cluster with no private repo. A Job (`garage_keys.py --apply`) makes the five Secrets below
+  when they are missing and never changes one that exists. The `postgres` and `postgres-drill` namespaces must exist.
 - `src/longhorn/`: Longhorn's default BackupTarget, `s3://longhorn@garage/` with Secret `longhorn-garage`.
 - `src/alerts/`: the USB stick's alert CronJob (`backup_alerts.py`, daily at `GARAGE_ALERTS_SCHEDULE`). A host that
   copies `postgres` and `longhorn` to a USB stick writes `backup-status/<host>.json` (`proxmox.json` or
   `hyperv.json`) and `drill.json`; the job reads them with `backup-status-reader`, keeps one issue open per ongoing
   incident (`stick: copy failed`, `no copy`, `nearly full`, `drill failed`, `no drill`, `can't read status`, `missing`,
-  `alert token expiring`; on Hyper-V `stick (Hyper-V PC): ...`) and closes it on the next good result. It files
-  nothing without the optional Secret `backup-alerts` (key `token`; key `label`, if there, labels the issues; key
-  `host`, `proxmox` when missing, says which host it watches). Each host's issues carry its own marker, so two
-  clusters filing into one repository never touch each other's. Its gauges, with a `host` attribute, go to
+  `alert token expiring`; on Hyper-V `stick (Hyper-V PC): ...`) and closes it on the next good result. It also reads
+  `postgres-drill.json`, which Postgres's weekly restore drill writes, and keeps `postgres: restore drill failed` and
+  `postgres: no passing drill in 8 days` the same way (`postgres (Hyper-V PC): ...` on Hyper-V; nothing without that
+  object). It files nothing without the optional Secret `backup-alerts` (key `token`; key `label`, if there, labels
+  the issues; key `host`, `proxmox` when missing, says which host it watches). Each host's issues carry its own
+  marker, so two clusters filing into one repository never touch each other's. Its gauges, with a `host` attribute,
+  go to
   `OTEL_EXPORTER_OTLP_ENDPOINT` when set, else to its log.
 - `tests/chainsaw/`: `installed`, `buckets`, `longhorn-backup`, `alerts` (against a fake GitHub; the real status
   objects are put back). `tests/vendor.sh` checks the pins against upstream;
@@ -39,6 +42,8 @@ buckets and keys backups need, Longhorn's backups pointed at it, and metrics for
 | `drill-writer` | read, write `drill-restore` |
 | `backup-status-reader` | read `backup-status` |
 | `drill-reader` | read `drill-restore` |
+| `postgres-drill-reader` | read `postgres`, `drill-restore` (Postgres's restore drill) |
+| `postgres-drill-status` | read, write `backup-status` (the drill's `postgres-drill.json`) |
 
 ## Secrets
 | Secret | Keys |
@@ -47,6 +52,11 @@ buckets and keys backups need, Longhorn's backups pointed at it, and metrics for
 | `garage/garage-keys` | `<key>-id` (`GK` + 24 hex) and `<key>-secret` (64 hex), for each key above |
 | `garage/backup-alerts` | optional: `token`, the alert job's GitHub token (Issues read and write on one repo), `label`, the issues' label, and `host`, `proxmox` (the default) or `hyperv` |
 | `longhorn-system/longhorn-garage` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` (`longhorn-writer`'s), `AWS_ENDPOINTS` (`http://garage-s3.garage.svc.cluster.local:3900`) |
+| `postgres/postgres-s3` | `ACCESS_KEY_ID`, `ACCESS_SECRET_KEY` (`postgres-writer`'s), `REGION` (`garage`) |
+| `postgres-drill/postgres-drill-s3` | `REGION` (`garage`), `READER_ACCESS_KEY_ID`, `READER_ACCESS_SECRET_KEY` (`postgres-drill-reader`'s), `STATUS_ACCESS_KEY_ID`, `STATUS_ACCESS_SECRET_KEY` (`postgres-drill-status`'s) |
+
+The last three always carry the keys `garage-keys` holds. A `garage-keys` made before a key was added makes the Job skip
+the Secret that needs it, with a line saying so.
 
 A private repo brings them SOPS-encrypted: `python3 src/keys/garage_keys.py --print | sops --encrypt ...` makes fresh
 values without writing them to disk.

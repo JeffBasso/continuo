@@ -1,0 +1,48 @@
+# What the drill restores from, read-only (postgres-drill-reader's key: it can't write either bucket):
+#   drill-restore: the stick's copy, which the Proxmox host's Sunday 05:00 drill restores from restic into
+#     drill-restore/postgres/ (the postgres bucket's layout, so serverName postgres finds it);
+#   postgres-live: the live archive the cluster writes.
+# No retention policy: the plugin never deletes through them.
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: drill-restore
+  namespace: postgres-drill
+spec:
+  configuration:
+    destinationPath: s3://drill-restore/postgres/
+    endpointURL: http://garage-s3.garage.svc.cluster.local:3900
+    s3Credentials:
+      accessKeyId:
+        name: postgres-drill-s3
+        key: READER_ACCESS_KEY_ID
+      secretAccessKey:
+        name: postgres-drill-s3
+        key: READER_ACCESS_SECRET_KEY
+      region:
+        name: postgres-drill-s3
+        key: REGION
+    wal:
+      maxParallel: 2
+---
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: postgres-live
+  namespace: postgres-drill
+spec:
+  configuration:
+    destinationPath: s3://postgres/
+    endpointURL: http://garage-s3.garage.svc.cluster.local:3900
+    s3Credentials:
+      accessKeyId:
+        name: postgres-drill-s3
+        key: READER_ACCESS_KEY_ID
+      secretAccessKey:
+        name: postgres-drill-s3
+        key: READER_ACCESS_SECRET_KEY
+      region:
+        name: postgres-drill-s3
+        key: REGION
+    wal:
+      maxParallel: 2

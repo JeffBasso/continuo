@@ -1,0 +1,37 @@
+# Who may reach the instance pods: Postgres (5432) only from namespaces labelled kit.postgres/client=true (this one
+# carries it), the instance's status port (8000) only from the operator's namespace, metrics (9187) only from the
+# collector's namespace (PG_METRICS_NAMESPACE). Egress is open (Garage, the API server, the plugin).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-instances
+  namespace: postgres
+spec:
+  podSelector:
+    matchExpressions:
+      - key: cnpg.io/cluster
+        operator: Exists
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: 5432
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kit.postgres/client: "true"
+    - ports:
+        - port: 8000
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+    - ports:
+        - port: 9187
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: "${PG_METRICS_NAMESPACE:=observability}"

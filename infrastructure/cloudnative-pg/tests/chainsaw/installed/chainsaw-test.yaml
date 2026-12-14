@@ -1,0 +1,75 @@
+# CloudNativePG is installed: the operator and the Barman Cloud plugin are Ready and Available, and cert-manager has
+# issued the plugin's two mTLS certificates. No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: installed
+spec:
+  description: The operator and the plugin are Available and the plugin's certificates are Ready.
+  timeouts:
+    assert: 5m
+  steps:
+    - name: the releases
+      try:
+        - assert:
+            resource:
+              apiVersion: helm.toolkit.fluxcd.io/v2
+              kind: HelmRelease
+              metadata:
+                name: cloudnative-pg
+                namespace: cnpg-system
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: helm.toolkit.fluxcd.io/v2
+              kind: HelmRelease
+              metadata:
+                name: plugin-barman-cloud
+                namespace: cnpg-system
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+    - name: the operator and the plugin run
+      try:
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: cloudnative-pg
+                namespace: cnpg-system
+              status:
+                availableReplicas: 1
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: plugin-barman-cloud
+                namespace: cnpg-system
+              status:
+                availableReplicas: 1
+    - name: the plugin's certificates
+      try:
+        - assert:
+            resource:
+              apiVersion: cert-manager.io/v1
+              kind: Certificate
+              metadata:
+                name: barman-cloud-client
+                namespace: cnpg-system
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: cert-manager.io/v1
+              kind: Certificate
+              metadata:
+                name: barman-cloud-server
+                namespace: cnpg-system
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'

@@ -1,5 +1,5 @@
-# The garage-keys Job may create Secrets in garage and longhorn-system, and read back only garage-keys. It can't
-# update, patch or delete any Secret, so it can never change one that exists.
+# The garage-keys Job may create Secrets in garage, longhorn-system, postgres and postgres-drill, and read back only
+# garage-keys. It can't update, patch or delete any Secret, so it can never change one that exists.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -49,6 +49,54 @@ kind: RoleBinding
 metadata:
   name: garage-keys
   namespace: longhorn-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: garage-keys
+subjects:
+  - kind: ServiceAccount
+    name: garage-keys
+    namespace: garage
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: garage-keys
+  namespace: postgres
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: garage-keys
+  namespace: postgres
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: garage-keys
+subjects:
+  - kind: ServiceAccount
+    name: garage-keys
+    namespace: garage
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: garage-keys
+  namespace: postgres-drill
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: garage-keys
+  namespace: postgres-drill
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role

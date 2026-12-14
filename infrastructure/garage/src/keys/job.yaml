@@ -1,4 +1,5 @@
-# Makes garage-secrets, garage-keys and longhorn-garage when they are missing (garage_keys.py --apply).
+# Makes garage-secrets, garage-keys, longhorn-garage, postgres-s3 and postgres-drill-s3 when they are missing
+# (garage_keys.py --apply).
 apiVersion: batch/v1
 kind: Job
 metadata:

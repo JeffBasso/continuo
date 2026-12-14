@@ -1,0 +1,36 @@
+# Where the live cluster's backups go: Garage's postgres bucket, in-cluster over plain HTTP like Longhorn's target, with
+# postgres-writer's key (Secret postgres-s3). Base backups uncompressed, so the nightly restic copy to the USB stick
+# deduplicates them across nights; WAL compressed with zstd. Kept PG_RETENTION (14 days). Garage has no server-side
+# encryption; the stick copy is restic-encrypted.
+apiVersion: barmancloud.cnpg.io/v1
+kind: ObjectStore
+metadata:
+  name: postgres-garage
+  namespace: postgres
+spec:
+  retentionPolicy: "${PG_RETENTION:=14d}"
+  configuration:
+    destinationPath: s3://postgres/
+    endpointURL: http://garage-s3.garage.svc.cluster.local:3900
+    s3Credentials:
+      accessKeyId:
+        name: postgres-s3
+        key: ACCESS_KEY_ID
+      secretAccessKey:
+        name: postgres-s3
+        key: ACCESS_SECRET_KEY
+      region:
+        name: postgres-s3
+        key: REGION
+    wal:
+      compression: zstd
+      maxParallel: 2
+    data:
+      jobs: 2
+  instanceSidecarConfiguration:
+    resources:
+      requests:
+        cpu: 10m
+        memory: 64Mi
+      limits:
+        memory: 256Mi

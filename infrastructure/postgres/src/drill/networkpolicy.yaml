@@ -1,0 +1,36 @@
+# The throwaway clusters' pods: Postgres (5432) only from client namespaces (this one: the drill's check pods), the
+# status port (8000) only from the operator, metrics (9187) only from the collector's namespace.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: drill-instances
+  namespace: postgres-drill
+spec:
+  podSelector:
+    matchExpressions:
+      - key: cnpg.io/cluster
+        operator: Exists
+  policyTypes:
+    - Ingress
+  ingress:
+    - ports:
+        - port: 5432
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kit.postgres/client: "true"
+    - ports:
+        - port: 8000
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+    - ports:
+        - port: 9187
+          protocol: TCP
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: "${PG_METRICS_NAMESPACE:=observability}"

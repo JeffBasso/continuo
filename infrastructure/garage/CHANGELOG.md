@@ -3,6 +3,9 @@
 Releases are tagged `garage-v<n>`.
 
 ## Unreleased
+- Postgres: keys `postgres-drill-reader` (read `postgres`, `drill-restore`) and `postgres-drill-status` (read,
+  write `backup-status`); the garage-keys Job also makes `postgres/postgres-s3` and `postgres-drill/postgres-drill-s3`;
+  `backup-alerts` reports the drill's `postgres-drill.json` (two incidents and two gauges).
 - First release: Garage v2.6.0 from its own chart (pinned by commit), image by digest, one pod with
   `replication_factor = 1` on Longhorn, its volumes in no Longhorn recurring job; `garage-s3` on a fixed clusterIP;
   `garage-admin` and `garage-metrics`.

@@ -1,0 +1,62 @@
+# The restore drill works end to end (spec 5.8): two canary rows and a WAL switch, then drill.py runs as a Job made
+# from the CronJob (suspended in the standalone entry), with the stick step off (a throwaway has no USB stick). It
+# restores the live archive into a throwaway and finds the newest canary, restores to a moment between the two
+# canaries and finds only the first, cleans up its throwaways and exits 0. No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: drill
+spec:
+  description: Two canaries, then the real drill restores from Garage, does a point-in-time restore and cleans up.
+  timeouts:
+    exec: 50m
+    cleanup: 5m
+  steps:
+    - name: two canary rows, archived
+      try:
+        - script:
+            content: |
+              set -eu
+              for n in 1 2; do
+                kubectl -n postgres create job "chainsaw-canary-$n" --from=cronjob/postgres-canary > /dev/null
+                kubectl -n postgres wait --for=condition=Complete "job/chainsaw-canary-$n" --timeout=300s
+                kubectl -n postgres logs "job/chainsaw-canary-$n"
+                sleep 5
+              done
+              primary="$(kubectl -n postgres get pods -l cnpg.io/cluster=postgres,cnpg.io/instanceRole=primary -o jsonpath='{.items[0].metadata.name}')"
+              wal="$(kubectl -n postgres exec "$primary" -c postgres -- psql -X -At -c 'SELECT pg_walfile_name(pg_switch_wal())')"
+              echo "switched WAL at $wal; waiting for it to reach Garage"
+              for _ in $(seq 1 60); do
+                got="$(kubectl -n postgres exec "$primary" -c postgres -- psql -X -At -c "SELECT coalesce(last_archived_wal >= '$wal', false) FROM pg_stat_archiver")"
+                [ "$got" = t ] && { echo "✔ $wal archived"; exit 0; }
+                sleep 5
+              done
+              echo "WAL $wal wasn't archived:"
+              kubectl -n postgres exec "$primary" -c postgres -- psql -X -c 'SELECT * FROM pg_stat_archiver' || true
+              exit 1
+    - name: the drill passes
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n postgres-drill create job chainsaw-drill --from=cronjob/postgres-drill --dry-run=client -o json |
+                jq '.spec.template.spec.containers[0].env |= (map(if .name == "DRILL_STICK" then .value = "stick=false" else . end)
+                    + [{"name": "DRILL_READY_TIMEOUT", "value": "1200"}])' |
+                kubectl apply -f - > /dev/null
+              result=""
+              for _ in $(seq 1 540); do
+                s="$(kubectl -n postgres-drill get job chainsaw-drill -o jsonpath='{.status.succeeded}/{.status.failed}')"
+                case "$s" in 1/*) result=passed; break ;; */1) result=failed; break ;; esac
+                sleep 5
+              done
+              kubectl -n postgres-drill logs job/chainsaw-drill || true
+              [ "$result" = passed ] || { echo "the drill ${result:-didn't finish}"; exit 1; }
+              left="$(kubectl -n postgres-drill get clusters.postgresql.cnpg.io,pvc -l kit.postgres/drill=true -o name)"
+              [ -z "$left" ] || { echo "the drill left: $left"; exit 1; }
+              echo "✔ the drill passed and cleaned up"
+      cleanup:
+        - script:
+            content: |
+              kubectl -n postgres-drill delete job chainsaw-drill --ignore-not-found --wait=false
+              kubectl -n postgres delete job chainsaw-canary-1 chainsaw-canary-2 --ignore-not-found --wait=false
+              kubectl -n postgres-drill delete clusters.postgresql.cnpg.io,pods,pvc -l kit.postgres/drill=true --ignore-not-found --wait=false

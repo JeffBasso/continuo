@@ -1,0 +1,17 @@
+# The nightly base backup, through the plugin, to postgres-garage. ScheduledBackup has no time zone and runs in UTC:
+# the default, 07:00 UTC, is 01:00 in America/Chicago (02:00 in summer), well before the Proxmox host's 03:30 copy to
+# the stick. immediate: a new cluster has a base backup at once. Six-field cron (seconds first).
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: postgres-nightly
+  namespace: postgres
+spec:
+  schedule: "${PG_BACKUP_SCHEDULE:=0 0 7 * * *}"
+  backupOwnerReference: self
+  immediate: true
+  method: plugin
+  pluginConfiguration:
+    name: barman-cloud.cloudnative-pg.io
+  cluster:
+    name: postgres

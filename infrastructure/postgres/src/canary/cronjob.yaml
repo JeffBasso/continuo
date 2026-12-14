@@ -1,0 +1,88 @@
+# The canary: nightly (PG_CANARY_SCHEDULE in KIT_TZ, before the base backup), as drill over TLS with verify-full, one row
+# whose note is this pod's name. A failed canary has no alert of its own: the weekly drill finds no fresh row.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-canary
+  namespace: postgres
+spec:
+  schedule: "${PG_CANARY_SCHEDULE:=30 0 * * *}"
+  timeZone: "${KIT_TZ:=America/Chicago}"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: postgres-canary
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 26
+            runAsGroup: 26
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: canary
+              image: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie@sha256:1c9eaa2c2ac01df8deb789cd992f50d5814fa5b47e97e9ee83849638bd62c93f
+              command: ["psql", "-X", "-At", "-f", "/sql/canary.sql"]
+              env:
+                - name: POD
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.name
+                - name: PGHOST
+                  value: postgres-rw.postgres.svc
+                - name: PGDATABASE
+                  value: continuo
+                - name: PGSSLMODE
+                  value: verify-full
+                - name: PGSSLROOTCERT
+                  value: /ca/ca.crt
+                - name: PGCONNECT_TIMEOUT
+                  value: "10"
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-drill
+                      key: username
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef:
+                      name: postgres-drill
+                      key: password
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop:
+                    - ALL
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 16Mi
+                limits:
+                  memory: 64Mi
+              volumeMounts:
+                - name: sql
+                  mountPath: /sql
+                  readOnly: true
+                - name: ca
+                  mountPath: /ca
+                  readOnly: true
+          volumes:
+            - name: sql
+              configMap:
+                name: postgres-schema-sql
+            - name: ca
+              secret:
+                secretName: postgres-ca
+                items:
+                  - key: ca.crt
+                    path: ca.crt

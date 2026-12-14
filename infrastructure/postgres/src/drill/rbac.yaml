@@ -1,0 +1,43 @@
+# The drill's service account: in postgres-drill only, it makes and deletes its throwaway clusters and check pods,
+# reads their logs and the restore jobs CloudNativePG runs, and deletes leftover volumes. Nothing in postgres.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: postgres-drill
+  namespace: postgres-drill
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: postgres-drill
+  namespace: postgres-drill
+rules:
+  - apiGroups: ["postgresql.cnpg.io"]
+    resources: ["clusters"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "create", "delete"]
+  - apiGroups: [""]
+    resources: ["pods/log"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["list", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: postgres-drill
+  namespace: postgres-drill
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: postgres-drill
+subjects:
+  - kind: ServiceAccount
+    name: postgres-drill
+    namespace: postgres-drill

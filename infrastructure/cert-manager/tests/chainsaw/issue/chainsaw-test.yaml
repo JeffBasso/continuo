@@ -1,0 +1,50 @@
+# cert-manager issues: a self-signed Issuer and a Certificate in Chainsaw's own namespace, the way the Barman Cloud
+# plugin uses it. The Certificate becomes Ready and its Secret holds a key pair. No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: issue
+spec:
+  description: A self-signed Certificate is issued and becomes Ready.
+  timeouts:
+    assert: 3m
+  steps:
+    - name: issue a certificate
+      try:
+        - apply:
+            resource:
+              apiVersion: cert-manager.io/v1
+              kind: Issuer
+              metadata:
+                name: chainsaw-selfsigned
+              spec:
+                selfSigned: {}
+        - apply:
+            resource:
+              apiVersion: cert-manager.io/v1
+              kind: Certificate
+              metadata:
+                name: chainsaw-cert
+              spec:
+                secretName: chainsaw-cert
+                commonName: chainsaw.example
+                dnsNames: [chainsaw.example]
+                issuerRef:
+                  name: chainsaw-selfsigned
+                  kind: Issuer
+        - assert:
+            resource:
+              apiVersion: cert-manager.io/v1
+              kind: Certificate
+              metadata:
+                name: chainsaw-cert
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: v1
+              kind: Secret
+              metadata:
+                name: chainsaw-cert
+              type: kubernetes.io/tls

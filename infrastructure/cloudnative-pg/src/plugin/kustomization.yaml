@@ -1,0 +1,6 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The Barman Cloud plugin from the same chart repository as the operator (src/release's HelmRepository), at a pinned
+# version, both images by digest. Needs cert-manager's CRDs and the operator.
+resources:
+  - helmrelease.yaml

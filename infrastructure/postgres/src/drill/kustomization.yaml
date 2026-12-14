@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The weekly restore drill: its account, what it restores from, who may reach its throwaways, the status file's first
+# write and the CronJob. Needs the canary (a row to look for) and Garage's postgres-drill-s3 Secret.
+resources:
+  - rbac.yaml
+  - objectstores.yaml
+  - networkpolicy.yaml
+  - init-job.yaml
+  - cronjob.yaml
+configMapGenerator:
+  - name: postgres-drill-script
+    namespace: postgres-drill
+    files:
+      - drill.py
+    options:
+      annotations:
+        kustomize.toolkit.fluxcd.io/substitute: disabled

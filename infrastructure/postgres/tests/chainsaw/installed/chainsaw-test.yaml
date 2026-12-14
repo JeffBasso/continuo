@@ -1,0 +1,124 @@
+# Postgres is installed (spec 5.4-5.7): the cluster is healthy and archiving WAL to Garage, its first base backup has
+# completed, the canary's schema is there, a connection over TLS with verify-full works as drill, a connection without
+# TLS is refused, and superuser login is off. No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: installed
+spec:
+  description: The cluster is healthy and archiving, its first backup completed, TLS is required and the canary works.
+  timeouts:
+    assert: 10m
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: the cluster is healthy and archiving
+      try:
+        - assert:
+            resource:
+              apiVersion: postgresql.cnpg.io/v1
+              kind: Cluster
+              metadata:
+                name: postgres
+                namespace: postgres
+              status:
+                phase: Cluster in healthy state
+                readyInstances: 1
+                (conditions[?type == 'ContinuousArchiving']):
+                  - status: 'True'
+    - name: the first base backup completed
+      try:
+        - script:
+            content: |
+              set -eu
+              for _ in $(seq 1 120); do
+                done_="$(kubectl -n postgres get backups.postgresql.cnpg.io -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' | grep -c '^completed$' || true)"
+                [ "$done_" -ge 1 ] && { echo "a base backup of postgres completed"; exit 0; }
+                sleep 5
+              done
+              echo "no completed backup:"
+              kubectl -n postgres get backups.postgresql.cnpg.io -o wide || true
+              exit 1
+    - name: the canary's schema Job completed
+      try:
+        - assert:
+            resource:
+              apiVersion: batch/v1
+              kind: Job
+              metadata:
+                name: postgres-schema
+                namespace: postgres
+              status:
+                succeeded: 1
+    - name: TLS is required, superuser login is off, and drill can write the canary
+      try:
+        - script:
+            content: |
+              set -eu
+              check() {   # check <name> <sslmode> <secret> <sql>: runs psql in a restricted pod, prints its log
+                kubectl -n postgres apply -f - > /dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: chainsaw-$1
+                labels: {app.kubernetes.io/name: chainsaw-postgres}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext:
+                  runAsNonRoot: true
+                  runAsUser: 26
+                  runAsGroup: 26
+                  seccompProfile: {type: RuntimeDefault}
+                containers:
+                  - name: psql
+                    image: $(kubectl -n postgres get cluster postgres -o jsonpath='{.spec.imageName}')
+                    command: ["psql", "-X", "-At", "-v", "ON_ERROR_STOP=1", "-c", "$4"]
+                    env:
+                      - {name: PGHOST, value: postgres-rw.postgres.svc}
+                      - {name: PGDATABASE, value: continuo}
+                      - {name: PGSSLMODE, value: "$2"}
+                      - {name: PGSSLROOTCERT, value: /ca/ca.crt}
+                      - {name: PGCONNECT_TIMEOUT, value: "10"}
+                      - {name: PGUSER, valueFrom: {secretKeyRef: {name: $3, key: username}}}
+                      - {name: PGPASSWORD, valueFrom: {secretKeyRef: {name: $3, key: password}}}
+                    resources:
+                      requests: {cpu: 10m, memory: 16Mi}
+                      limits: {memory: 64Mi}
+                    securityContext:
+                      allowPrivilegeEscalation: false
+                      readOnlyRootFilesystem: true
+                      capabilities: {drop: ["ALL"]}
+                    volumeMounts:
+                      - {name: ca, mountPath: /ca, readOnly: true}
+                volumes:
+                  - name: ca
+                    secret: {secretName: postgres-ca, items: [{key: ca.crt, path: ca.crt}]}
+              EOF
+                for _ in $(seq 1 60); do
+                  phase="$(kubectl -n postgres get pod "chainsaw-$1" -o jsonpath='{.status.phase}')"
+                  case "$phase" in Succeeded|Failed) break ;; esac
+                  sleep 2
+                done
+                kubectl -n postgres logs "chainsaw-$1" 2>&1 || true
+                echo "phase=$phase"
+              }
+              out="$(check plain disable postgres-drill 'SELECT 1')"
+              echo "$out" | grep -q 'phase=Failed' || { echo "a connection without TLS wasn't refused: $out"; exit 1; }
+              echo "$out" | grep -q 'no encryption' || { echo "refused, but not by pg_hba: $out"; exit 1; }
+              echo "✔ a connection without TLS is refused by pg_hba"
+              out="$(check canary verify-full postgres-drill 'INSERT INTO kit_drill.canary (note) VALUES (current_user) RETURNING id')"
+              echo "$out" | grep -q 'phase=Succeeded' || { echo "drill couldn't write the canary over verify-full: $out"; exit 1; }
+              echo "✔ drill writes the canary over TLS with verify-full"
+              out="$(check drop verify-full postgres-drill 'DROP TABLE kit_drill.canary')"
+              echo "$out" | grep -q 'phase=Failed' || { echo "drill could drop the canary table: $out"; exit 1; }
+              echo "✔ drill can't drop the canary table"
+              [ "$(kubectl -n postgres get cluster postgres -o jsonpath='{.spec.enableSuperuserAccess}')" = false ] ||
+                { echo "superuser access is on"; exit 1; }
+              kubectl -n postgres get secret postgres-superuser > /dev/null 2>&1 &&
+                { echo "a superuser Secret exists"; exit 1; }
+              echo "✔ superuser login is off"
+      cleanup:
+        - script:
+            content: |
+              kubectl -n postgres delete pod -l app.kubernetes.io/name=chainsaw-postgres --ignore-not-found --wait=false

@@ -86,6 +86,15 @@ spec:
                         echo "ok: backup-reader lists postgres"
                         refused "backup-reader putting to postgres" backup-reader copyto /tmp/obj :s3:postgres/probe
                         refused "drill-reader putting to drill-restore" drill-reader copyto /tmp/obj :s3:drill-restore/probe
+                        g postgres-drill-reader lsf :s3:postgres > /dev/null
+                        g postgres-drill-reader lsf :s3:drill-restore > /dev/null
+                        echo "ok: postgres-drill-reader lists postgres and drill-restore"
+                        refused "postgres-drill-reader putting to postgres" postgres-drill-reader copyto /tmp/obj :s3:postgres/probe
+                        refused "postgres-drill-reader reading backup-status" postgres-drill-reader lsf :s3:backup-status
+                        g postgres-drill-status copyto /tmp/obj :s3:backup-status/chainsaw-probe
+                        g postgres-drill-status deletefile :s3:backup-status/chainsaw-probe
+                        echo "ok: postgres-drill-status puts and deletes in backup-status"
+                        refused "postgres-drill-status putting to postgres" postgres-drill-status copyto /tmp/obj :s3:postgres/probe
                         head -c 268435456 /dev/urandom > /tmp/big
                         g chainsaw copyto /tmp/big :s3:chainsaw/load
                         g chainsaw deletefile :s3:chainsaw/load

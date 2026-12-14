@@ -1,0 +1,11 @@
+# Postgres's namespace. Its pods meet Pod Security restricted; kit.postgres/client=true lets its pods reach the
+# cluster's port 5432 through the network policy.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: postgres
+  labels:
+    kit.postgres/client: "true"
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
