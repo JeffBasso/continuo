@@ -21,7 +21,8 @@ param(
     [switch]$WhatIf,
     [switch]$Resume,
     [switch]$UsbBackup,
-    [string]$AlertLabel
+    [string]$AlertLabel,
+    [string]$ReportIssue
 )
 
 $script:KbBuilt = $true
@@ -508,11 +509,13 @@ $script:KbData['hyperv/kit-usb-backup.ps1'] = @'
 # check, and on every exit path write backup-status/hyperv.json (and the stick's status.json).
 # A drill: restore the newest snapshot into drill\, compare it with the snapshot, copy it into drill-restore, compare
 # again, restic check --read-data-subset=n/4, delete drill\, write backup-status/drill.json.
+# Both then report on the GitHub issue in report_issue, when there is one.
+# -Mode tunnel: open the tunnel and close it, exit 0 or 1 with ssh's reason; the paste runs it as SYSTEM.
 #
 # No secret is ever on a command line or in a file outside the protected ones: restic gets its password and rclone its
 # keys through their own processes' environment (RESTIC_PASSWORD, RCLONE_CONFIG_<REMOTE>_*).
 param(
-    [ValidateSet('nightly', 'drill')][string]$Mode,
+    [ValidateSet('nightly', 'drill', 'tunnel')][string]$Mode,
     [string]$Root = 'C:\ProgramData\kit-backup',
     [switch]$NoRun
 )
@@ -526,6 +529,7 @@ $script:KubDefaults = @{
     keep_nights = '14'; min_keep = '3'; alert_pct = '80'; read_data_parts = '4'
     reserve_min_bytes = [string](10 * $script:KubGiB); pc_reserve_bytes = [string](20 * $script:KubGiB)
     max_runtime = '3h'; cluster_ip = '10.43.0.39'; local_port = '13900'
+    report_repo = 'JeffBasso/pcb-design-kit'; report_api = 'https://api.github.com'
 }
 
 # ---------- small helpers ----------
@@ -641,8 +645,38 @@ function Start-KubTunnel {
         Start-Sleep -Milliseconds 500
     }
     try { if (-not $p.HasExited) { $p.Kill() } } catch { }
-    $why = ''; if (Test-Path -LiteralPath $errFile) { $why = Format-KubWhy ([IO.File]::ReadAllText($errFile)) }
-    throw "tunnel to kit-backup@$vm failed: $why"
+    $err = ''; if (Test-Path -LiteralPath $errFile) { $err = [IO.File]::ReadAllText($errFile) }
+    throw (Get-KubTunnelError $vm $err (Join-Path $script:KubRoot 'tunnel_ed25519'))
+}
+
+# ssh's stderr as the status's error. A key ssh ignores for its permissions says so, with the fix: Windows
+# OpenSSH refuses a private key that any account but SYSTEM, Administrators or its owner can touch.
+function Get-KubTunnelError([string]$Vm, [string]$SshErr, [string]$Key) {
+    $why = Format-KubWhy $SshErr
+    if ($SshErr -notmatch '(?i)bad permissions|UNPROTECTED PRIVATE KEY') { return "tunnel to kit-backup@$Vm failed: $why" }
+    $who = ''
+    if ($SshErr -match 'permissions for user: (.+?) \(S-1-') { $who = $Matches[1] -replace '\\\\', '\' }
+    $hand = "icacls `"$Key`" /setowner `"NT AUTHORITY\SYSTEM`""
+    if ($who) { $hand = "icacls `"$Key`" /remove:g `"$who`", then $hand" }
+    $named = if ($who) { " ($who can touch it)" } else { '' }
+    return ("tunnel key has bad permissions: ssh ignores $Key$named, since only SYSTEM and Administrators may. " +
+        "Fix: run the Hyper-V paste again (its USB backup folder step repairs the key), or in an elevated PowerShell: $hand. ssh said: $why")
+}
+
+# -Mode tunnel: open the tunnel the nightly's way and close it. The paste runs this as SYSTEM to prove the key works.
+function Invoke-KubTunnelCheck {
+    $script:KubConfig = Read-KubKv (Join-Path $script:KubRoot 'config')
+    $null = New-Item -ItemType Directory -Force -Path (Join-Path $script:KubRoot 'run')
+    $script:KubDeadline = (Get-Date).AddMinutes(16)
+    try {
+        $t = Start-KubTunnel
+        Stop-KubTunnel $t
+        Write-Host "tunnel ok: kit-backup@$(Get-KubCfg 'vm_address')"
+        return 0
+    } catch {
+        Write-Host "tunnel failed: $($_.Exception.Message)"
+        return 1
+    }
 }
 
 function Stop-KubTunnel($Process) { if ($Process) { try { if (-not $Process.HasExited) { $Process.Kill() } } catch { } } }
@@ -876,6 +910,101 @@ function Invoke-KubDrill {
     $script:KubRun.Result = 'ok'
 }
 
+# ---------- the run's report on GitHub ----------
+# With report_issue in the config, every night and every drill posts one short comment on that issue, edited in place
+# when the run is repeated the same day; three good nights in a row add the filled size table. The status objects and
+# the cluster's alerts don't depend on it: a report that can't be posted is only logged.
+function Get-KubToday { return (Get-Date).ToString('yyyy-MM-dd') }
+function Wait-KubRetry { Start-Sleep -Seconds 30 }
+
+function Invoke-KubGitHub([string]$Method, [string]$Path, $Body) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $a = @{ Uri = "$(Get-KubCfg 'report_api')$Path"; Method = $Method; UseBasicParsing = $true; TimeoutSec = 60; UserAgent = 'kit-usb-backup'
+        Headers = @{ Authorization = "Bearer $script:KubReportToken"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' } }
+    if ($Body) { $a.Body = [Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Body -Compress)); $a.ContentType = 'application/json; charset=utf-8' }
+    return (Invoke-RestMethod @a)
+}
+
+# The comment that starts with $Head, or 0. $Since (a date) keeps the list short.
+function Find-KubComment([string]$Head, [string]$Since) {
+    $q = "/repos/$(Get-KubCfg 'report_repo')/issues/$(Get-KubCfg 'report_issue')/comments?per_page=100"
+    if ($Since) { $q += "&since=${Since}T00:00:00Z" }
+    for ($page = 1; $page -le 50; $page++) {
+        $all = Invoke-KubGitHub 'Get' "$q&page=$page"
+        $list = @($all | Where-Object { $_ })
+        foreach ($c in $list) { if (([string]$c.body -replace "`r", '').StartsWith($Head)) { return [long]$c.id } }
+        if ($list.Count -lt 100) { break }
+    }
+    return 0
+}
+
+# Posts the comment, or edits the one already there. Its first line keeps the kit's work queue from taking it, posted
+# with the repository owner's token, as a reply to act on.
+function Publish-KubComment([string]$Id, [string]$Text, [string]$Since) {
+    $head = "<!-- pcb-claude -->`n<!-- kit-usb-report: hyperv $Id -->`n"
+    $repo = "/repos/$(Get-KubCfg 'report_repo')/issues"
+    $have = Find-KubComment $head $Since
+    if ($have) { $null = Invoke-KubGitHub 'Patch' "$repo/comments/$have" @{ body = $head + $Text } }
+    else { $null = Invoke-KubGitHub 'Post' "$repo/$(Get-KubCfg 'report_issue')/comments" @{ body = $head + $Text } }
+}
+
+# The last three nights, one per date, in the state file: "<date> <result> <repo_bytes> <added_bytes> <stick_used_pct>;..."
+function Get-KubNights {
+    foreach ($n in ((Get-KubState 'report_nights') -split ';')) {
+        $f = @($n -split ' ')
+        if ($f.Count -eq 5) { @{ Date = $f[0]; Result = $f[1]; Repo = $f[2]; Added = $f[3]; Pct = $f[4] } }
+    }
+}
+function Add-KubNight([hashtable]$Night) {
+    $all = @(@(Get-KubNights | Where-Object { $_.Date -ne $Night.Date }) + $Night | Sort-Object { $_.Date } | Select-Object -Last 3)
+    Set-KubState 'report_nights' (@($all | ForEach-Object { "$($_.Date) $($_.Result) $($_.Repo) $($_.Added) $($_.Pct)" }) -join ';')
+}
+# Three good nights on three dates in a row.
+function Test-KubProven([object[]]$Nights) {
+    if ($Nights.Count -ne 3 -or @($Nights | Where-Object { $_.Result -ne 'ok' }).Count) { return $false }
+    $d = @($Nights | ForEach-Object { [datetime]::ParseExact($_.Date, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture) })
+    return (($d[1] - $d[0]).TotalDays -eq 1 -and ($d[2] - $d[1]).TotalDays -eq 1)
+}
+
+function Send-KubReport([string]$Date) {
+    $issue = Get-KubCfg 'report_issue'
+    if ($issue -notmatch '^[1-9]\d*$') { return }
+    $st = $script:KubStatus
+    $n = @{ Date = $Date; Result = $script:KubRun.Result }
+    if ($script:KubMode -eq 'drill') {
+        # A drill only reads, so it adds nothing; the repository and the stick are measured here, not in drill.json.
+        $what = 'weekly drill'; $n.Added = 0
+        $s = Get-KubStick (Get-KubCfg 'stick_id')
+        if ($s) { $n.Repo = Get-KubDirBytes "$($s.Letter):\restic"; if ($s.Size -gt 0) { $n.Pct = [long][math]::Round(($s.Size - $s.Free) * 100.0 / $s.Size) } }
+    } else { $what = 'nightly copy'; $n.Repo = $st.repo_bytes; $n.Added = $st.added_bytes; $n.Pct = $st.stick_used_pct }
+    foreach ($k in 'Repo', 'Added', 'Pct') { if ($null -eq $n[$k]) { $n[$k] = '-' } }
+    if ($script:KubMode -ne 'drill') { Add-KubNight $n }
+    $text = "**Hyper-V PC stick, $what, ${Date}: $($n.Result)**`nrepo_bytes $($n.Repo), added_bytes $($n.Added), stick_used_pct $($n.Pct)"
+    if ($script:KubRun.Error) {
+        $e = (([string]$script:KubRun.Error) -replace '\s+', ' ' -replace '`', "'").Trim()
+        if ($e.Length -gt 1200) { $e = $e.Substring(0, 1200) }
+        $text += "`nError: ``$e``"
+    }
+    $since = [datetime]::ParseExact($Date, 'yyyy-MM-dd', [Globalization.CultureInfo]::InvariantCulture).AddDays(-1).ToString('yyyy-MM-dd')
+    $nights = @(Get-KubNights)
+    for ($try = 1; $try -le 3; $try++) {
+        try {
+            $script:KubReportToken = (Unprotect-KubFile (Join-Path $script:KubRoot 'github-token')).Trim()
+            Publish-KubComment "$script:KubMode $Date" $text $since
+            if ($script:KubMode -ne 'drill' -and -not (Get-KubState 'report_proven') -and (Test-KubProven $nights)) {
+                $t = "**Hyper-V PC stick: proven.** Three good nights in a row, reported by the job itself.`n`n| Night | Date | repo_bytes | added_bytes | stick_used_pct |`n|---|---|---|---|---|"
+                for ($i = 0; $i -lt 3; $i++) { $t += "`n| $($i + 1) | $($nights[$i].Date) | $($nights[$i].Repo) | $($nights[$i].Added) | $($nights[$i].Pct) |" }
+                Publish-KubComment 'proven' $t ''
+                Set-KubState 'report_proven' $Date
+            }
+            Write-KubLog "reported on issue $issue"
+            return
+        } catch {
+            if ($try -eq 3) { Write-KubLog "couldn't post the report on issue ${issue}: $($_.Exception.Message)" } else { Wait-KubRetry }
+        } finally { $script:KubReportToken = $null }
+    }
+}
+
 # ---------- the run ----------
 function ConvertTo-KubJson($Status) {
     $o = [ordered]@{}
@@ -923,6 +1052,7 @@ function Invoke-KubRun([string]$RunMode) {
     $script:KubStick = $null
     $script:KubSecrets = $null
     $tunnel = $null; $lock = $null
+    $today = Get-KubToday
     try {
         $lock = Enter-KubLock
         $script:KubSecrets = Get-KubSecrets
@@ -947,15 +1077,16 @@ function Invoke-KubRun([string]$RunMode) {
         } else { Write-KubLog 'no tunnel, so the status went only to the stick; the cluster reports the stale status' }
         Stop-KubTunnel $tunnel
         $script:KubSecrets = $null
-        if ($lock) { $lock.Dispose() }
         Write-KubLog "kit-usb-backup ${RunMode}: $json"
+        try { $null = Send-KubReport $today } catch { Write-KubLog "couldn't make the report: $($_.Exception.Message)" }
+        if ($lock) { $lock.Dispose() }
     }
     if ($script:KubRun.Result -eq 'ok') { return 0 } return 1
 }
 
 if (-not $NoRun) {
-    if (-not $Mode) { Write-Error 'usage: kit-usb-backup.ps1 -Mode nightly|drill'; exit 2 }
-    $code = Invoke-KubRun $Mode
+    if (-not $Mode) { Write-Error 'usage: kit-usb-backup.ps1 -Mode nightly|drill|tunnel'; exit 2 }
+    $code = if ($Mode -eq 'tunnel') { Invoke-KubTunnelCheck } else { Invoke-KubRun $Mode }
     exit $code
 }
 '@
@@ -5061,15 +5192,18 @@ function Get-KbFluxSteps([hashtable]$Config, [string]$Kubeconfig) {
 #   USB backup answer    ask "Set up the USB stick backups on this PC? (y/n)" once, kept in the run record (UsbBackup);
 #                        -UsbBackup asks again
 #   USB backup tools     restic and rclone for Windows into C:\ProgramData\kit-backup\bin, checked by sha256
-#   USB backup folder    the folder (SYSTEM and Administrators only), its config, the tunnel's SSH key
+#   USB backup folder    the folder (SYSTEM and Administrators only), its config, the tunnel's SSH key; every secret
+#                        file owned by SYSTEM with its own such ACL, repaired on a rerun, and the key read as SYSTEM
 #   USB backup password  the restic password, shown once for 1Password and the Emergency Kit, then DPAPI-protected
 #   USB stick            pick the stick (exFAT, KITBACKUP; never formatted), restic init, the restore files and tools
 #   Backup tunnel user   the VM's forward-only kit-backup user (39-BackupTunnel.ps1, with the PC's own key)
 #   Backup VM on the PC  the VM's address and pinned host key for the nightly job's tunnel
 #   Backup Garage keys   backup-reader, backup-status-writer and drill-writer from Secret garage/garage-keys
 #   Backup alert token   the GitHub token (Credential Manager) into Secret garage/backup-alerts, host hyperv, with the
-#                        issues' label from -AlertLabel (kept in the config as alert_label)
+#                        issues' label from -AlertLabel (kept in the config as alert_label); and, protected, into the
+#                        folder, for the job's own reports on issue -ReportIssue (kept as report_issue)
 #   USB backup tasks     the job script and the two SYSTEM tasks, \pcb-kit\KitUsbBackup and \pcb-kit\KitUsbDrill
+#   USB backup tunnel    the job's -Mode tunnel run as SYSTEM: the nightly's tunnel, proven on every paste
 # The job itself is bootstrap\hyperv\kit-usb-backup.ps1. No secret is ever on a command line or in the log.
 
 $script:KbUsbKeyNames = @('backup-reader', 'backup-status-writer', 'drill-writer')
@@ -5079,6 +5213,7 @@ $script:KbUsbTasks = @(
     @{ Name = 'KitUsbDrill'; Mode = 'drill'; Trigger = 'Sunday 05:00' }
 )
 $script:KbUsbStickFiles = @('RESTORE.md', 'restore.ps1', 'restore.sh')
+$script:KbUsbSecretFiles = @('tunnel_ed25519', 'restic-password', 'garage-keys', 'github-token')
 
 function Set-KbUsbConfig([hashtable]$Config) { $script:KbUsb = @{ Config = $Config; AskedNow = $false } }
 
@@ -5107,6 +5242,50 @@ function Unprotect-KbUsbFile([string]$Path) {
 }
 function Set-KbUsbAcl([string]$Path) { Set-Acl -LiteralPath $Path -AclObject (New-KbUsbAcl) }
 function Test-KbUsbAcl([string]$Path) { return (Test-KbUsbAclObject (Get-Acl -LiteralPath $Path)) }
+# A secret file's own ACL. Only the DACL is written through .NET (it persists just the sections changed); the
+# owner goes to SYSTEM through icacls, which an elevated paste can always do.
+function Set-KbUsbFileAcl([string]$Path) {
+    $acl = [IO.File]::GetAccessControl($Path)
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($r in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { $null = $acl.RemoveAccessRuleSpecific($r) }
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'Allow')))
+    }
+    [IO.File]::SetAccessControl($Path, $acl)
+    if ([IO.File]::GetAccessControl($Path).GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-18') {
+        $o = & icacls.exe $Path /setowner '*S-1-5-18' /Q 2>&1 | Out-String
+        if ($LASTEXITCODE) { throw "icacls couldn't make SYSTEM the owner of ${Path}: $($o.Trim())" }
+    }
+}
+function Test-KbUsbFileAcl([string]$Path) { return (Test-KbUsbFileAclObject ([IO.File]::GetAccessControl($Path))) }
+# Runs one program as SYSTEM, the nightly task's account, through a one-shot task: @{ Exit; Out } (stdout and stderr).
+function Invoke-KbUsbAsSystem([string]$Exe, [string[]]$ArgumentList) {
+    $run = Join-Path (Get-KbUsbRoot) 'run'
+    if (-not (Test-Path -LiteralPath $run)) { New-Item -ItemType Directory -Force -Path $run | Out-Null }
+    $out = Join-Path $run 'as-system.out'
+    if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force }
+    $line = (@(@($Exe) + @($ArgumentList) | ForEach-Object { '"' + $_ + '"' }) -join ' ') + " > `"$out`" 2>&1"
+    $tp = '\pcb-kit\'; $tn = 'KitUsbAsSystem'
+    $action = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\cmd.exe') -Argument "/d /c `"$line`""
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 5) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $null = Register-ScheduledTask -TaskPath $tp -TaskName $tn -Action $action -Principal $principal -Settings $settings -Force
+    try {
+        Start-ScheduledTask -TaskPath $tp -TaskName $tn
+        $until = (Get-Date).AddMinutes(3)
+        do {
+            Start-Sleep -Milliseconds 500
+            $state = [string](Get-ScheduledTask -TaskPath $tp -TaskName $tn).State
+            $rc = [long](Get-ScheduledTaskInfo -TaskPath $tp -TaskName $tn).LastTaskResult
+        } while (($state -eq 'Running' -or $state -eq 'Queued' -or $rc -in 267009, 267011) -and (Get-Date) -lt $until)
+        if ($state -eq 'Running' -or $rc -in 267009, 267011) { throw "$([IO.Path]::GetFileName($Exe)) as SYSTEM didn't finish in 3 minutes" }
+        $text = if (Test-Path -LiteralPath $out) { [IO.File]::ReadAllText($out) } else { '' }
+        return @{ Exit = $rc; Out = $text }
+    } finally {
+        Unregister-ScheduledTask -TaskPath $tp -TaskName $tn -Confirm:$false -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue }
+    }
+}
 function Invoke-KbUsbKubectl([string[]]$ArgumentList, [string]$InputText) {
     return (Invoke-KbProcess -FilePath (Get-KbKubectlPath) -ArgumentList (@('--kubeconfig', (Get-KbHvFiles).Kubeconfig) + @($ArgumentList)) -InputText $InputText -TimeoutSec 120)
 }
@@ -5150,6 +5329,22 @@ function Test-KbUsbAclObject($Acl) {
     if (($sids -join ',') -ne 'S-1-5-18,S-1-5-32-544') { return $false }
     foreach ($r in $rules) { if ($r.AccessControlType -ne 'Allow' -or $r.FileSystemRights -ne 'FullControl') { return $false } }
     return $true
+}
+# A secret file's ACL: the folder's, with SYSTEM the owner. Windows OpenSSH ignores a private key that any
+# other account can touch, and ssh-keygen leaves the user who ran the paste on it.
+function New-KbUsbFileAcl {
+    $acl = New-Object Security.AccessControl.FileSecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-18'))
+    foreach ($sid in 'S-1-5-18', 'S-1-5-32-544') {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $sid), 'FullControl', 'Allow')))
+    }
+    return $acl
+}
+function Test-KbUsbFileAclObject($Acl) {
+    $owner = $Acl.GetOwner([Security.Principal.SecurityIdentifier])
+    if (-not $owner -or $owner.Value -ne 'S-1-5-18') { return $false }
+    return (Test-KbUsbAclObject $Acl)
 }
 
 # ---- The answer and the gate every later step checks first.
@@ -5244,6 +5439,10 @@ function Test-KbUsbFolder {
     $root = Get-KbUsbRoot
     if (-not (Test-Path -LiteralPath $root) -or -not (Test-KbUsbAcl $root)) { return 'todo' }
     foreach ($f in 'tunnel_ed25519', 'tunnel_ed25519.pub') { if (-not (Test-Path -LiteralPath (Join-Path $root $f))) { return 'todo' } }
+    foreach ($f in $script:KbUsbSecretFiles) {
+        $p = Join-Path $root $f
+        if ((Test-Path -LiteralPath $p) -and -not (Test-KbUsbFileAcl $p)) { return 'todo' }
+    }
     $c = Read-KbUsbKv (Get-KbUsbConfigPath)
     foreach ($k in (Get-KbUsbDefaults).Keys) { if (-not $c.ContainsKey($k)) { return 'todo' } }
     return 'done'
@@ -5253,15 +5452,36 @@ function Set-KbUsbFolder {
     if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Force -Path $root | Out-Null }
     Set-KbUsbAcl $root
     $key = Join-Path $root 'tunnel_ed25519'
+    $made = $false
     if (-not (Test-Path -LiteralPath $key)) {
         foreach ($p in $key, "$key.pub") { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force } }
         Invoke-KbUsbSshKeygen $key
+        $made = $true
         Write-KbLine info "made the tunnel's SSH key ($key.pub)"
     }
+    foreach ($f in $script:KbUsbSecretFiles) {
+        $p = Join-Path $root $f
+        if (-not (Test-Path -LiteralPath $p) -or (Test-KbUsbFileAcl $p)) { continue }
+        Set-KbUsbFileAcl $p
+        if ($made -and $p -eq $key) { Write-KbLine info "locked the tunnel's SSH key to SYSTEM and Administrators" }
+        else { Write-KbLine info "repaired the permissions on ${f}: it let in more than SYSTEM and Administrators; now SYSTEM owns it and only they can open it" }
+    }
+    Assert-KbUsbKeyAsSystem $key
     $c = Read-KbUsbKv (Get-KbUsbConfigPath)
     $d = Get-KbUsbDefaults
     foreach ($k in $d.Keys) { if (-not $c.ContainsKey($k)) { $c[$k] = $d[$k] } }
     Write-KbUsbKv (Get-KbUsbConfigPath) $c
+}
+# The key the way the nightly task sees it: ssh-keygen -y as SYSTEM loads it through the same permission check ssh
+# makes, and needs no VM, so it works before the tunnel user exists.
+function Assert-KbUsbKeyAsSystem([string]$Key) {
+    $r = Invoke-KbUsbAsSystem (Join-Path $env:SystemRoot 'System32\OpenSSH\ssh-keygen.exe') @('-y', '-f', $Key)
+    $want = @(([IO.File]::ReadAllText("$Key.pub")).Trim() -split '\s+')[0..1] -join ' '
+    $have = @(([string]$r.Out).Trim() -split '\s+' | Select-Object -First 2) -join ' '
+    if ($r.Exit -eq 0 -and $have -eq $want) { return }
+    $why = (@(([string]$r.Out) -split "`r?`n" | Where-Object { $_.Trim() }) -join ' ').Trim()
+    if ($why.Length -gt 400) { $why = $why.Substring(0, 400) }
+    throw "SYSTEM, the account the nightly task runs as, can't use the tunnel key $Key (ssh-keygen -y exit $($r.Exit)): $why"
 }
 function Invoke-KbUsbSshKeygen([string]$Path) {
     & ssh-keygen.exe -q -t ed25519 -N '""' -C kit-usb-backup@hyperv -f $Path
@@ -5303,6 +5523,7 @@ function Set-KbUsbPassword {
     $r = ([string](Read-KbHost 'Type stored once it is in 1Password and the Emergency Kit')).Trim()
     if ($r -ne 'stored') { throw "the restic password wasn't saved (you typed '$r', not stored); the next paste makes a new one" }
     Protect-KbUsbFile (Get-KbUsbPasswordPath) $pw
+    Set-KbUsbFileAcl (Get-KbUsbPasswordPath)
     Write-KbLine info 'the restic password is saved, protected, for the nightly job'
 }
 
@@ -5447,6 +5668,7 @@ function Set-KbUsbGarageKeys {
     $want = Get-KbUsbGarageKeysText
     if ($want -isnot [string]) { throw "the Garage keys can't be read: $($want.Reason)" }
     Protect-KbUsbFile (Join-Path (Get-KbUsbRoot) 'garage-keys') $want
+    Set-KbUsbFileAcl (Join-Path (Get-KbUsbRoot) 'garage-keys')
     Write-KbLine info "copied backup-reader, backup-status-writer and drill-writer from Secret garage/garage-keys, protected"
 }
 
@@ -5460,6 +5682,13 @@ function Get-KbUsbLabel {
     if ($l -notmatch '^[A-Za-z0-9 _.-]{0,50}$') { throw "the alert label isn't a plain label: $l" }
     return $l
 }
+# The issue every night and drill reports on: -ReportIssue, kept as report_issue the same way; 0 stops the reports.
+function Get-KbUsbReportIssue {
+    $n = [string]$script:KbUsb.Config.ReportIssue
+    if (-not $n) { $n = [string](Read-KbUsbKv (Get-KbUsbConfigPath))['report_issue'] }
+    return $n.Trim()
+}
+function Get-KbUsbTokenPath { return (Join-Path (Get-KbUsbRoot) 'github-token') }
 function Get-KbUsbToken {
     $s = Get-KbSecret $script:KbUsbTokenTarget
     if ($null -eq $s) { return $null }
@@ -5480,6 +5709,9 @@ function Test-KbUsbToken {
         if (-not (Test-KbKeyInput)) { return @{ State = 'skipped'; Reason = "no alert token in Credential Manager ($script:KbUsbTokenTarget) yet; run the paste at the keyboard to paste it" } }
         return 'todo'
     }
+    if (-not (Test-Path -LiteralPath (Get-KbUsbTokenPath))) { return 'todo' }
+    $kept = try { Unprotect-KbUsbFile (Get-KbUsbTokenPath) } catch { '' }
+    if ($kept -ne $t -or [string](Read-KbUsbKv (Get-KbUsbConfigPath))['report_issue'] -ne (Get-KbUsbReportIssue)) { return 'todo' }
     $r = Invoke-KbUsbKubectl -ArgumentList @('get', 'secret', 'backup-alerts', '-n', 'garage', '-o', 'jsonpath={.data.token} {.data.label} {.data.host}', '--request-timeout=20s')
     if ($r.Exit -ne 0) {
         if ([string]$r.Err -match 'NotFound|not found') { return 'todo' }
@@ -5519,9 +5751,14 @@ function Set-KbUsbToken {
     $r = Invoke-KbUsbKubectl -ArgumentList @('apply', '-f', '-') -InputText ($yaml + "`n")
     if ($r.Exit -ne 0) { throw "kubectl apply of Secret garage/backup-alerts failed: $(Hide-KbSecret ([string]$r.Err).Trim())" }
     $c = Read-KbUsbKv (Get-KbUsbConfigPath)
-    if ([string]$c['alert_label'] -ne $label) { $c['alert_label'] = $label; Write-KbUsbKv (Get-KbUsbConfigPath) $c }
+    $issue = Get-KbUsbReportIssue
+    if ([string]$c['alert_label'] -ne $label -or [string]$c['report_issue'] -ne $issue) { $c['alert_label'] = $label; $c['report_issue'] = $issue; Write-KbUsbKv (Get-KbUsbConfigPath) $c }
+    Protect-KbUsbFile (Get-KbUsbTokenPath) $t
+    Set-KbUsbFileAcl (Get-KbUsbTokenPath)
     $what = if ($label) { "label $label" } else { 'no label: run the paste once with -AlertLabel <label> to give the issues one' }
     Write-KbLine info "copied the alert token into Secret garage/backup-alerts (host hyperv, $what)"
+    if ($issue -match '^0*$') { Write-KbLine info 'the nights and drills report on no issue: run the paste once with -ReportIssue <number> to have them post there' }
+    else { Write-KbLine info "every night and drill reports on issue $issue (the token is kept protected for the job; -ReportIssue 0 stops it)" }
 }
 
 # ---- Step: the job script and the two tasks.
@@ -5551,6 +5788,18 @@ function Set-KbUsbTasks {
     }
 }
 
+# ---- Step: the nightly's tunnel, opened by the installed job as SYSTEM, the way the task opens it.
+# Checked on every paste; nothing to change here when it fails, so the step fails with ssh's own reason.
+function Test-KbUsbTunnel {
+    $g = Get-KbUsbGate; if ($g) { return $g }
+    $job = Join-Path (Get-KbUsbRoot) 'kit-usb-backup.ps1'
+    if (-not (Test-Path -LiteralPath $job)) { return (New-KbUnknown 'the nightly job isn''t installed yet (the USB backup tasks step installs it)') }
+    $r = Invoke-KbUsbAsSystem (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') @('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $job, '-Mode', 'tunnel')
+    if ($r.Exit -eq 0) { return 'done' }
+    $why = (@(([string]$r.Out) -split "`r?`n" | Where-Object { $_.Trim() }) -join ' ').Trim()
+    return (New-KbUnknown "the nightly's tunnel fails when SYSTEM opens it, as the task does (exit $($r.Exit)): $why")
+}
+
 function Get-KbUsbBackupHvSteps([hashtable]$Config) {
     Set-KbUsbConfig $Config
     Set-KbBackupConfig $Config 'hyperv'
@@ -5566,6 +5815,7 @@ function Get-KbUsbBackupHvSteps([hashtable]$Config) {
         (New-KbStep -Name 'Backup Garage keys' -Phase cluster -Check { Test-KbUsbGarageKeys } -Do { Set-KbUsbGarageKeys })
         (New-KbStep -Name 'Backup alert token' -Phase cluster -Check { Test-KbUsbToken } -Do { Set-KbUsbToken })
         (New-KbStep -Name 'USB backup tasks' -Phase cluster -Check { Test-KbUsbTasks } -Do { Set-KbUsbTasks })
+        (New-KbStep -Name 'USB backup tunnel' -Phase cluster -Check { Test-KbUsbTunnel } -Do { throw (Test-KbUsbTunnel).Reason })
     )
 }
 
@@ -5611,6 +5861,8 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         $config.UsbBackup = [bool]$Bound['UsbBackup']   # Hyper-V: ask the USB stick backup question again
         $config.AlertLabel = [string]$Bound['AlertLabel']   # Hyper-V: the stick alert issues' label, kept once given
         if ($config.AlertLabel -notmatch '^[A-Za-z0-9 _.-]{0,50}$') { Write-KbLine fail "-AlertLabel must be a plain label (letters, digits, space, _ . -), not '$($config.AlertLabel)'; nothing was changed"; return 1 }
+        $config.ReportIssue = [string]$Bound['ReportIssue']   # Hyper-V: the issue the stick's runs report on, kept once given; 0 stops it
+        if ($config.ReportIssue -notmatch '^[0-9]{0,9}$') { Write-KbLine fail "-ReportIssue must be an issue's number (0 stops the reports), not '$($config.ReportIssue)'; nothing was changed"; return 1 }
 
         # Hyper-V needs admin, unless the target says this PC is set up for its work without it; the Proxmox
         # target runs over SSH as the user. -WhatIf only looks.
