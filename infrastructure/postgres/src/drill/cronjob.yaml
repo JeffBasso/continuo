@@ -36,7 +36,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: drill
-              image: python:3.15.3-alpine3.25@sha256:f45f653bdb4fe612ace86462b88f185fbcd54d2a000bff80be87fc09e1605732
+              image: python:3.15.3-alpine3.25@sha256:ea999940db7b53a00bca06859e4f9e029f432f6c9a30a5138ef3a6e74925d568
               command: ["python3", "/script/drill.py"]
               env:
                 - name: PYTHONDONTWRITEBYTECODE
@@ -46,7 +46,7 @@ spec:
                     fieldRef:
                       fieldPath: metadata.labels['batch.kubernetes.io/job-name']
                 - name: DRILL_IMAGE
-                  value: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie@sha256:1c9eaa2c2ac01df8deb789cd992f50d5814fa5b47e97e9ee83849638bd62c93f
+                  value: ghcr.io/cloudnative-pg/postgresql:18.7-standard-trixie@sha256:4c7059a6c3e560e40347075e8a929c6a62aa3ca87daa0b7d53129f90212de6d5
                 - name: DRILL_STORAGE
                   value: "${PG_STORAGE_SIZE:=10Gi}"
                 - name: DRILL_MEMORY_REQUEST

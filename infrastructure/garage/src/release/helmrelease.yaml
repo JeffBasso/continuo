@@ -70,7 +70,7 @@ spec:
       tag: v2.6.0@sha256:353a3f29291482faa51ef34de76508e0df448d37842eeeef5f0b69a5f9274eb3
     initImage:
       repository: busybox
-      tag: 1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+      tag: 1.37.0@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
     environment:
       - name: GARAGE_ADMIN_TOKEN
         valueFrom:
