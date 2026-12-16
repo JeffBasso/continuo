@@ -104,6 +104,16 @@ def parse_time(s) -> dt.datetime | None:
     return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
 
 
+def first_drill_overdue(night, now, cfg) -> bool:
+    """With no drill status yet: whether the weekly drill should have run by now. The stick's oldest copy says how
+    long there has been something to drill. Without a good copy there is nothing to drill, and the copy has its own
+    incident. A good night that doesn't say how old its copies are counts as overdue."""
+    oldest = parse_time(night.get("oldest_snapshot"))
+    if oldest is None:
+        return night.get("result") == "ok"
+    return now - oldest > dt.timedelta(days=cfg.stale_drill_days)
+
+
 def incidents(proxmox, drill, now, cfg, read_error=None, token_expiry=None, host="proxmox") -> dict[str, str]:
     """Incident id -> what to say about it, for each spec 6.7 row that holds now. `proxmox` is the night's status
     for whichever host this job watches (the name is the original one)."""
@@ -130,7 +140,7 @@ def incidents(proxmox, drill, now, cfg, read_error=None, token_expiry=None, host
         out["nearly-full"] = f"The stick is {pct} % full (alert at {cfg.alert_pct:g} %). Fit a bigger stick."
     d = drill or {}
     dran = parse_time(d.get("ran_at"))
-    if dran is None or now - dran > dt.timedelta(days=cfg.stale_drill_days):
+    if first_drill_overdue(p, now, cfg) if dran is None else now - dran > dt.timedelta(days=cfg.stale_drill_days):
         out["no-drill"] = (f"No restore drill has reported since {dran:%Y-%m-%d}." if dran
                            else "No restore drill has ever reported.") + \
                           f" Check {h['drill']}."
@@ -186,7 +196,7 @@ def reconcile(gh, open_now: dict[str, str], host="proxmox") -> list[str]:
         return actions   # nothing else can be checked, so nothing else is closed
     for inc, n in sorted(existing.items()):
         if inc not in open_now:
-            gh.comment(n, f"Resolved: the latest result is good ({dt.date.today():%Y-%m-%d}).")
+            gh.comment(n, f"Resolved: this is no longer the case ({dt.date.today():%Y-%m-%d}).")
             gh.close(n)
             actions.append(f"closed #{n} ({inc})")
     return actions

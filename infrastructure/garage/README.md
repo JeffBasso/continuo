@@ -19,7 +19,8 @@ buckets and keys backups need, Longhorn's backups pointed at it, and metrics for
   copies `postgres` and `longhorn` to a USB stick writes `backup-status/<host>.json` (`proxmox.json` or
   `hyperv.json`) and `drill.json`; the job reads them with `backup-status-reader`, keeps one issue open per ongoing
   incident (`stick: copy failed`, `no copy`, `nearly full`, `drill failed`, `no drill`, `can't read status`, `missing`,
-  `alert token expiring`; on Hyper-V `stick (Hyper-V PC): ...`) and closes it on the next good result. It also reads
+  `alert token expiring`; on Hyper-V `stick (Hyper-V PC): ...`) and closes it on the next good result. Before the
+  first drill, `no drill` waits until the stick's oldest copy is 8 days old. It also reads
   `postgres-drill.json`, which Postgres's weekly restore drill writes, and keeps `postgres: restore drill failed` and
   `postgres: no passing drill in 8 days` the same way (`postgres (Hyper-V PC): ...` on Hyper-V; nothing without that
   object). It files nothing without the optional Secret `backup-alerts` (key `token`; key `label`, if there, labels
