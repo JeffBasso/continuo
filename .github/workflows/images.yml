@@ -1,0 +1,49 @@
+name: Images
+
+# Builds, tests and pushes the images this repo makes itself (.github/scripts/images.sh lists them) to GHCR, when a
+# change to one reaches main. The tag is the commit; the run's summary gives the digest, and a manifest pins that. Only
+# main can push: the job has the one token that may write packages.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/hello/app/**'
+      - 'infrastructure/observability/images/**'
+      - '.github/scripts/images.sh'
+      - '.github/workflows/images.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: images
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  image:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [hello, histogram-quantile]
+    env:
+      IMAGE: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build
+        run: bash .github/scripts/images.sh build "$IMAGE"
+      - name: Test
+        run: bash .github/scripts/images.sh test "$IMAGE"
+      - name: Push, and check that anyone can pull it
+        env:
+          GHCR_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          bash .github/scripts/images.sh push "$IMAGE" "$GITHUB_SHA"

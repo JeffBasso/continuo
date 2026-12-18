@@ -16,6 +16,20 @@ encrypted secrets decrypt. With no such Secret it runs without it.
 
 Try it: `kubectl -n hello port-forward svc/hello 8080:80`, then open `http://localhost:8080`.
 
+## The app
+`app/` is hello's next version: a small Python app that answers the same text and shows how an app on this cluster
+reports itself. The Deployment doesn't run it yet.
+
+- Every log line is one JSON object on stdout, with the `trace_id` and `span_id` of a span the app exports. Startup,
+  shutdown and a crash have a short span of their own, `kit.lifecycle {event}`.
+- It sends traces and metrics over OTLP to `OTEL_EXPORTER_OTLP_ENDPOINT`. Without it, or with the collector down, hello
+  answers as usual.
+- It never logs or sends an exception's message, a path or a header.
+- `/slow` waits a second and `/fail` answers 500, to test telemetry with. Probe requests leave no trace.
+
+`.github/workflows/images.yml` builds it, runs `tests/image.sh` on it and pushes it. To update a library, change
+`app/requirements.in` and run the command in its first lines.
+
 ## Releases
 Tagged `hello-v<n>` when `src/` changes. What changed: [CHANGELOG.md](CHANGELOG.md).
 
