@@ -1,0 +1,57 @@
+# The observability-keys Job may create Secrets in observability, and nothing else there: it can't read, update,
+# patch or delete one, so it can never change one that exists. In garage it may read one Secret, garage-secrets, for
+# the metrics token it copies (the Secret's other keys come with it: the Job's script reads only metricsToken).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: observability-keys
+  namespace: observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: observability-keys
+  namespace: observability
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: observability-keys
+  namespace: observability
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: observability-keys
+subjects:
+  - kind: ServiceAccount
+    name: observability-keys
+    namespace: observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: observability-keys
+  namespace: garage
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["garage-secrets"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: observability-keys
+  namespace: garage
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: observability-keys
+subjects:
+  - kind: ServiceAccount
+    name: observability-keys
+    namespace: observability

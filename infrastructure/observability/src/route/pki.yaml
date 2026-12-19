@@ -1,0 +1,63 @@
+# A private authority for the cluster's LAN address, which cert-manager runs and renews; its key never leaves the
+# cluster. Its certificate for ${OBS_HOST} is Traefik's default one, because clients that connect by IP address send no
+# server name. Clients verify it against the authority's public certificate (the Secret observability-ca, ca.crt).
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: observability-selfsigned
+  namespace: kube-system
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: observability-ca
+  namespace: kube-system
+spec:
+  isCA: true
+  commonName: continuo telemetry authority
+  secretName: observability-ca
+  duration: 87600h          # ten years; a rebuilt cluster gets a new one
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    kind: Issuer
+    name: observability-selfsigned
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: observability-ca
+  namespace: kube-system
+spec:
+  ca:
+    secretName: observability-ca
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: observability-tls
+  namespace: kube-system
+spec:
+  secretName: observability-tls
+  duration: 2160h           # 90 days, renewed 30 days before
+  renewBefore: 720h
+  ipAddresses:
+    - "${OBS_HOST:=127.0.0.1}"
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    kind: Issuer
+    name: observability-ca
+---
+apiVersion: traefik.io/v1alpha1
+kind: TLSStore
+metadata:
+  name: default
+  namespace: kube-system
+spec:
+  defaultCertificate:
+    secretName: observability-tls

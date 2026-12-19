@@ -1,0 +1,9 @@
+# SigNoz's chart repository: the signoz chart (this release) and k8s-infra (the node agent and the cluster collector).
+apiVersion: source.toolkit.fluxcd.io/v1
+kind: HelmRepository
+metadata:
+  name: signoz
+  namespace: observability
+spec:
+  interval: 24h
+  url: https://charts.signoz.io

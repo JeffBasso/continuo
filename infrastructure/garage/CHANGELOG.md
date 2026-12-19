@@ -3,6 +3,9 @@
 Releases are tagged `garage-v<n>`.
 
 ## Unreleased
+- Telemetry: Garage sends its traces to the telemetry stack's collector (`trace_sink`), and `backup-alerts` pushes its
+  gauges there (`OTEL_EXPORTER_OTLP_ENDPOINT`); the `garage` namespace is a telemetry client. The stack scrapes
+  `garage-metrics` with the metrics token, which its keys Job copies from `garage-secrets`.
 - Postgres: keys `postgres-drill-reader` (read `postgres`, `drill-restore`) and `postgres-drill-status` (read,
   write `backup-status`); the garage-keys Job also makes `postgres/postgres-s3` and `postgres-drill/postgres-drill-s3`;
   `backup-alerts` reports the drill's `postgres-drill.json` (two incidents and two gauges).

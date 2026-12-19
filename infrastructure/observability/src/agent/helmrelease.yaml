@@ -1,0 +1,124 @@
+# The node agent: SigNoz's k8s-infra 0.18.0, its DaemonSet half only (the cluster collector is the other half,
+# release/cluster-collector.yaml). It reads container logs from /var/log/pods, read-only, and the kubelet's pod,
+# container, node and volume metrics, and sends both to SigNoz's collector on its agent port (4319), where the
+# telemetry allowlist decides what is kept. It takes no traffic: no Service, no host ports, no OTLP receiver.
+# It runs in observability-agent (Pod Security privileged), because reading the node's files needs a hostPath.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: k8s-infra-agent
+  namespace: observability-agent
+spec:
+  interval: 1h
+  timeout: 10m
+  chart:
+    spec:
+      chart: k8s-infra
+      version: "0.18.0"
+      sourceRef:
+        kind: HelmRepository
+        name: signoz
+        namespace: observability
+  install:
+    remediation:
+      retries: 0
+  upgrade:
+    remediation:
+      retries: 0
+      remediateLastFailure: false
+  values:
+    clusterName: "${CLUSTER_NAME:=continuo}"
+    otelCollectorEndpoint: signoz-otel-collector.observability.svc:4319
+    otelInsecure: true
+    presets:
+      otlpExporter: {enabled: true}
+      otlphttpExporter: {enabled: false}
+      logsCollection:
+        enabled: true
+        includeFilePath: true            # the chart's parser reads each line's pod and container from it; the
+                                         # allowlist drops the path itself
+        blacklist: {enabled: false}      # every container once; the allowlist decides what each keeps
+      hostMetrics: {enabled: false}      # it needs the node's whole filesystem; the kubelet's node metrics are enough
+      kubeletMetrics: {enabled: true}
+      kubernetesAttributes: {enabled: true}
+      resourceDetection: {enabled: false}
+      clusterMetrics: {enabled: false}
+      k8sEvents: {enabled: false}
+      prometheus: {enabled: false}
+      selfTelemetry:
+        traces: {enabled: false}
+        metrics: {enabled: false}
+        logs: {enabled: false}
+    otelDeployment:
+      enabled: false
+    otelAgent:
+      enabled: true
+      image:
+        registry: docker.io
+        repository: otel/opentelemetry-collector-contrib
+        tag: "0.139.0@sha256:faf125d656fa47cea568b2f3b4494efd2525083bc75c1e96038bc23f05cd68fd"
+      ports:
+        otlp: {enabled: false}
+        otlp-http: {enabled: false}
+        metrics: {enabled: false}
+        health-check: {hostPort: ""}
+      config:
+        receivers:
+          otlp: null
+        extensions:
+          zpages: null
+          pprof: null
+        service:
+          extensions: [health_check]
+          pipelines:
+            traces: {receivers: [], processors: [batch], exporters: []}   # empty: the chart drops it (null fails its helper)
+            metrics: {receivers: [], processors: [batch], exporters: []}
+            logs: {receivers: [], processors: [batch], exporters: []}
+      resources:
+        requests: {cpu: 20m, memory: 64Mi}
+        limits: {memory: 160Mi}
+      podSecurityContext:
+        runAsUser: 0                     # the log files are root's, mode 0640; root reads them as their owner
+        runAsGroup: 0
+        seccompProfile: {type: RuntimeDefault}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        privileged: false
+        capabilities: {drop: ["ALL"]}
+  postRenderers:
+    - kustomize:
+        patches:
+          # Only /var/log/pods, read-only: not the chart's whole /var/log, nor Docker's folder (K3s uses containerd).
+          - target: {kind: DaemonSet}
+            patch: |
+              - op: test
+                path: /spec/template/spec/volumes/1/name
+                value: varlog
+              - op: replace
+                path: /spec/template/spec/volumes/1/hostPath/path
+                value: /var/log/pods
+              - op: test
+                path: /spec/template/spec/containers/0/volumeMounts/1/name
+                value: varlog
+              - op: replace
+                path: /spec/template/spec/containers/0/volumeMounts/1/mountPath
+                value: /var/log/pods
+              - op: test
+                path: /spec/template/spec/volumes/2/name
+                value: varlibdockercontainers
+              - op: remove
+                path: /spec/template/spec/volumes/2
+              - op: test
+                path: /spec/template/spec/containers/0/volumeMounts/2/name
+                value: varlibdockercontainers
+              - op: remove
+                path: /spec/template/spec/containers/0/volumeMounts/2
+          # No Service: nothing connects to the agent.
+          - target: {kind: Service}
+            patch: |
+              $patch: delete
+              apiVersion: v1
+              kind: Service
+              metadata:
+                name: any

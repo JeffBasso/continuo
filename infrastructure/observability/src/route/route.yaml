@@ -1,0 +1,17 @@
+# /signoz on Traefik's websecure entry point only: plain HTTP isn't routed. SigNoz serves its UI and API under that
+# path itself (global.external_url), so nothing is stripped.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: signoz
+  namespace: observability
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: PathPrefix(`/signoz`)
+      services:
+        - name: signoz
+          port: 8080
+  tls: {}

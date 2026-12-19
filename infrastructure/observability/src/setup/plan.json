@@ -1,0 +1,5 @@
+{
+  "account": "claude-views",
+  "dashboards": ["dashboard-flux.json"],
+  "view": {"name": "Claude views", "data": {"version": "v1", "query": "claude-view EXISTS", "sort": "updated_at", "order": "desc"}}
+}

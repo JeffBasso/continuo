@@ -1,0 +1,36 @@
+# signoz-setup's account: it may make the one Secret it keeps (the Editor key and what it last applied), then read and
+# update only that Secret. Kubernetes can't limit "create" by name, so create is for any Secret in observability; the
+# script only ever makes signoz-editor-key.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: signoz-setup
+  namespace: observability
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: signoz-setup
+  namespace: observability
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["signoz-editor-key"]
+    verbs: ["get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: signoz-setup
+  namespace: observability
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: signoz-setup
+subjects:
+  - kind: ServiceAccount
+    name: signoz-setup
+    namespace: observability

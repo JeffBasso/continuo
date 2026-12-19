@@ -1,0 +1,117 @@
+# hello's telemetry reaches ClickHouse, joined up: a request to /fail gives one trace; each of hello's log lines that
+# carries a trace id matches a span SigNoz stored; its startup lines carry valid ids too; and its request metric rises.
+# ClickHouse is read from a pod in observability with the admin password from its Secret, the query on stdin.
+# Needs the telemetry stack (infrastructure/observability). No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: telemetry
+spec:
+  description: A request to /fail gives one trace, whose log lines carry its ids, and the request metric rises.
+  timeouts:
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: a request to /fail is one trace, its logs carry its ids, and the metric rises
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n observability apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: chainsaw-hello-ch}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: ch
+                    image: docker.io/clickhouse/clickhouse-server:25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a
+                    command: ["sleep", "1800"]
+                    env:
+                      - {name: HOME, value: /tmp}
+                      - {name: CLICKHOUSE_USER, value: admin}
+                      - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: clickhouse-admin, key: password}}}
+                    resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+                    volumeMounts: [{name: tmp, mountPath: /tmp}]
+                volumes: [{name: tmp, emptyDir: {}}]
+              EOF
+              kubectl -n observability wait --for=condition=Ready pod/chainsaw-hello-ch --timeout=180s >/dev/null
+              chq() { kubectl -n observability exec -i chainsaw-hello-ch -- clickhouse-client --host signoz-clickhouse --format TSV; }
+              # requests <path> <n>: n requests from a restricted pod in hello; prints nothing
+              requests() {
+                pod="hello-telemetry-$(date +%s)"
+                kubectl -n hello apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: $pod}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: probe
+                    image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+                    command: ["sh", "-c", "for i in \$(seq 1 $2); do wget -qO- -T 10 http://hello.hello.svc$1 >/dev/null 2>&1; done; true"]
+                    resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+              EOF
+                for _ in $(seq 1 90); do
+                  phase="$(kubectl -n hello get pod "$pod" -o jsonpath='{.status.phase}')"
+                  [ "$phase" = Succeeded ] || [ "$phase" = Failed ] && break
+                  sleep 2
+                done
+                kubectl -n hello delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+              }
+              metric() {
+                echo "SELECT toUInt64(max(value)) FROM signoz_metrics.distributed_samples_v4 WHERE metric_name LIKE 'http.server.request.duration%count%' AND unix_milli > $since * 1000" | chq
+              }
+
+              # The agent reads only what is written after it starts, and hello may have started long before it: a new
+              # hello pod writes its startup line now. Its request count starts at 0, so only samples since then count.
+              kubectl -n hello delete pod -l app.kubernetes.io/name=hello --timeout=120s >/dev/null
+              kubectl -n hello rollout status deploy/hello --timeout=120s >/dev/null
+              since="$(date -u +%s)"
+              requests / 3
+              sleep 60
+              before="$(metric)"
+              start="$(date -u +%s)"
+              requests /fail 1
+              requests / 5
+              tid=""
+              for _ in $(seq 1 24); do
+                tid="$(echo "SELECT trace_id FROM signoz_traces.distributed_signoz_index_v3 WHERE resources_string['service.name'] = 'hello' AND attributes_string['http.route'] = '/fail' AND timestamp >= toDateTime64($start - 5, 9) ORDER BY timestamp DESC LIMIT 1" | chq)"
+                [ -n "$tid" ] && break
+                sleep 5
+              done
+              [ -n "$tid" ] || { echo "✖ no trace for the /fail request within 2 minutes"; exit 1; }
+              spans="$(echo "SELECT count() FROM signoz_traces.distributed_signoz_index_v3 WHERE trace_id = '$tid'" | chq)"
+              echo "✔ /fail gave trace $tid ($spans spans)"
+
+              sleep 20
+              logs="$(echo "SELECT count() FROM signoz_logs.distributed_logs_v2 WHERE trace_id = '$tid'" | chq)"
+              [ "$logs" -ge 1 ] || { echo "✖ no log line carries the trace's id"; exit 1; }
+              orphans="$(echo "SELECT count() FROM signoz_logs.distributed_logs_v2 WHERE resources_string['k8s.namespace.name'] = 'hello' AND resources_string['k8s.container.name'] = 'hello' AND trace_id != '' AND timestamp >= $start * 1000000000 AND timestamp <= ($start + 60) * 1000000000 AND trace_id NOT IN (SELECT trace_id FROM signoz_traces.distributed_signoz_index_v3 WHERE resources_string['service.name'] = 'hello')" | chq)"
+              seen="$(echo "SELECT count() FROM signoz_logs.distributed_logs_v2 WHERE resources_string['k8s.namespace.name'] = 'hello' AND resources_string['k8s.container.name'] = 'hello' AND trace_id != '' AND timestamp >= $start * 1000000000" | chq)"
+              [ "$seen" -ge 1 ] || { echo "✖ no hello line with an id since the first request, so the orphan check proves nothing"; exit 1; }
+              [ "$orphans" = 0 ] || { echo "✖ $orphans of hello's log lines carry a trace id no stored span has"; exit 1; }
+              echo "✔ $logs log lines carry the trace's ids, and every hello line with an id matches a stored span"
+
+              startup="$(echo "SELECT count(), countIf(match(trace_id, '^[0-9a-f]{32}$') AND match(span_id, '^[0-9a-f]{16}$') AND trace_id != '00000000000000000000000000000000') FROM signoz_logs.distributed_logs_v2 WHERE resources_string['k8s.namespace.name'] = 'hello' AND resources_string['k8s.container.name'] = 'hello' AND body = 'startup'" | chq)"
+              total="$(echo "$startup" | cut -f1)"; valid="$(echo "$startup" | cut -f2)"
+              [ "$total" -ge 1 ] && [ "$total" = "$valid" ] || { echo "✖ startup lines: $total, with valid ids: $valid"; exit 1; }
+              echo "✔ $total startup lines, each with valid ids"
+
+              after="$before"
+              for _ in $(seq 1 18); do
+                after="$(metric)"
+                [ -n "$after" ] && [ "${after:-0}" -gt "${before:-0}" ] && break
+                sleep 5
+              done
+              [ "${after:-0}" -gt "${before:-0}" ] || { echo "✖ hello's request metric didn't rise ($before, then $after)"; exit 1; }
+              echo "✔ hello's request count rose from $before to $after"
+      finally:
+        - script:
+            content: kubectl -n observability delete pod chainsaw-hello-ch --wait=false --ignore-not-found >/dev/null

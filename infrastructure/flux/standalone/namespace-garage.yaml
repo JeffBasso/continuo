@@ -1,4 +1,5 @@
-# Garage's namespace. Its pods meet Pod Security restricted.
+# Garage's namespace. Its pods meet Pod Security restricted. Garage's traces and backup-alerts' gauges go to the
+# telemetry stack (kit.telemetry/client).
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -7,3 +8,4 @@ metadata:
     pod-security.kubernetes.io/enforce: restricted
     pod-security.kubernetes.io/audit: restricted
     pod-security.kubernetes.io/warn: restricted
+    kit.telemetry/client: "true"

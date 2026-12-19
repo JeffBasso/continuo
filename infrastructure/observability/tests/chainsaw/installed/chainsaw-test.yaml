@@ -1,0 +1,153 @@
+# The telemetry stack is installed: its three HelmReleases are Ready, every container in observability and
+# observability-agent has a memory limit, the ClickHouse and Keeper volumes are in no Longhorn job (SigNoz's own, its
+# users and dashboards, stays in the backups), ClickHouse answers,
+# and each pod's memory is printed against its limit (the run's record). No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: installed
+spec:
+  description: Every part is Ready within its limits, and the ClickHouse volumes are out of Longhorn's jobs.
+  timeouts:
+    assert: 15m
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: the releases are Ready
+      try:
+        - assert:
+            resource:
+              apiVersion: helm.toolkit.fluxcd.io/v2
+              kind: HelmRelease
+              metadata:
+                name: signoz
+                namespace: observability
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: helm.toolkit.fluxcd.io/v2
+              kind: HelmRelease
+              metadata:
+                name: k8s-infra-cluster
+                namespace: observability
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+        - assert:
+            resource:
+              apiVersion: helm.toolkit.fluxcd.io/v2
+              kind: HelmRelease
+              metadata:
+                name: k8s-infra-agent
+                namespace: observability-agent
+              status:
+                (conditions[?type == 'Ready']):
+                  - status: 'True'
+    - name: every container has a memory limit and no pod restarted
+      try:
+        - script:
+            content: |
+              set -eu
+              bad=0
+              for ns in observability observability-agent; do
+                kubectl -n "$ns" get pods -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.phase}{"\t"}{range .spec.initContainers[*]}{.name}={.resources.limits.memory},{end}{range .spec.containers[*]}{.name}={.resources.limits.memory},{end}{"\t"}{range .status.containerStatuses[*]}{.restartCount},{end}{"\n"}{end}' > /tmp/pods-$ns
+                while IFS="$(printf '\t')" read -r pod phase limits restarts; do
+                  [ "$phase" = Succeeded ] && continue
+                  case ",$limits" in *"=,"*) echo "✖ $ns/$pod: a container has no memory limit ($limits)"; bad=1 ;; esac
+                  for r in $(echo "$restarts" | tr ',' ' '); do
+                    [ "$r" -le 1 ] || { echo "✖ $ns/$pod restarted $r times"; bad=1; }
+                  done
+                done < /tmp/pods-$ns
+                cat /tmp/pods-$ns
+              done
+              [ "$bad" = 0 ] && echo "✔ every container has a memory limit; no pod restarted more than once"
+              exit "$bad"
+    - name: the ClickHouse and Keeper volumes are in no Longhorn job
+      try:
+        - script:
+            content: |
+              set -eu
+              pvcs="$(kubectl -n observability get pvc -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.labels.recurring-job\.longhorn\.io/source}{"\t"}{.metadata.labels.recurring-job-group\.longhorn\.io/observability}{"\n"}{end}')"
+              echo "$pvcs"
+              n=0
+              signoz=0
+              while IFS= read -r line; do
+                [ -n "$line" ] || continue
+                if echo "$line" | grep -q '^signoz-db-'; then
+                  if echo "$line" | grep -q enabled; then echo "✖ SigNoz's own volume is out of the backups: $line"; exit 1; fi
+                  signoz=1
+                  continue
+                fi
+                echo "$line" | grep -q "$(printf '\tenabled\tenabled')" || { echo "✖ a volume isn't in group observability only: $line"; exit 1; }
+                n=$((n + 1))
+              done <<EOF
+              $pvcs
+              EOF
+              [ "$signoz" = 1 ] || { echo "✖ no SigNoz volume"; exit 1; }
+              echo "$pvcs" | grep -q keeper || { echo "✖ no Keeper volume"; exit 1; }
+              echo "$pvcs" | grep -v keeper | grep -q clickhouse || { echo "✖ no ClickHouse volume"; exit 1; }
+              [ -z "$(kubectl get recurringjobs.longhorn.io -n longhorn-system -o jsonpath='{range .items[*]}{.spec.groups}{"\n"}{end}' | grep -w observability)" ] ||
+                { echo "✖ a Longhorn recurring job runs group observability"; exit 1; }
+              echo "✔ $n volumes, in group observability, which no recurring job runs; SigNoz's own is in the backups"
+    - name: ClickHouse answers, and each pod's memory against its limit
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n observability apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: chainsaw-ch}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: ch
+                    image: docker.io/clickhouse/clickhouse-server:25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a
+                    command: ["sleep", "1800"]
+                    env:
+                      - {name: HOME, value: /tmp}
+                      - {name: CLICKHOUSE_USER, value: admin}
+                      - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: clickhouse-admin, key: password}}}
+                    resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+                    volumeMounts: [{name: tmp, mountPath: /tmp}]
+                volumes: [{name: tmp, emptyDir: {}}]
+              EOF
+              kubectl -n observability wait --for=condition=Ready pod/chainsaw-ch --timeout=180s >/dev/null
+              echo "SELECT version()" | kubectl -n observability exec -i chainsaw-ch -- clickhouse-client --host signoz-clickhouse
+              echo "SELECT database, count() FROM system.tables WHERE database LIKE 'signoz_%' GROUP BY database ORDER BY database FORMAT TSV" |
+                kubectl -n observability exec -i chainsaw-ch -- clickhouse-client --host signoz-clickhouse | tee /tmp/dbs
+              for db in signoz_traces signoz_logs signoz_metrics; do
+                grep -q "^$db" /tmp/dbs || { echo "✖ no $db database"; exit 1; }
+              done
+              echo "✔ ClickHouse answers, with SigNoz's three databases"
+              kubectl top pods -n observability --no-headers 2>/dev/null || echo "(metrics-server not ready; no memory figures)"
+              kubectl top pods -n observability-agent --no-headers 2>/dev/null || true
+      finally:
+        - script:
+            content: kubectl -n observability delete pod chainsaw-ch --wait=false --ignore-not-found >/dev/null
+    - name: signoz-setup finished, and a second run changes nothing
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n flux-system wait --for=condition=Ready kustomization/observability-setup --timeout=600s >/dev/null
+              kubectl -n observability wait --for=condition=Complete job/signoz-setup --timeout=300s >/dev/null
+              kubectl -n observability logs job/signoz-setup | tail -n 20
+              # kubectl makes a Job from a CronJob only, so the second run is a copy of the first one's pod.
+              kubectl -n observability get job signoz-setup -o json |
+                jq '{apiVersion, kind, metadata: {name: "chainsaw-setup-again", namespace: "observability"},
+                     spec: {backoffLimit: 1, template: {metadata: {labels: {"app.kubernetes.io/name": "signoz-setup"}}, spec: .spec.template.spec}}}' |
+                kubectl create -f - >/dev/null
+              kubectl -n observability wait --for=condition=Complete job/chainsaw-setup-again --timeout=300s >/dev/null ||
+                { kubectl -n observability logs job/chainsaw-setup-again || true; echo "✖ the second setup run failed"; exit 1; }
+              last="$(kubectl -n observability logs job/chainsaw-setup-again | tail -n 1)"
+              [ "$last" = "0 changes, 0 drift" ] || { kubectl -n observability logs job/chainsaw-setup-again; echo "✖ the second run said '$last'"; exit 1; }
+              echo "✔ a second setup run changes nothing ($last)"
+      finally:
+        - script:
+            content: kubectl -n observability delete job chainsaw-setup-again --wait=false --ignore-not-found >/dev/null

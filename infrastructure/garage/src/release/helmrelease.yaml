@@ -54,6 +54,7 @@ spec:
 
         [admin]
         api_bind_addr = "[::]:3903"
+        trace_sink = "http://signoz-otel-collector.observability.svc.cluster.local:4317"
     deployment:
       kind: StatefulSet
       replicaCount: 1

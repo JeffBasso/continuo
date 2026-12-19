@@ -1,0 +1,75 @@
+# A Kustomization that fails on purpose is found by name in both: in metrics (kit.flux.ready with ready False, from the
+# cluster collector's reading of Flux's objects) and in logs (its Kubernetes events). It is deleted at the end.
+# Values: sourceKind (GitRepository or OCIRepository), the kind of the continuo source.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: flux
+spec:
+  description: A Kustomization that fails on purpose is found in metrics and in logs, by name.
+  timeouts:
+    apply: 1m
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: a Kustomization that can't build
+      try:
+        - apply:
+            resource:
+              apiVersion: kustomize.toolkit.fluxcd.io/v1
+              kind: Kustomization
+              metadata:
+                name: chainsaw-broken
+                namespace: flux-system
+              spec:
+                interval: 1m
+                path: ./this-path-is-not-there
+                prune: true
+                sourceRef:
+                  kind: ($values.sourceKind)
+                  name: continuo
+      cleanup:
+        - script:
+            content: kubectl -n flux-system delete kustomization chainsaw-broken --ignore-not-found --wait=false >/dev/null
+    - name: found in metrics and in logs
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n observability apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: chainsaw-flux-ch}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: ch
+                    image: docker.io/clickhouse/clickhouse-server:25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a
+                    command: ["sleep", "1800"]
+                    env:
+                      - {name: HOME, value: /tmp}
+                      - {name: CLICKHOUSE_USER, value: admin}
+                      - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: clickhouse-admin, key: password}}}
+                    resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+                    volumeMounts: [{name: tmp, mountPath: /tmp}]
+                volumes: [{name: tmp, emptyDir: {}}]
+              EOF
+              kubectl -n observability wait --for=condition=Ready pod/chainsaw-flux-ch --timeout=180s >/dev/null
+              chq() { kubectl -n observability exec -i chainsaw-flux-ch -- clickhouse-client --host signoz-clickhouse --format TSV; }
+              m=0; l=0
+              for _ in $(seq 1 60); do
+                [ "$m" -ge 1 ] || m="$(echo "SELECT count() FROM signoz_metrics.distributed_time_series_v4 WHERE metric_name = 'kit.flux.ready' AND JSONExtractString(labels, 'name') = 'chainsaw-broken' AND JSONExtractString(labels, 'kind') = 'Kustomization' AND JSONExtractString(labels, 'ready') = 'False'" | chq)"
+                [ "$l" -ge 1 ] || l="$(echo "SELECT count() FROM signoz_logs.distributed_logs_v2 WHERE resources_string['kit.source'] = 'k8s-events' AND resources_string['k8s.object.name'] = 'chainsaw-broken'" | chq)"
+                [ "$m" -ge 1 ] && [ "$l" -ge 1 ] && break
+                sleep 5
+              done
+              [ "$m" -ge 1 ] || { echo "✖ kit.flux.ready doesn't show chainsaw-broken not Ready within 5 minutes"; exit 1; }
+              [ "$l" -ge 1 ] || { echo "✖ no event of chainsaw-broken in the logs within 5 minutes"; exit 1; }
+              echo "✔ chainsaw-broken: Ready False in kit.flux.ready ($m series), and $l event lines"
+              echo "SELECT body FROM signoz_logs.distributed_logs_v2 WHERE resources_string['k8s.object.name'] = 'chainsaw-broken' ORDER BY timestamp DESC LIMIT 3" | chq
+      finally:
+        - script:
+            content: kubectl -n observability delete pod chainsaw-flux-ch --wait=false --ignore-not-found >/dev/null

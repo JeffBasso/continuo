@@ -1,6 +1,7 @@
-# A tiny web server that answers every request with one line of text. Its values come from the Flux
-# Kustomization that applies it (postBuild.substitute): HELLO_REPLICAS and HELLO_TEXT. The optional Secret
-# hello-extra is mounted when an environment provides one (a private repo's SOPS-encrypted proof).
+# A small web server that answers every request with one line of text, and reports its traces and metrics to the
+# cluster's telemetry collector (app/ is its source). Its values come from the Flux Kustomization that applies it
+# (postBuild.substitute): HELLO_REPLICAS and HELLO_TEXT. The optional Secret hello-extra is mounted when an
+# environment provides one (a private repo's SOPS-encrypted proof). With no collector, it answers just the same.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -26,8 +27,16 @@ spec:
           type: RuntimeDefault
       containers:
         - name: hello
-          image: docker.io/hashicorp/http-echo:1.0@sha256:fcb75f691c8b0414d670ae570240cbf95502cc18a9ba57e982ecac589760a186
-          args: ["-listen=:5678", "-text=${HELLO_TEXT:=Hello from Continuo}"]
+          image: ghcr.io/jeffbasso/continuo/hello@sha256:449d18fb6c5ef50a7be405598506678cbe47f98615782282148f6084f22df8d4
+          env:
+            - name: HELLO_TEXT
+              value: "${HELLO_TEXT:=Hello from Continuo}"
+            - name: HELLO_PORT
+              value: "5678"
+            - name: OTEL_SERVICE_NAME
+              value: hello
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://signoz-otel-collector.observability.svc:4318
           ports:
             - name: http
               containerPort: 5678
@@ -38,9 +47,9 @@ spec:
           resources:
             requests:
               cpu: 10m
-              memory: 16Mi
+              memory: 48Mi
             limits:
-              memory: 32Mi
+              memory: 96Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

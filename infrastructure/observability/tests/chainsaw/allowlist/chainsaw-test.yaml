@@ -1,0 +1,141 @@
+# What the telemetry allowlist refuses never reaches ClickHouse, searched in every table of SigNoz's databases:
+# fake secrets inside a kept platform line (the line is kept, the secrets become [filtered]), the text of a line from an
+# unlisted container, an unlisted key and an unlisted metric label sent over OTLP as hello. It runs twice: once as
+# installed, and again after the collector restarts and takes SigNoz's remote configuration, so the filter must survive
+# it. Each planted value carries a fresh marker; the kept line's marker is the check that the search can find a line.
+# No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: allowlist
+spec:
+  description: Planted secrets, an unlisted key, label and container text don't reach ClickHouse, in any table.
+  timeouts:
+    exec: 20m
+    cleanup: 2m
+  steps:
+    - name: refused values are in no table, before and after the collector's remote configuration
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n observability apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: chainsaw-allow-ch}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: ch
+                    image: docker.io/clickhouse/clickhouse-server:25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a
+                    command: ["sleep", "3600"]
+                    env:
+                      - {name: HOME, value: /tmp}
+                      - {name: CLICKHOUSE_USER, value: admin}
+                      - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: clickhouse-admin, key: password}}}
+                    resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+                    volumeMounts: [{name: tmp, mountPath: /tmp}]
+                volumes: [{name: tmp, emptyDir: {}}]
+              EOF
+              kubectl -n observability wait --for=condition=Ready pod/chainsaw-allow-ch --timeout=180s >/dev/null
+              chq() { kubectl -n observability exec -i chainsaw-allow-ch -- clickhouse-client --host signoz-clickhouse --format TSV; }
+              tables="$(echo "SELECT database || '.' || name FROM system.tables WHERE database LIKE 'signoz_%' AND engine LIKE '%MergeTree%' ORDER BY 1" | chq)"
+              [ -n "$tables" ] || { echo "✖ no SigNoz tables"; exit 1; }
+              # found <text>...: a line "<text> <table> <rows>" for each SigNoz table that holds one of them. One client
+              # run for all the tables; a query that fails stops it. ClickHouse works near its memory cap, so the search reads
+              # small blocks on one thread, and starts again up to three times; one that keeps failing fails the test.
+              found() {
+                list=""
+                for v in "$@"; do list="$list${list:+, }'$v'"; done
+                for t in $tables; do
+                  echo "SELECT v, '$t', count() FROM (SELECT formatRow('TSV', *) AS r FROM $t) ARRAY JOIN [$list] AS v WHERE position(r, v) > 0 GROUP BY v SETTINGS max_execution_time = 60, max_threads = 1, max_block_size = 1000;"
+                done > /tmp/search.sql
+                for try in 1 2 3 4; do
+                  echo "SYSTEM JEMALLOC PURGE" | chq >/dev/null 2>&1 || true
+                  if chq < /tmp/search.sql > /tmp/held 2> /tmp/search.err; then cat /tmp/held; return 0; fi
+                  [ "$try" = 4 ] || sleep 15
+                done
+                cat /tmp/search.err >&2
+                return 1
+              }
+              # pod <namespace> <name> <container> <command...>: a short restricted pod; waits for it to finish
+              pod() {
+                ns="$1"; name="$2"; ctr="$3"; shift 3
+                kubectl -n "$ns" apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: $name}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: $ctr
+                    image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+                    command: ["sh", "-c", "$*"]
+                    resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+                    volumeMounts: [{name: payload, mountPath: /payload, readOnly: true}]
+                volumes: [{name: payload, configMap: {name: chainsaw-allow-payload, optional: true}}]
+              EOF
+                for _ in $(seq 1 60); do
+                  phase="$(kubectl -n "$ns" get pod "$name" -o jsonpath='{.status.phase}')"
+                  [ "$phase" = Succeeded ] || [ "$phase" = Failed ] && break
+                  sleep 2
+                done
+                echo "$phase"
+              }
+              # round <n>: plants a fresh set and checks it
+              round() {
+                m="ksw$(date +%s)r$1"; M="$(echo "$m" | tr 'a-z' 'A-Z')"
+                now="$(date +%s)000000000"
+                # 1. a kept platform line (garage/setup) carrying fake secrets
+                line="kept-$m token ghp_${m}aaaaaaaaaaaaaaaaaaaaaaaa jwt eyJ${m}a.eyJ${m}b.${m}c key AGE-SECRET-KEY-1${M}ZZ auth Bearer ${m}tok"
+                [ "$(pod garage "chainsaw-allow-setup-$1" setup "echo '$line'; sleep 5")" = Succeeded ] || { echo "✖ the garage/setup pod failed"; exit 1; }
+                # 2. the text of a line from an unlisted container
+                [ "$(pod default "chainsaw-allow-chatter-$1" chatter "echo 'unlisted-$m some text an unlisted container wrote'; sleep 5")" = Succeeded ] ||
+                  { echo "✖ the unlisted pod failed"; exit 1; }
+                # 3. an unlisted key and an unlisted metric label, sent over OTLP as hello from hello's namespace
+                printf '%s' "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"hello\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$now\",\"severityText\":\"INFO\",\"body\":{\"stringValue\":\"request\"},\"attributes\":[{\"key\":\"unlisted.key\",\"value\":{\"stringValue\":\"key-$m\"}},{\"key\":\"http.route\",\"value\":{\"stringValue\":\"/\"}}]}]}]}]}" > /tmp/logs.json
+                printf '%s' "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"hello\"}}]},\"scopeMetrics\":[{\"metrics\":[{\"name\":\"http.server.request.duration\",\"gauge\":{\"dataPoints\":[{\"asDouble\":1,\"timeUnixNano\":\"$now\",\"attributes\":[{\"key\":\"user.email\",\"value\":{\"stringValue\":\"label-$m\"}}]}]}}]}]}]}" > /tmp/metrics.json
+                kubectl -n hello create configmap chainsaw-allow-payload --from-file=/tmp/logs.json --from-file=/tmp/metrics.json \
+                  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+                otlp="http://signoz-otel-collector.observability.svc:4318"
+                [ "$(pod hello "chainsaw-allow-otlp-$1" otlp "wget -qO- -T 10 --header Content-Type:application/json --post-file /payload/logs.json $otlp/v1/logs && wget -qO- -T 10 --header Content-Type:application/json --post-file /payload/metrics.json $otlp/v1/metrics")" = Succeeded ] ||
+                  { echo "✖ the collector refused hello's OTLP"; kubectl -n hello logs "chainsaw-allow-otlp-$1" || true; exit 1; }
+                kept=0
+                for _ in $(seq 1 36); do
+                  kept="$(echo "SELECT count() FROM signoz_logs.distributed_logs_v2 WHERE position(body, 'kept-$m') > 0" | chq)"
+                  [ "$kept" -ge 1 ] && break
+                  sleep 5
+                done
+                [ "$kept" -ge 1 ] || { echo "✖ round $1: the kept garage/setup line never arrived, so the search proves nothing"; exit 1; }
+                filtered="$(echo "SELECT count() FROM signoz_logs.distributed_logs_v2 WHERE position(body, 'kept-$m') > 0 AND position(body, '[filtered]') > 0" | chq)"
+                [ "$filtered" -ge 1 ] || { echo "✖ round $1: the kept line has no [filtered]"; exit 1; }
+                sleep 30
+                held="$(found "kept-$m" "ghp_$m" "eyJ$m" "$M" "${m}tok" "unlisted-$m" "key-$m" "label-$m")" ||
+                  { echo "✖ round $1: the search failed"; exit 1; }
+                echo "$held" | grep -q "^kept-$m" || { echo "✖ round $1: the search didn't find the kept line, so it proves nothing"; exit 1; }
+                leaked="$(echo "$held" | grep -v "^kept-$m" || true)"
+                [ -z "$leaked" ] || { echo "✖ round $1: these are stored:"; echo "$leaked"; exit 1; }
+                echo "✔ round $1: the kept line arrived with [filtered]; no secret, unlisted text, key or label is in any of $(echo "$tables" | wc -l) tables"
+                for p in "garage chainsaw-allow-setup-$1" "default chainsaw-allow-chatter-$1" "hello chainsaw-allow-otlp-$1"; do
+                  set -- $p; kubectl -n "$1" delete pod "$2" --wait=false >/dev/null 2>&1 || true
+                done
+              }
+              round 1
+              kubectl -n observability rollout restart deploy/signoz-otel-collector >/dev/null
+              kubectl -n observability rollout status deploy/signoz-otel-collector --timeout=300s
+              sleep 120
+              round 2
+      finally:
+        - script:
+            content: |
+              kubectl -n observability delete pod chainsaw-allow-ch --wait=false --ignore-not-found >/dev/null
+              kubectl -n hello delete configmap chainsaw-allow-payload --ignore-not-found >/dev/null
+              for ns in garage default hello; do
+                kubectl -n "$ns" get pods -o name | grep chainsaw-allow- | xargs -r kubectl -n "$ns" delete --wait=false >/dev/null 2>&1 || true
+              done

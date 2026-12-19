@@ -1,0 +1,320 @@
+# SigNoz 1.0.2 (SigNoz v0.154.0): ClickHouse, its Keeper and operator, SigNoz (API and UI) and its collector. One
+# replica of each; every image by digest; every container with a memory limit (the starting budget, 3 GiB in all).
+# What differs from the chart's defaults, and why: README.md. The collector's pipelines come from the telemetry
+# allowlist (collector-values.yaml, generated). Failed installs and upgrades are not retried or rolled back: the
+# stack stays as it failed, for someone to look at.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: signoz
+  namespace: observability
+spec:
+  interval: 1h
+  timeout: 15m
+  chart:
+    spec:
+      chart: signoz
+      version: "1.0.2"
+      sourceRef:
+        kind: HelmRepository
+        name: signoz
+  install:
+    crds: CreateReplace
+    remediation:
+      retries: 0
+  upgrade:
+    crds: CreateReplace
+    remediation:
+      retries: 0
+      remediateLastFailure: false
+  valuesFrom:
+    - kind: ConfigMap
+      name: signoz-collector-values
+      valuesKey: values.yaml
+  values:
+    hooks:
+      uninstall:
+        enabled: false      # its kubectl image; to remove the stack, delete the installations before the operator
+    clickhouse:
+      image:
+        # By digest only: the chart puts this tag in a label, where "25.12.5@sha256:..." isn't valid. The
+        # comment is the version tests/vendor.sh checks the digest against.
+        repository: docker.io/clickhouse/clickhouse-server@sha256   # 25.12.5
+        tag: "cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a"
+      existingSecret: clickhouse-admin
+      existingSecretPasswordKey: password
+      existingSecretPasswordSha256Key: password_sha256
+      operatorUpgradeHook:
+        enabled: false      # Flux replaces the operator's CRDs from the chart (crds: CreateReplace)
+      udf:
+        enabled: false      # no download from GitHub at each start: our image below carries the checked binary
+      extraInitContainers:
+        - name: histogram-quantile
+          image: ghcr.io/jeffbasso/continuo/histogram-quantile@sha256:89311b2558d1a2067f4c64fae809df3325a166b1fb7a58e0b11513b3e6019f63
+          command: ["cp", "/histogram-quantile", "/var/lib/clickhouse/user_scripts/histogramQuantile"]
+          volumeMounts:
+            - name: shared-binary-volume
+              mountPath: /var/lib/clickhouse/user_scripts
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {memory: 32Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities: {drop: ["ALL"]}
+            seccompProfile: {type: RuntimeDefault}
+      settings:
+        logger/level: warning                       # the image logs every query at trace level
+        max_server_memory_usage: "1207959552"       # 1152 MiB of the 1536 MiB limit
+        mark_cache_size: "134217728"
+        index_mark_cache_size: "67108864"
+        uncompressed_cache_size: "0"
+        mmap_cache_size: "256"
+        max_concurrent_queries: "20"
+      profiles:
+        default/max_memory_usage: "536870912"       # one query at most 512 MiB
+        telemetry_reader/readonly: "1"
+        telemetry_reader/max_execution_time: "10"
+        telemetry_reader/max_memory_usage: "268435456"
+        telemetry_reader/max_result_rows: "1000"
+        telemetry_reader/max_concurrent_queries_for_user: "2"
+      files:
+        config.d/storage.xml: |
+          <clickhouse>
+            <storage_configuration>
+              <disks>
+                <default>
+                  <keep_free_space_bytes>1073741824</keep_free_space_bytes>
+                </default>
+              </disks>
+            </storage_configuration>
+          </clickhouse>
+        config.d/system_log.xml: |
+          <clickhouse>
+            <!-- Every system log is kept 3 days. The chart (and, for the span log, the image) gives these an engine line, and
+                 ClickHouse won't start if a log has an engine and a ttl beside it: so each is replaced whole, its expiry in
+                 the engine line. -->
+            <part_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></part_log>
+            <trace_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></trace_log>
+            <query_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></query_log>
+            <query_thread_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></query_thread_log>
+            <query_views_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></query_views_log>
+            <metric_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></metric_log>
+            <asynchronous_metric_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></asynchronous_metric_log>
+            <crash_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></crash_log>
+            <processors_profile_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></processors_profile_log>
+            <asynchronous_insert_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></asynchronous_insert_log>
+            <backup_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></backup_log>
+            <blob_storage_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></blob_storage_log>
+            <session_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></session_log>
+            <zookeeper_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></zookeeper_log>
+            <opentelemetry_span_log replace="1"><engine>ENGINE = MergeTree PARTITION BY finish_date ORDER BY (finish_date, finish_time_us) TTL finish_date + INTERVAL 3 DAY</engine></opentelemetry_span_log>
+            <!-- No engine line anywhere for these: a plain ttl. -->
+            <text_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></text_log>
+            <error_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></error_log>
+            <query_metric_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></query_metric_log>
+            <s3queue_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></s3queue_log>
+            <background_schedule_pool_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></background_schedule_pool_log>
+            <instrumentation_trace_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></instrumentation_trace_log>
+            <iceberg_metadata_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></iceberg_metadata_log>
+            <delta_lake_metadata_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></delta_lake_metadata_log>
+            <aggregated_zookeeper_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></aggregated_zookeeper_log>
+            <zookeeper_connection_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></zookeeper_connection_log>
+          </clickhouse>
+      resources:
+        requests: {cpu: 100m, memory: 512Mi}
+        limits: {memory: 1536Mi}
+      podSecurityContext:
+        runAsUser: 101
+        runAsGroup: 101
+        runAsNonRoot: true
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      containerSecurityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {drop: ["ALL"]}
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      persistence:
+        storageClass: longhorn
+        size: ${CLICKHOUSE_VOLUME_SIZE:=10Gi}
+    keeper:
+      image:
+        # By digest only: the chart puts this tag in a label, where "25.12.5@sha256:..." isn't valid. The
+        # comment is the version tests/vendor.sh checks the digest against.
+        repository: docker.io/clickhouse/clickhouse-keeper@sha256   # 25.12.5
+        tag: "525b8b0f93ccb371131c46f22a066ea43d33d74aba314203e8044609945d8524"
+      resources:
+        requests: {cpu: 20m, memory: 96Mi}
+        limits: {memory: 192Mi}
+      podSecurityContext:
+        runAsUser: 101
+        runAsGroup: 101
+        runAsNonRoot: true
+        fsGroup: 101
+        seccompProfile: {type: RuntimeDefault}
+      containerSecurityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {drop: ["ALL"]}
+        runAsNonRoot: true
+        seccompProfile: {type: RuntimeDefault}
+      persistence:
+        storageClass: longhorn
+        size: 1Gi
+    altinity-clickhouse-operator:
+      crdHook:
+        enabled: false
+      operator:
+        image:
+          repository: docker.io/altinity/clickhouse-operator
+          tag: "0.27.4@sha256:c60c872fedd85017f843167dfdd2b900bb06b668a3deaf02b21782e59af859e3"
+        resources:
+          requests: {cpu: 10m, memory: 48Mi}
+          limits: {memory: 96Mi}
+        containerSecurityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: ["ALL"]}
+          runAsNonRoot: true
+      metrics:
+        image:
+          repository: docker.io/altinity/metrics-exporter
+          tag: "0.27.4@sha256:d257a72e6a6a9e1a9768b7a5a231b56901ea6dee668e41c7243b78bd298f631a"
+        resources:
+          requests: {cpu: 5m, memory: 16Mi}
+          limits: {memory: 32Mi}
+        containerSecurityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: ["ALL"]}
+          runAsNonRoot: true
+      podSecurityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile: {type: RuntimeDefault}
+    signoz:
+      image:
+        repository: docker.io/signoz/signoz-community       # the same version without the Enterprise-licensed code
+        tag: "v0.154.0@sha256:e4dfef0bbe1831368b7e10c00460047ea90db3f61a594285b5718205417c7b10"
+      env:
+        signoz_global_external__url: https://${OBS_HOST:=127.0.0.1}/signoz
+        signoz_alertmanager_signoz_external__url: https://${OBS_HOST:=127.0.0.1}/signoz
+        signoz_statsreporter_enabled: "false"
+        signoz_statsreporter_collect_identities: "false"
+        signoz_analytics_enabled: "false"
+        signoz_serviceaccount_analytics_enabled: "false"
+        signoz_version_banner_enabled: "false"
+        signoz_pprof_enabled: "false"
+        signoz_user_root_enabled: "true"
+        signoz_user_root_email:
+          valueFrom:
+            secretKeyRef: {name: signoz-admin, key: email}
+        signoz_user_root_password:
+          valueFrom:
+            secretKeyRef: {name: signoz-admin, key: password}
+        signoz_user_root_org_name: continuo
+      resources:
+        requests: {cpu: 50m, memory: 192Mi}
+        limits: {memory: 384Mi}
+      podSecurityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: {type: RuntimeDefault}
+      containerSecurityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {drop: ["ALL"]}
+        runAsNonRoot: true
+      persistence:
+        storageClass: longhorn
+        size: 1Gi
+    telemetryStoreMigrator:
+      ttlSecondsAfterFinished: 604800
+      resources:
+        requests: {cpu: 10m, memory: 64Mi}
+        limits: {memory: 128Mi}
+      podSecurityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containerSecurityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: ["ALL"]}
+        runAsNonRoot: true
+    otelCollector:
+      image:
+        repository: docker.io/signoz/signoz-otel-collector
+        tag: "v0.166.0@sha256:304876ba20a1da1f018bc63a0404fc51a4281159585fd1d557ed7de2affffac2"
+      ports:
+        otlp-agent:
+          enabled: true
+          containerPort: 4319
+          servicePort: 4319
+          protocol: TCP
+        jaeger-thrift: {enabled: false}
+        jaeger-grpc: {enabled: false}
+        logsheroku: {enabled: false}
+        logsjson: {enabled: false}
+      # Garage's metrics token, for its scrape (the allowlist's scrapes.garage.token): a file, never the config.
+      # Optional, so the collector starts before observability-keys has copied it; the scrape fails until then.
+      extraVolumes:
+        - name: scrape-garage
+          secret: {secretName: garage-metrics, optional: true, defaultMode: 288}   # 0440, group fsGroup
+        # The chart has the collector copy its config here at start and rewrite it when SigNoz sends a new one; the
+        # rest of its file system is read-only.
+        - name: running-config
+          emptyDir: {sizeLimit: 16Mi}
+      extraVolumeMounts:
+        - name: scrape-garage
+          mountPath: /var/run/kit/scrape/garage
+          readOnly: true
+        - name: running-config
+          mountPath: /var/tmp
+      resources:
+        requests: {cpu: 50m, memory: 160Mi}
+        limits: {memory: 320Mi}
+      podSecurityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        fsGroup: 10001
+        seccompProfile: {type: RuntimeDefault}
+      containerSecurityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: ["ALL"]}
+        runAsNonRoot: true
+  postRenderers:
+    - kustomize:
+        patches:
+          # telemetry_reader, the telemetry MCP's account: ClickHouse's own users file, the hash only, its limits in the
+          # profile above. Nothing can widen it at run time.
+          - target: {kind: ClickHouseInstallation}
+            patch: |
+              - op: add
+                path: /spec/configuration/users/telemetry_reader~1password_sha256_hex
+                value: {valueFrom: {secretKeyRef: {name: clickhouse-reader, key: password_sha256}}}
+              - op: add
+                path: /spec/configuration/users/telemetry_reader~1profile
+                value: telemetry_reader
+              - op: add
+                path: /spec/configuration/users/telemetry_reader~1networks~1ip
+                value: ["0.0.0.0/0", "::/0"]
+              - op: add
+                path: /spec/templates/volumeClaimTemplates/0/metadata
+                value:
+                  labels:
+                    recurring-job.longhorn.io/source: enabled
+                    recurring-job-group.longhorn.io/observability: enabled
+          # Keeper's volume, like ClickHouse's, is in a recurring-job group with no job: no snapshots, no backups.
+          - target: {kind: ClickHouseKeeperInstallation}
+            patch: |
+              - op: add
+                path: /spec/templates/volumeClaimTemplates/0/metadata
+                value:
+                  labels:
+                    recurring-job.longhorn.io/source: enabled
+                    recurring-job-group.longhorn.io/observability: enabled

@@ -1,0 +1,50 @@
+# With SigNoz's collector stopped, hello answers as fast as before and stays Ready: its telemetry is sent in the
+# background and dropped when nobody takes it. The collector is scaled to zero and back (Flux would also restore it at
+# its next reconcile). hello is timed from the node (the runner), through its Service address. No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: outage
+spec:
+  description: With the collector stopped, hello answers as fast as before and stays Ready.
+  timeouts:
+    exec: 10m
+    cleanup: 5m
+  steps:
+    - name: hello is as fast with the collector stopped
+      try:
+        - script:
+            content: |
+              set -eu
+              ip="$(kubectl -n hello get svc hello -o jsonpath='{.spec.clusterIP}')"
+              port="$(kubectl -n hello get svc hello -o jsonpath='{.spec.ports[0].port}')"
+              # median <n>: the median of n requests' times, in milliseconds; fails if any request fails
+              median() {
+                : > /tmp/times
+                for _ in $(seq 1 "$1"); do
+                  t="$(curl -fsS -o /dev/null -m 10 -w '%{time_total}' "http://$ip:$port/")"
+                  awk -v t="$t" 'BEGIN { printf "%d\n", t * 1000 }' >> /tmp/times
+                done
+                sort -n /tmp/times | awk '{ a[NR] = $1 } END { print a[int((NR + 1) / 2)] }'
+              }
+              before="$(median 30)"
+              kubectl -n observability scale deploy/signoz-otel-collector --replicas=0 >/dev/null
+              kubectl -n observability wait --for=delete pod -l app.kubernetes.io/component=otel-collector --timeout=120s >/dev/null 2>&1 || true
+              sleep 10
+              during="$(median 30)"
+              sleep 40
+              during2="$(median 30)"
+              ready="$(kubectl -n hello get deploy hello -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')"
+              restarts="$(kubectl -n hello get pods -l app.kubernetes.io/name=hello -o jsonpath='{range .items[*]}{.status.containerStatuses[0].restartCount}{" "}{end}')"
+              echo "median ms: before $before, collector stopped $during, then $during2; Available=$ready; restarts: $restarts"
+              for r in $restarts; do [ "$r" = 0 ] || { echo "✖ a hello pod restarted with the collector stopped"; exit 1; }; done
+              [ "$ready" = True ] || { echo "✖ hello isn't Available with the collector stopped"; exit 1; }
+              for d in "$during" "$during2"; do
+                [ "$d" -le $((before * 2 + 20)) ] || { echo "✖ hello slowed from ${before} ms to ${d} ms"; exit 1; }
+              done
+              echo "✔ hello answers as fast with the collector stopped, and stays Available"
+      finally:
+        - script:
+            content: |
+              kubectl -n observability scale deploy/signoz-otel-collector --replicas=1 >/dev/null
+              kubectl -n observability rollout status deploy/signoz-otel-collector --timeout=240s

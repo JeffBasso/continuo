@@ -1,0 +1,140 @@
+# The cluster collector: SigNoz's k8s-infra 0.18.0, its Deployment half only (the node agent is the other half). It
+# watches the API for Kubernetes events and object state (restarts, not-ready, OOM kills) and sends them to SigNoz's
+# collector. Events are marked kit.source=k8s-events, which the telemetry allowlist keeps the text of.
+# It also reads every Kustomization and HelmRelease once a minute and sends one point each, kit.flux.ready, with the
+# object's kind, name, namespace, Ready status and revision: the pinned Flux controllers export only reconcile time,
+# not Ready. Nothing else of the object leaves: its body is emptied before the count.
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: k8s-infra-cluster
+  namespace: observability
+spec:
+  interval: 1h
+  timeout: 10m
+  dependsOn:
+    - name: signoz
+  chart:
+    spec:
+      chart: k8s-infra
+      version: "0.18.0"
+      sourceRef:
+        kind: HelmRepository
+        name: signoz
+  install:
+    remediation:
+      retries: 0
+  upgrade:
+    remediation:
+      retries: 0
+      remediateLastFailure: false
+  values:
+    clusterName: "${CLUSTER_NAME:=continuo}"
+    otelCollectorEndpoint: signoz-otel-collector.observability.svc:4319
+    otelInsecure: true
+    presets:
+      otlpExporter: {enabled: true}
+      otlphttpExporter: {enabled: false}
+      logsCollection: {enabled: false}
+      hostMetrics: {enabled: false}
+      kubeletMetrics: {enabled: false}
+      kubernetesAttributes: {enabled: false}
+      resourceDetection: {enabled: false}
+      clusterMetrics: {enabled: true}
+      k8sEvents: {enabled: true}
+      prometheus: {enabled: false}
+      selfTelemetry:
+        traces: {enabled: false}
+        metrics: {enabled: false}
+        logs: {enabled: false}
+    otelAgent:
+      enabled: false
+    otelDeployment:
+      enabled: true
+      image:
+        registry: docker.io
+        repository: otel/opentelemetry-collector-contrib
+        tag: "0.139.0@sha256:faf125d656fa47cea568b2f3b4494efd2525083bc75c1e96038bc23f05cd68fd"
+      clusterRole:
+        rules:      # the chart's, and the two Flux kinds (read only)
+          - apiGroups: [""]
+            resources: [events, namespaces, namespaces/status, nodes, nodes/spec, pods, pods/status,
+                        replicationcontrollers, replicationcontrollers/status, resourcequotas, services]
+            verbs: ["get", "list", "watch"]
+          - apiGroups: ["apps"]
+            resources: ["daemonsets", "deployments", "replicasets", "statefulsets"]
+            verbs: ["get", "list", "watch"]
+          - apiGroups: ["extensions"]
+            resources: ["daemonsets", "deployments", "replicasets"]
+            verbs: ["get", "list", "watch"]
+          - apiGroups: ["batch"]
+            resources: ["jobs", "cronjobs"]
+            verbs: ["get", "list", "watch"]
+          - apiGroups: ["autoscaling"]
+            resources: ["horizontalpodautoscalers"]
+            verbs: ["get", "list", "watch"]
+          - apiGroups: ["kustomize.toolkit.fluxcd.io", "helm.toolkit.fluxcd.io"]
+            resources: ["kustomizations", "helmreleases"]
+            verbs: ["get", "list"]
+      config:
+        receivers:
+          k8sobjects/flux:
+            objects:
+              - {name: kustomizations, group: kustomize.toolkit.fluxcd.io, mode: pull, interval: 60s}
+              - {name: helmreleases, group: helm.toolkit.fluxcd.io, mode: pull, interval: 60s}
+        processors:
+          resource/kit:
+            attributes:
+              - {key: kit.source, value: k8s-events, action: upsert}
+          transform/flux:
+            error_mode: ignore     # a missing condition index only skips that statement
+            log_statements:
+              - context: log
+                statements:
+                  - set(attributes["kind"], body["kind"])
+                  - set(attributes["name"], body["metadata"]["name"])
+                  - set(attributes["namespace"], body["metadata"]["namespace"])
+                  - set(attributes["ready"], "Unknown")
+                  - set(attributes["ready"], body["status"]["conditions"][0]["status"]) where body["status"]["conditions"][0]["type"] == "Ready"
+                  - set(attributes["ready"], body["status"]["conditions"][1]["status"]) where body["status"]["conditions"][1]["type"] == "Ready"
+                  - set(attributes["ready"], body["status"]["conditions"][2]["status"]) where body["status"]["conditions"][2]["type"] == "Ready"
+                  - set(attributes["ready"], body["status"]["conditions"][3]["status"]) where body["status"]["conditions"][3]["type"] == "Ready"
+                  - set(attributes["revision"], "")
+                  - set(attributes["revision"], body["status"]["lastAppliedRevision"]) where body["kind"] == "Kustomization"
+                  - set(attributes["revision"], body["status"]["lastAttemptedRevision"]) where body["kind"] == "HelmRelease"
+                  - set(body, "")
+        connectors:
+          count/flux:
+            logs:
+              kit.flux.ready:
+                description: One per Kustomization and HelmRelease each minute, with its Ready status.
+                attributes:
+                  - {key: kind}
+                  - {key: name}
+                  - {key: namespace}
+                  - {key: ready}
+                  - {key: revision}
+        extensions:
+          zpages: null
+          pprof: null
+        service:
+          extensions: [health_check]
+          telemetry:   # its own metrics on the pod's address, for SigNoz's collector's scrape (cluster-collector)
+            metrics:
+              readers:
+                - pull: {exporter: {prometheus: {host: "0.0.0.0", port: 8888}}}
+          pipelines:
+            logs: {receivers: [], processors: [resource/kit, batch], exporters: []}
+            logs/flux: {receivers: [k8sobjects/flux], processors: [transform/flux], exporters: [count/flux]}
+            metrics/flux: {receivers: [count/flux], processors: [batch], exporters: [otlp]}
+      resources:
+        requests: {cpu: 10m, memory: 48Mi}
+        limits: {memory: 96Mi}
+      podSecurityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile: {type: RuntimeDefault}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: ["ALL"]}

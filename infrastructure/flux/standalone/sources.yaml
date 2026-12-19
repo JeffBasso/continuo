@@ -440,3 +440,116 @@ spec:
       PG_DRILL_STICK: "true"
       PG_STORAGE_SIZE: "5Gi"
       KIT_TZ: "America/Chicago"
+---
+# The telemetry stack, in five stages (keys, the release, the agent, the route, the setup Job). First its passwords, made in the cluster when missing, and Garage's metrics
+# token, copied (a cluster with a private repo brings them with SOPS instead and has no observability-keys).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: observability-keys
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cilium
+    - name: garage-keys
+  interval: 1h
+  path: ./infrastructure/observability/src/keys
+  prune: true
+  wait: true
+  force: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+---
+# ClickHouse, SigNoz and its collector, the cluster collector and the network policies. Never pruned: taking it out of
+# Git must not delete the stored telemetry. A throwaway's ClickHouse volume is half of prod's 10 GiB.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: observability
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cilium
+    - name: longhorn-jobs
+    - name: cert-manager
+    - name: observability-keys
+  interval: 1h
+  timeout: 20m
+  path: ./infrastructure/observability/src/release
+  prune: false
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      CLICKHOUSE_VOLUME_SIZE: "5Gi"
+---
+# The node agent: each node's container logs and kubelet metrics, to the stack's collector.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: observability-agent
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: observability
+  interval: 1h
+  timeout: 10m
+  path: ./infrastructure/observability/src/agent
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      CLUSTER_NAME: "continuo"
+---
+# /signoz over TLS on Traefik, with the cluster's private authority. A private repo sets OBS_HOST to the cluster's LAN
+# address; here it is the loopback default, which the certificate then names.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: observability-route
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: cert-manager
+    - name: observability
+  interval: 1h
+  timeout: 10m
+  path: ./infrastructure/observability/src/route
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      OBS_HOST: "127.0.0.1"
+---
+# SigNoz's settings, its Editor account and the Flux dashboard (signoz-setup); retention values live here.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: observability-setup
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: observability
+  interval: 10m
+  timeout: 10m
+  path: ./infrastructure/observability/src/setup
+  prune: true
+  wait: true
+  force: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      OBS_RETENTION_TRACES_DAYS: "7"
+      OBS_RETENTION_LOGS_DAYS: "7"
+      OBS_RETENTION_METRICS_DAYS: "30"

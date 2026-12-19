@@ -1,0 +1,86 @@
+# Who can reach what: through Traefik, /signoz answers over TLS that verifies against the cluster's authority, and plain
+# HTTP isn't routed; SigNoz refuses an anonymous read; ClickHouse is unreachable from another namespace; a pod in
+# observability can't reach the internet. The TLS checks run from the node (the runner), to Traefik's Service address,
+# naming the address the certificate was made for (OBS_HOST). Values: OBS_HOST, when the standalone entry sets it.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: access
+spec:
+  description: /signoz over TLS only, no anonymous read, ClickHouse not reachable from outside, no egress.
+  timeouts:
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: /signoz over TLS that verifies, and not over plain HTTP; no anonymous read
+      try:
+        - script:
+            env:
+              - name: OBS_HOST
+                value: ($values.OBS_HOST || '127.0.0.1')
+            content: |
+              set -eu
+              kubectl -n kube-system wait --for=condition=Ready certificate/observability-tls --timeout=300s >/dev/null
+              kubectl -n kube-system get secret observability-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > /tmp/obs-ca.crt
+              ip="$(kubectl -n kube-system get svc traefik -o jsonpath='{.spec.clusterIP}')"
+              to="--connect-to $OBS_HOST:443:$ip:443"
+              code=""
+              for _ in $(seq 1 60); do
+                code="$(curl -s -o /dev/null -w '%{http_code}' --cacert /tmp/obs-ca.crt $to "https://$OBS_HOST/signoz/" || true)"
+                case "$code" in 200|301|302|307|308) break ;; esac
+                sleep 5
+              done
+              case "$code" in 200|301|302|307|308) ;; *) echo "✖ https://$OBS_HOST/signoz/ answered '$code'"; exit 1 ;; esac
+              echo "✔ /signoz answers over TLS ($code), verified against the cluster's authority for $OBS_HOST"
+              plain="$(curl -s -o /dev/null -w '%{http_code}' "http://$ip/signoz/" || true)"
+              [ "$plain" = 404 ] || { echo "✖ plain HTTP /signoz answered '$plain', want 404 (not routed)"; exit 1; }
+              echo "✔ plain HTTP isn't routed (404)"
+              if curl -s -o /dev/null --cacert /tmp/obs-ca.crt --connect-to "wrong.example:443:$ip:443" https://wrong.example/signoz/; then
+                echo "✖ the certificate verified for a name it wasn't made for"; exit 1
+              fi
+              echo "✔ the certificate doesn't verify for another name"
+              anon="$(curl -s -o /dev/null -w '%{http_code}' --cacert /tmp/obs-ca.crt $to "https://$OBS_HOST/signoz/api/v2/dashboards" || true)"
+              case "$anon" in 401|403) echo "✔ an anonymous read is refused ($anon)" ;; *) echo "✖ an anonymous read answered '$anon'"; exit 1 ;; esac
+    - name: ClickHouse is unreachable from another namespace, and observability has no way out
+      try:
+        - script:
+            content: |
+              set -eu
+              # probe <namespace> <name> <command>: a short restricted pod; prints its phase
+              probe() {
+                kubectl -n "$1" apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: $2}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: probe
+                    image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+                    command: ["sh", "-c", "$3"]
+                    resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+              EOF
+                for _ in $(seq 1 60); do
+                  phase="$(kubectl -n "$1" get pod "$2" -o jsonpath='{.status.phase}')"
+                  [ "$phase" = Succeeded ] || [ "$phase" = Failed ] && break
+                  sleep 2
+                done
+                kubectl -n "$1" delete pod "$2" --wait=false >/dev/null 2>&1 || true
+                echo "$phase"
+              }
+              for port in 8123 9000; do
+                [ "$(probe hello "chainsaw-access-ch-$port" "nc -z -w 5 signoz-clickhouse.observability.svc $port")" = Failed ] ||
+                  { echo "✖ ClickHouse's $port is reachable from hello"; exit 1; }
+              done
+              echo "✔ ClickHouse (8123, 9000) is unreachable from hello"
+              [ "$(probe hello chainsaw-access-otlp "nc -z -w 5 signoz-otel-collector.observability.svc 4318")" = Succeeded ] ||
+                { echo "✖ hello (a telemetry client) can't reach the collector, so the refusals above prove nothing"; exit 1; }
+              [ "$(probe default chainsaw-access-default "nc -z -w 5 signoz-otel-collector.observability.svc 4318")" = Failed ] ||
+                { echo "✖ a namespace that isn't a telemetry client reached the collector"; exit 1; }
+              echo "✔ the collector takes OTLP from hello and not from default"
+              [ "$(probe observability chainsaw-access-out "nc -z -w 5 1.1.1.1 443")" = Failed ] ||
+                { echo "✖ a pod in observability reached the internet"; exit 1; }
+              echo "✔ a pod in observability can't reach the internet"

@@ -1,0 +1,104 @@
+{
+  "schemaVersion": "v6",
+  "name": "flux",
+  "tags": [{"key": "made-by", "value": "continuo"}],
+  "spec": {
+    "display": {
+      "name": "Flux",
+      "description": "Every Kustomization and HelmRelease: its Ready state and revision, when it wasn't Ready, reconcile time, and the controllers' error lines."
+    },
+    "variables": [],
+    "panels": {
+      "ready": {
+        "kind": "Panel",
+        "spec": {
+          "display": {"name": "Ready state now", "description": "Each object's latest reading (kit.flux.ready): kind, name, namespace, Ready and the revision it applied."},
+          "links": [],
+          "plugin": {"kind": "signoz/TablePanel", "spec": {"formatting": {"decimalPrecision": "0"}}},
+          "queries": [{
+            "kind": "scalar",
+            "spec": {"name": "A", "plugin": {"kind": "signoz/BuilderQuery", "spec": {
+              "name": "A",
+              "signal": "metrics",
+              "aggregations": [{"metricName": "kit.flux.ready", "timeAggregation": "latest", "spaceAggregation": "sum", "reduceTo": "last"}],
+              "groupBy": [
+                {"name": "kind", "fieldContext": "attribute", "fieldDataType": "string"},
+                {"name": "namespace", "fieldContext": "attribute", "fieldDataType": "string"},
+                {"name": "name", "fieldContext": "attribute", "fieldDataType": "string"},
+                {"name": "ready", "fieldContext": "attribute", "fieldDataType": "string"},
+                {"name": "revision", "fieldContext": "attribute", "fieldDataType": "string"}
+              ]
+            }}}
+          }]
+        }
+      },
+      "not-ready": {
+        "kind": "Panel",
+        "spec": {
+          "display": {"name": "Not Ready over time", "description": "Readings with Ready other than True, by object: when each one failed and for how long."},
+          "links": [],
+          "plugin": {"kind": "signoz/TimeSeriesPanel", "spec": {}},
+          "queries": [{
+            "kind": "time_series",
+            "spec": {"name": "A", "plugin": {"kind": "signoz/BuilderQuery", "spec": {
+              "name": "A",
+              "signal": "metrics",
+              "aggregations": [{"metricName": "kit.flux.ready", "timeAggregation": "sum", "spaceAggregation": "sum"}],
+              "filter": {"expression": "ready != 'True'"},
+              "groupBy": [
+                {"name": "kind", "fieldContext": "attribute", "fieldDataType": "string"},
+                {"name": "name", "fieldContext": "attribute", "fieldDataType": "string"}
+              ],
+              "legend": "{{kind}}/{{name}}"
+            }}}
+          }]
+        }
+      },
+      "duration": {
+        "kind": "Panel",
+        "spec": {
+          "display": {"name": "Reconcile time (p95)", "description": "gotk_reconcile_duration_seconds from Flux's controllers, by kind."},
+          "links": [],
+          "plugin": {"kind": "signoz/TimeSeriesPanel", "spec": {}},
+          "queries": [{
+            "kind": "time_series",
+            "spec": {"name": "A", "plugin": {"kind": "signoz/BuilderQuery", "spec": {
+              "name": "A",
+              "signal": "metrics",
+              "aggregations": [{"metricName": "gotk_reconcile_duration_seconds", "timeAggregation": "rate", "spaceAggregation": "p95"}],
+              "groupBy": [{"name": "kind", "fieldContext": "attribute", "fieldDataType": "string"}],
+              "legend": "{{kind}}"
+            }}}
+          }]
+        }
+      },
+      "errors": {
+        "kind": "Panel",
+        "spec": {
+          "display": {"name": "Controllers' latest error lines", "description": "Flux's controllers' log lines at level ERROR, newest first."},
+          "links": [],
+          "plugin": {"kind": "signoz/ListPanel", "spec": {"selectFields": [{"name": "body", "fieldContext": "log", "fieldDataType": "string"}]}},
+          "queries": [{
+            "kind": "raw",
+            "spec": {"name": "A", "plugin": {"kind": "signoz/BuilderQuery", "spec": {
+              "name": "A",
+              "signal": "logs",
+              "filter": {"expression": "k8s.namespace.name = 'flux-system' AND severity_text = 'ERROR'"},
+              "order": [{"key": {"name": "timestamp"}, "direction": "desc"}],
+              "limit": 50
+            }}}
+          }]
+        }
+      }
+    },
+    "layouts": [{"kind": "Grid", "spec": {"items": [
+      {"x": 0, "y": 0, "width": 12, "height": 7, "content": {"$ref": "#/spec/panels/ready"}},
+      {"x": 0, "y": 7, "width": 6, "height": 6, "content": {"$ref": "#/spec/panels/not-ready"}},
+      {"x": 6, "y": 7, "width": 6, "height": 6, "content": {"$ref": "#/spec/panels/duration"}},
+      {"x": 0, "y": 13, "width": 12, "height": 7, "content": {"$ref": "#/spec/panels/errors"}}
+    ]}}],
+    "duration": "24h",
+    "refreshInterval": "1m",
+    "links": []
+  }
+}

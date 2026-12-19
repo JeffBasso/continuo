@@ -37,7 +37,7 @@ STANDALONE="$ROOT/infrastructure/flux/standalone"
 CILIUM="$ROOT/infrastructure/cilium/src/install.yaml"
 LONGHORN="$ROOT/infrastructure/longhorn/src"
 LAYERS=(infrastructure apps platform plugins)
-WAIT_SECONDS="${WAIT_SECONDS:-900}"   # Longhorn pulls a dozen images on a fresh node
+WAIT_SECONDS="${WAIT_SECONDS:-1200}"  # a fresh node pulls every image, and the telemetry stack starts last, in five steps
 mkdir -p "$OUT/bin" "$OUT/reports"
 export PATH="$OUT/bin:$PATH"
 [ -f "$PINS" ] || die "no pins file $PINS"
@@ -95,8 +95,8 @@ cmd_k3s_stock() {
   sudo install -m 0755 "$OUT/k3s" /usr/local/bin/k3s
   # Cilium is the network when this tree has it, as on every real cluster: no flannel, network policy or kube-proxy.
   [ ! -f "$CILIUM" ] || net=(--flannel-backend=none --disable-network-policy --disable-kube-proxy)
-  # Stock otherwise, but without Traefik: nothing here needs an ingress, and it saves the run its start-up.
-  sudo systemd-run --unit k3s --property=Delegate=yes /usr/local/bin/k3s server --disable=traefik "${net[@]}"
+  # Stock otherwise, Traefik included, as on the VM: the telemetry stack's /signoz route and its TLS run on it.
+  sudo systemd-run --unit k3s --property=Delegate=yes /usr/local/bin/k3s server "${net[@]}"
   for _ in $(seq 1 90); do sudo k3s kubectl get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
   mkdir -p ~/.kube && sudo k3s kubectl config view --raw | tee ~/.kube/config > /dev/null && chmod 0600 ~/.kube/config
   for _ in $(seq 1 90); do [ -n "$(kubectl get nodes -o name 2>/dev/null)" ] && break; sleep 2; done
@@ -143,7 +143,14 @@ longhorn_room() {
     sudo mount --bind /mnt/longhorn /var/lib/longhorn
     say '✔' "Longhorn's disk: the runner's /mnt, bind-mounted at /var/lib/longhorn"
   elif [ "$pct" -lt "$want" ] && [ "${RUNNER_ENVIRONMENT:-}" = github-hosted ]; then
-    sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+    # All of it, not just enough to start: the platform's images then take about 20 GB of the same disk.
+    local d
+    for d in /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift \
+      /usr/lib/jvm /usr/lib/google-cloud-sdk /usr/lib/llvm-16 /usr/lib/llvm-17 /usr/lib/llvm-18 /usr/share/miniconda \
+      /usr/local/share/powershell /usr/local/share/chromium /opt/az /opt/google /opt/microsoft /home/linuxbrew; do
+      sudo rm -rf "$d" &
+    done
+    wait
     say '✔' "Longhorn's disk: the root disk, with unused toolchains removed"
   fi
   pct="$(free_pct /var/lib/longhorn)"

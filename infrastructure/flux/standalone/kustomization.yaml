@@ -7,4 +7,6 @@ resources:
   - namespace-garage.yaml
   - namespace-postgres.yaml
   - namespace-postgres-drill.yaml
+  - namespace-observability.yaml
+  - namespace-observability-agent.yaml
   - sources.yaml

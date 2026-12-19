@@ -1,0 +1,10 @@
+# The node agent's namespace. Privileged, because reading each node's container logs needs a hostPath (read-only
+# /var/log/pods); nothing else runs here, and the agent drops every capability.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: observability-agent
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

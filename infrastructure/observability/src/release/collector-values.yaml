@@ -1,0 +1,546 @@
+# Generated from the kit's telemetry allowlist (kit/telemetry/allowlist.yaml) by `uv run kit docs`: don't edit it here.
+# SigNoz's collector config, merged over the chart's (a null removes the chart's part). Every pipeline ends in the
+# allowlist's processors, just before batch, so the store gets only what the list allows. Flux doesn't substitute
+# variables in it: the env: ones are the collector's own.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: signoz-collector-values
+  namespace: observability
+  annotations:
+    kustomize.toolkit.fluxcd.io/substitute: disabled
+data:
+  values.yaml: |
+    otelCollector:
+      config:
+        receivers:
+          otlp:
+            protocols:
+              grpc:
+                endpoint: 0.0.0.0:4317
+                max_recv_msg_size_mib: 16
+              http:
+                endpoint: 0.0.0.0:4318
+          otlp/agent:
+            protocols:
+              grpc:
+                endpoint: 0.0.0.0:4319
+          prometheus/kit:
+            config:
+              scrape_configs:
+              - job_name: flux
+                scrape_interval: 60s
+                honor_labels: false
+                kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names:
+                    - flux-system
+                relabel_configs:
+                - source_labels:
+                  - __meta_kubernetes_pod_label_app
+                  regex: source-controller|kustomize-controller|helm-controller|notification-controller
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_phase
+                  regex: Running
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_ip
+                  regex: (.+)
+                  replacement: $1:8080
+                  target_label: __address__
+                - source_labels:
+                  - __meta_kubernetes_pod_name
+                  target_label: instance
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: gotk_.*|process_resident_memory_bytes|go_memstats_heap_inuse_bytes
+                  action: keep
+              - job_name: postgres
+                scrape_interval: 60s
+                honor_labels: false
+                kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names:
+                    - postgres
+                relabel_configs:
+                - source_labels:
+                  - __meta_kubernetes_pod_label_cnpg_io_cluster
+                  regex: .+
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_phase
+                  regex: Running
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_ip
+                  regex: (.+)
+                  replacement: $1:9187
+                  target_label: __address__
+                - source_labels:
+                  - __meta_kubernetes_pod_name
+                  target_label: instance
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: cnpg_.*|barman_cloud_.*
+                  action: keep
+              - job_name: cnpg-operator
+                scrape_interval: 60s
+                honor_labels: false
+                kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names:
+                    - cnpg-system
+                relabel_configs:
+                - source_labels:
+                  - __meta_kubernetes_pod_label_app_kubernetes_io_name
+                  regex: cloudnative-pg
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_phase
+                  regex: Running
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_ip
+                  regex: (.+)
+                  replacement: $1:8080
+                  target_label: __address__
+                - source_labels:
+                  - __meta_kubernetes_pod_name
+                  target_label: instance
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: controller_runtime_reconcile_.*|workqueue_depth|process_resident_memory_bytes|go_memstats_heap_inuse_bytes
+                  action: keep
+              - job_name: garage
+                scrape_interval: 60s
+                honor_labels: false
+                static_configs:
+                - targets:
+                  - garage-metrics.garage.svc.cluster.local:3903
+                authorization:
+                  type: Bearer
+                  credentials_file: /var/run/kit/scrape/garage/token
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: garage_.*|cluster_.*|api_s3_.*|api_admin_.*|block_.*|rpc_.*|table_.*
+                  action: keep
+              - job_name: longhorn
+                scrape_interval: 60s
+                honor_labels: false
+                static_configs:
+                - targets:
+                  - longhorn-backend.longhorn-system.svc.cluster.local:9500
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: longhorn_.*
+                  action: keep
+              - job_name: clickhouse
+                scrape_interval: 60s
+                honor_labels: false
+                kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names:
+                    - observability
+                relabel_configs:
+                - source_labels:
+                  - __meta_kubernetes_pod_label_app_kubernetes_io_component
+                  regex: clickhouse
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_phase
+                  regex: Running
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_ip
+                  regex: (.+)
+                  replacement: $1:9363
+                  target_label: __address__
+                - source_labels:
+                  - __meta_kubernetes_pod_name
+                  target_label: instance
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: ClickHouseMetrics_.*|ClickHouseAsyncMetrics_.*
+                  action: keep
+              - job_name: keeper
+                scrape_interval: 60s
+                honor_labels: false
+                kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names:
+                    - observability
+                relabel_configs:
+                - source_labels:
+                  - __meta_kubernetes_pod_label_app_kubernetes_io_component
+                  regex: keeper
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_phase
+                  regex: Running
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_ip
+                  regex: (.+)
+                  replacement: $1:9141
+                  target_label: __address__
+                - source_labels:
+                  - __meta_kubernetes_pod_name
+                  target_label: instance
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: ClickHouseMetrics_.*|ClickHouseAsyncMetrics_.*
+                  action: keep
+              - job_name: signoz
+                scrape_interval: 60s
+                honor_labels: false
+                kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names:
+                    - observability
+                relabel_configs:
+                - source_labels:
+                  - __meta_kubernetes_pod_label_app_kubernetes_io_component
+                  regex: signoz
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_phase
+                  regex: Running
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_ip
+                  regex: (.+)
+                  replacement: $1:9090
+                  target_label: __address__
+                - source_labels:
+                  - __meta_kubernetes_pod_name
+                  target_label: instance
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: process_resident_memory_bytes|go_memstats_heap_inuse_bytes
+                  action: keep
+              - job_name: signoz-collector
+                scrape_interval: 60s
+                honor_labels: false
+                static_configs:
+                - targets:
+                  - 127.0.0.1:8888
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: otelcol_.*
+                  action: keep
+              - job_name: cluster-collector
+                scrape_interval: 60s
+                honor_labels: false
+                kubernetes_sd_configs:
+                - role: pod
+                  namespaces:
+                    names:
+                    - observability
+                relabel_configs:
+                - source_labels:
+                  - __meta_kubernetes_pod_label_app_kubernetes_io_instance
+                  regex: k8s-infra-cluster
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_phase
+                  regex: Running
+                  action: keep
+                - source_labels:
+                  - __meta_kubernetes_pod_ip
+                  regex: (.+)
+                  replacement: $1:8888
+                  target_label: __address__
+                - source_labels:
+                  - __meta_kubernetes_pod_name
+                  target_label: instance
+                metric_relabel_configs:
+                - source_labels:
+                  - __name__
+                  regex: otelcol_.*
+                  action: keep
+          jaeger: null
+          httplogreceiver/heroku: null
+          httplogreceiver/json: null
+        connectors:
+          count/kit:
+            logs:
+              kit.telemetry.dropped:
+                description: 'Log records whose text was dropped: their container isn''t on the telemetry allowlist.'
+                conditions:
+                - attributes["kit.text"] == "dropped"
+          signozmeter: null
+        processors:
+          memory_limiter:
+            check_interval: 1s
+            limit_percentage: 80
+            spike_limit_percentage: 20
+          transform/kit_agent_logs:
+            error_mode: silent
+            log_statements:
+            - context: resource
+              statements:
+              - keep_keys(attributes, ["k8s.cluster.name", "k8s.namespace.name", "k8s.node.name", "k8s.pod.name", "k8s.pod.uid", "k8s.container.name", "k8s.container.restart_count", "k8s.deployment.name", "k8s.statefulset.name", "k8s.daemonset.name", "k8s.replicaset.name", "k8s.job.name", "k8s.cronjob.name", "k8s.volume.name", "k8s.volume.type", "k8s.persistentvolumeclaim.name", "k8s.object.kind", "k8s.object.name", "k8s.pod.qos_class", "host.name", "os.type", "service.name", "service.version", "service.instance.id", "telemetry.sdk.language", "telemetry.sdk.name", "telemetry.sdk.version", "kit.source", "host"])
+            - context: log
+              statements:
+              - set(attributes["kit.rule"], "none")
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "flux-system"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "longhorn-system"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "cert-manager"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "cnpg-system"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "kyverno"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "observability"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "observability-agent"
+              - set(attributes["kit.rule"], "app.hello") where resource.attributes["k8s.namespace.name"] == "hello" and resource.attributes["k8s.container.name"] == "hello"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "kube-system" and resource.attributes["k8s.container.name"] == "cilium-agent"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "kube-system" and resource.attributes["k8s.container.name"] == "cilium-operator"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "kube-system" and resource.attributes["k8s.container.name"] == "hubble-relay"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "kube-system" and resource.attributes["k8s.container.name"] == "coredns"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "kube-system" and resource.attributes["k8s.container.name"] == "traefik"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "postgres" and resource.attributes["k8s.container.name"] == "plugin-barman-cloud"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "postgres-drill" and resource.attributes["k8s.container.name"] == "plugin-barman-cloud"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "garage" and resource.attributes["k8s.container.name"] == "garage"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "garage" and resource.attributes["k8s.container.name"] == "setup"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "garage" and resource.attributes["k8s.container.name"] == "alerts"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "postgres" and resource.attributes["k8s.container.name"] == "canary"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "postgres" and resource.attributes["k8s.container.name"] == "schema"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "postgres-drill" and resource.attributes["k8s.container.name"] == "drill"
+              - set(attributes["kit.rule"], "text") where resource.attributes["k8s.namespace.name"] == "postgres-drill" and resource.attributes["k8s.container.name"] == "init"
+              - set(attributes["kit.rule"], "no_text") where resource.attributes["k8s.namespace.name"] == "postgres" and resource.attributes["k8s.container.name"] == "postgres"
+              - set(attributes["kit.rule"], "no_text") where resource.attributes["k8s.namespace.name"] == "postgres-drill" and resource.attributes["k8s.container.name"] == "postgres"
+              - set(attributes["kit.rule"], "text") where resource.attributes["kit.source"] == "k8s-events"
+              - merge_maps(cache, ParseJSON(body), "upsert") where attributes["kit.rule"] == "app.hello" and IsString(body) and IsMatch(body, "^\\s*\\{")
+              - set(trace_id.string, cache["trace_id"]) where attributes["kit.rule"] == "app.hello" and IsString(cache["trace_id"]) and IsMatch(cache["trace_id"], "^[0-9a-f]{32}$") and cache["trace_id"] != "00000000000000000000000000000000"
+              - set(span_id.string, cache["span_id"]) where attributes["kit.rule"] == "app.hello" and IsString(cache["span_id"]) and IsMatch(cache["span_id"], "^[0-9a-f]{16}$") and cache["span_id"] != "0000000000000000"
+              - set(severity_text, cache["level"]) where attributes["kit.rule"] == "app.hello" and (cache["level"] == "DEBUG" or cache["level"] == "INFO" or cache["level"] == "WARN" or cache["level"] == "ERROR")
+              - set(attributes["http.request.method"], cache["http.request.method"]) where attributes["kit.rule"] == "app.hello" and cache["http.request.method"] != nil
+              - set(attributes["http.route"], cache["http.route"]) where attributes["kit.rule"] == "app.hello" and cache["http.route"] != nil
+              - set(attributes["http.response.status_code"], cache["http.response.status_code"]) where attributes["kit.rule"] == "app.hello" and cache["http.response.status_code"] != nil
+              - set(attributes["error.type"], cache["error.type"]) where attributes["kit.rule"] == "app.hello" and cache["error.type"] != nil
+              - set(attributes["duration_ms"], cache["duration_ms"]) where attributes["kit.rule"] == "app.hello" and cache["duration_ms"] != nil
+              - set(body, cache["event"]) where attributes["kit.rule"] == "app.hello" and IsString(cache["event"])
+              - keep_keys(attributes, ["kit.rule", "duration_ms", "error.type", "http.request.method", "http.response.status_code", "http.route"]) where attributes["kit.rule"] == "app.hello"
+              - set(attributes["http.response.status_code"], Int(attributes["http.response.status_code"])) where attributes["kit.rule"] == "app.hello" and IsDouble(attributes["http.response.status_code"])
+              - set(attributes["kit.dropped"], "http.request.method") where attributes["kit.rule"] == "app.hello" and attributes["http.request.method"] != nil and not (attributes["http.request.method"] == "GET" or attributes["http.request.method"] == "HEAD" or attributes["http.request.method"] == "POST" or attributes["http.request.method"] == "PUT" or attributes["http.request.method"] == "PATCH" or attributes["http.request.method"] == "DELETE" or attributes["http.request.method"] == "OPTIONS" or attributes["http.request.method"] == "_OTHER")
+              - delete_key(attributes, "http.request.method") where attributes["kit.rule"] == "app.hello" and attributes["http.request.method"] != nil and not (attributes["http.request.method"] == "GET" or attributes["http.request.method"] == "HEAD" or attributes["http.request.method"] == "POST" or attributes["http.request.method"] == "PUT" or attributes["http.request.method"] == "PATCH" or attributes["http.request.method"] == "DELETE" or attributes["http.request.method"] == "OPTIONS" or attributes["http.request.method"] == "_OTHER")
+              - set(attributes["kit.dropped"], "http.route") where attributes["kit.rule"] == "app.hello" and attributes["http.route"] != nil and not (attributes["http.route"] == "/" or attributes["http.route"] == "/slow" or attributes["http.route"] == "/fail" or attributes["http.route"] == "/*")
+              - delete_key(attributes, "http.route") where attributes["kit.rule"] == "app.hello" and attributes["http.route"] != nil and not (attributes["http.route"] == "/" or attributes["http.route"] == "/slow" or attributes["http.route"] == "/fail" or attributes["http.route"] == "/*")
+              - set(attributes["kit.dropped"], "http.response.status_code") where attributes["kit.rule"] == "app.hello" and attributes["http.response.status_code"] != nil and not (IsInt(attributes["http.response.status_code"]) and attributes["http.response.status_code"] >= 100 and attributes["http.response.status_code"] <= 599)
+              - delete_key(attributes, "http.response.status_code") where attributes["kit.rule"] == "app.hello" and attributes["http.response.status_code"] != nil and not (IsInt(attributes["http.response.status_code"]) and attributes["http.response.status_code"] >= 100 and attributes["http.response.status_code"] <= 599)
+              - set(attributes["kit.dropped"], "error.type") where attributes["kit.rule"] == "app.hello" and attributes["error.type"] != nil and not (IsString(attributes["error.type"]) and IsMatch(attributes["error.type"], "^(?:[A-Za-z_][A-Za-z0-9_.]{0,127})$"))
+              - delete_key(attributes, "error.type") where attributes["kit.rule"] == "app.hello" and attributes["error.type"] != nil and not (IsString(attributes["error.type"]) and IsMatch(attributes["error.type"], "^(?:[A-Za-z_][A-Za-z0-9_.]{0,127})$"))
+              - set(attributes["kit.dropped"], "duration_ms") where attributes["kit.rule"] == "app.hello" and attributes["duration_ms"] != nil and not ((IsInt(attributes["duration_ms"]) or IsDouble(attributes["duration_ms"])) and attributes["duration_ms"] >= 0 and attributes["duration_ms"] <= 3600000)
+              - delete_key(attributes, "duration_ms") where attributes["kit.rule"] == "app.hello" and attributes["duration_ms"] != nil and not ((IsInt(attributes["duration_ms"]) or IsDouble(attributes["duration_ms"])) and attributes["duration_ms"] >= 0 and attributes["duration_ms"] <= 3600000)
+              - set(body, "") where attributes["kit.rule"] == "app.hello" and not (body == "request" or body == "startup" or body == "shutdown" or body == "crash")
+              - set(body, "") where attributes["kit.rule"] == "text" and not IsString(body)
+              - replace_pattern(body, "-----BEGIN [A-Z0-9 ]+-----(?s:.*?)(-----END [A-Z0-9 ]+-----|$)", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "eyJ[\\w-]+\\.[\\w-]+\\.[\\w-]+", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "age1[0-9a-z]{20,}", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "AGE-SECRET-KEY-1[0-9A-Z]+", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "gh[pousr]_[A-Za-z0-9]{20,}", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "github_pat_[A-Za-z0-9_]{20,}", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "tskey-[A-Za-z0-9-]+", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "K10[0-9a-f]+::[^:\\s]+:\\S+", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "(?i)bearer\\s+[A-Za-z0-9._~+/=-]+", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "(?i)(password|passwd|token|secret|api[_-]?key)[\"']?\\s*[=:]\\s*[\"']?[^\\s\"',}]+", "[filtered]") where attributes["kit.rule"] == "text"
+              - replace_pattern(body, "[A-Za-z0-9+/]{41,}={0,2}", "[filtered]") where attributes["kit.rule"] == "text"
+              - set(cache["text"], body) where attributes["kit.rule"] == "text"
+              - truncate_all(cache, 4096) where attributes["kit.rule"] == "text"
+              - set(body, cache["text"]) where attributes["kit.rule"] == "text"
+              - keep_keys(attributes, ["kit.rule", "k8s.event.action", "k8s.event.count", "k8s.event.reason"]) where attributes["kit.rule"] == "text"
+              - merge_maps(cache, ParseJSON(body), "upsert") where attributes["kit.rule"] == "no_text" and IsString(body) and IsMatch(body, "^\\s*\\{")
+              - set(attributes["level"], cache["level"]) where attributes["kit.rule"] == "no_text" and IsString(cache["level"]) and IsMatch(cache["level"], "^[A-Za-z0-9_.:/ -]{1,64}$")
+              - set(attributes["logger"], cache["logger"]) where attributes["kit.rule"] == "no_text" and IsString(cache["logger"]) and IsMatch(cache["logger"], "^[A-Za-z0-9_.:/ -]{1,64}$")
+              - set(attributes["severity"], cache["record"]["error_severity"]) where attributes["kit.rule"] == "no_text" and IsString(cache["record"]["error_severity"]) and IsMatch(cache["record"]["error_severity"], "^[A-Za-z0-9_.:/ -]{1,64}$")
+              - set(attributes["sqlstate"], cache["record"]["sql_state_code"]) where attributes["kit.rule"] == "no_text" and IsString(cache["record"]["sql_state_code"]) and IsMatch(cache["record"]["sql_state_code"], "^[A-Za-z0-9_.:/ -]{1,64}$")
+              - set(body, "") where attributes["kit.rule"] == "no_text"
+              - keep_keys(attributes, ["kit.rule", "level", "logger", "severity", "sqlstate"]) where attributes["kit.rule"] == "no_text"
+              - merge_maps(cache, ExtractPatterns(body, "(?i)\\b(?P<level>trace|debug|info|notice|warn|warning|error|fatal|panic|critical)\\b"), "upsert") where attributes["kit.rule"] == "none" and IsString(body)
+              - set(severity_text, ToUpperCase(cache["level"])) where attributes["kit.rule"] == "none" and IsString(cache["level"])
+              - set(attributes["kit.text"], "dropped") where attributes["kit.rule"] == "none"
+              - set(body, "") where attributes["kit.rule"] == "none"
+              - keep_keys(attributes, ["kit.rule", "kit.text"]) where attributes["kit.rule"] == "none"
+          transform/kit_client_logs:
+            error_mode: silent
+            log_statements:
+            - context: resource
+              statements:
+              - keep_keys(attributes, ["k8s.cluster.name", "k8s.namespace.name", "k8s.node.name", "k8s.pod.name", "k8s.pod.uid", "k8s.container.name", "k8s.container.restart_count", "k8s.deployment.name", "k8s.statefulset.name", "k8s.daemonset.name", "k8s.replicaset.name", "k8s.job.name", "k8s.cronjob.name", "k8s.volume.name", "k8s.volume.type", "k8s.persistentvolumeclaim.name", "k8s.object.kind", "k8s.object.name", "k8s.pod.qos_class", "host.name", "os.type", "service.name", "service.version", "service.instance.id", "telemetry.sdk.language", "telemetry.sdk.name", "telemetry.sdk.version", "kit.source", "host"])
+            - context: log
+              statements:
+              - set(attributes["kit.rule"], "none")
+              - set(attributes["kit.rule"], "app.hello") where resource.attributes["service.name"] == "hello"
+              - keep_keys(attributes, ["kit.rule", "duration_ms", "error.type", "http.request.method", "http.response.status_code", "http.route"]) where attributes["kit.rule"] == "app.hello"
+              - set(attributes["http.response.status_code"], Int(attributes["http.response.status_code"])) where attributes["kit.rule"] == "app.hello" and IsDouble(attributes["http.response.status_code"])
+              - set(attributes["kit.dropped"], "http.request.method") where attributes["kit.rule"] == "app.hello" and attributes["http.request.method"] != nil and not (attributes["http.request.method"] == "GET" or attributes["http.request.method"] == "HEAD" or attributes["http.request.method"] == "POST" or attributes["http.request.method"] == "PUT" or attributes["http.request.method"] == "PATCH" or attributes["http.request.method"] == "DELETE" or attributes["http.request.method"] == "OPTIONS" or attributes["http.request.method"] == "_OTHER")
+              - delete_key(attributes, "http.request.method") where attributes["kit.rule"] == "app.hello" and attributes["http.request.method"] != nil and not (attributes["http.request.method"] == "GET" or attributes["http.request.method"] == "HEAD" or attributes["http.request.method"] == "POST" or attributes["http.request.method"] == "PUT" or attributes["http.request.method"] == "PATCH" or attributes["http.request.method"] == "DELETE" or attributes["http.request.method"] == "OPTIONS" or attributes["http.request.method"] == "_OTHER")
+              - set(attributes["kit.dropped"], "http.route") where attributes["kit.rule"] == "app.hello" and attributes["http.route"] != nil and not (attributes["http.route"] == "/" or attributes["http.route"] == "/slow" or attributes["http.route"] == "/fail" or attributes["http.route"] == "/*")
+              - delete_key(attributes, "http.route") where attributes["kit.rule"] == "app.hello" and attributes["http.route"] != nil and not (attributes["http.route"] == "/" or attributes["http.route"] == "/slow" or attributes["http.route"] == "/fail" or attributes["http.route"] == "/*")
+              - set(attributes["kit.dropped"], "http.response.status_code") where attributes["kit.rule"] == "app.hello" and attributes["http.response.status_code"] != nil and not (IsInt(attributes["http.response.status_code"]) and attributes["http.response.status_code"] >= 100 and attributes["http.response.status_code"] <= 599)
+              - delete_key(attributes, "http.response.status_code") where attributes["kit.rule"] == "app.hello" and attributes["http.response.status_code"] != nil and not (IsInt(attributes["http.response.status_code"]) and attributes["http.response.status_code"] >= 100 and attributes["http.response.status_code"] <= 599)
+              - set(attributes["kit.dropped"], "error.type") where attributes["kit.rule"] == "app.hello" and attributes["error.type"] != nil and not (IsString(attributes["error.type"]) and IsMatch(attributes["error.type"], "^(?:[A-Za-z_][A-Za-z0-9_.]{0,127})$"))
+              - delete_key(attributes, "error.type") where attributes["kit.rule"] == "app.hello" and attributes["error.type"] != nil and not (IsString(attributes["error.type"]) and IsMatch(attributes["error.type"], "^(?:[A-Za-z_][A-Za-z0-9_.]{0,127})$"))
+              - set(attributes["kit.dropped"], "duration_ms") where attributes["kit.rule"] == "app.hello" and attributes["duration_ms"] != nil and not ((IsInt(attributes["duration_ms"]) or IsDouble(attributes["duration_ms"])) and attributes["duration_ms"] >= 0 and attributes["duration_ms"] <= 3600000)
+              - delete_key(attributes, "duration_ms") where attributes["kit.rule"] == "app.hello" and attributes["duration_ms"] != nil and not ((IsInt(attributes["duration_ms"]) or IsDouble(attributes["duration_ms"])) and attributes["duration_ms"] >= 0 and attributes["duration_ms"] <= 3600000)
+              - set(body, "") where attributes["kit.rule"] == "app.hello" and not (body == "request" or body == "startup" or body == "shutdown" or body == "crash")
+              - merge_maps(cache, ExtractPatterns(body, "(?i)\\b(?P<level>trace|debug|info|notice|warn|warning|error|fatal|panic|critical)\\b"), "upsert") where attributes["kit.rule"] == "none" and IsString(body)
+              - set(severity_text, ToUpperCase(cache["level"])) where attributes["kit.rule"] == "none" and IsString(cache["level"])
+              - set(attributes["kit.text"], "dropped") where attributes["kit.rule"] == "none"
+              - set(body, "") where attributes["kit.rule"] == "none"
+              - keep_keys(attributes, ["kit.rule", "kit.text"]) where attributes["kit.rule"] == "none"
+          transform/kit_traces:
+            error_mode: silent
+            trace_statements:
+            - context: resource
+              statements:
+              - keep_keys(attributes, ["k8s.cluster.name", "k8s.namespace.name", "k8s.node.name", "k8s.pod.name", "k8s.pod.uid", "k8s.container.name", "k8s.container.restart_count", "k8s.deployment.name", "k8s.statefulset.name", "k8s.daemonset.name", "k8s.replicaset.name", "k8s.job.name", "k8s.cronjob.name", "k8s.volume.name", "k8s.volume.type", "k8s.persistentvolumeclaim.name", "k8s.object.kind", "k8s.object.name", "k8s.pod.qos_class", "host.name", "os.type", "service.name", "service.version", "service.instance.id", "telemetry.sdk.language", "telemetry.sdk.name", "telemetry.sdk.version", "kit.source", "host"])
+            - context: span
+              statements:
+              - set(status.message, "")
+              - keep_keys(attributes, ["duration_ms", "error.type", "http.request.method", "http.response.status_code", "http.route"]) where resource.attributes["service.name"] == "hello"
+              - set(attributes["http.response.status_code"], Int(attributes["http.response.status_code"])) where resource.attributes["service.name"] == "hello" and IsDouble(attributes["http.response.status_code"])
+              - set(attributes["kit.dropped"], "http.request.method") where resource.attributes["service.name"] == "hello" and attributes["http.request.method"] != nil and not (attributes["http.request.method"] == "GET" or attributes["http.request.method"] == "HEAD" or attributes["http.request.method"] == "POST" or attributes["http.request.method"] == "PUT" or attributes["http.request.method"] == "PATCH" or attributes["http.request.method"] == "DELETE" or attributes["http.request.method"] == "OPTIONS" or attributes["http.request.method"] == "_OTHER")
+              - delete_key(attributes, "http.request.method") where resource.attributes["service.name"] == "hello" and attributes["http.request.method"] != nil and not (attributes["http.request.method"] == "GET" or attributes["http.request.method"] == "HEAD" or attributes["http.request.method"] == "POST" or attributes["http.request.method"] == "PUT" or attributes["http.request.method"] == "PATCH" or attributes["http.request.method"] == "DELETE" or attributes["http.request.method"] == "OPTIONS" or attributes["http.request.method"] == "_OTHER")
+              - set(attributes["kit.dropped"], "http.route") where resource.attributes["service.name"] == "hello" and attributes["http.route"] != nil and not (attributes["http.route"] == "/" or attributes["http.route"] == "/slow" or attributes["http.route"] == "/fail" or attributes["http.route"] == "/*")
+              - delete_key(attributes, "http.route") where resource.attributes["service.name"] == "hello" and attributes["http.route"] != nil and not (attributes["http.route"] == "/" or attributes["http.route"] == "/slow" or attributes["http.route"] == "/fail" or attributes["http.route"] == "/*")
+              - set(attributes["kit.dropped"], "http.response.status_code") where resource.attributes["service.name"] == "hello" and attributes["http.response.status_code"] != nil and not (IsInt(attributes["http.response.status_code"]) and attributes["http.response.status_code"] >= 100 and attributes["http.response.status_code"] <= 599)
+              - delete_key(attributes, "http.response.status_code") where resource.attributes["service.name"] == "hello" and attributes["http.response.status_code"] != nil and not (IsInt(attributes["http.response.status_code"]) and attributes["http.response.status_code"] >= 100 and attributes["http.response.status_code"] <= 599)
+              - set(attributes["kit.dropped"], "error.type") where resource.attributes["service.name"] == "hello" and attributes["error.type"] != nil and not (IsString(attributes["error.type"]) and IsMatch(attributes["error.type"], "^(?:[A-Za-z_][A-Za-z0-9_.]{0,127})$"))
+              - delete_key(attributes, "error.type") where resource.attributes["service.name"] == "hello" and attributes["error.type"] != nil and not (IsString(attributes["error.type"]) and IsMatch(attributes["error.type"], "^(?:[A-Za-z_][A-Za-z0-9_.]{0,127})$"))
+              - set(attributes["kit.dropped"], "duration_ms") where resource.attributes["service.name"] == "hello" and attributes["duration_ms"] != nil and not ((IsInt(attributes["duration_ms"]) or IsDouble(attributes["duration_ms"])) and attributes["duration_ms"] >= 0 and attributes["duration_ms"] <= 3600000)
+              - delete_key(attributes, "duration_ms") where resource.attributes["service.name"] == "hello" and attributes["duration_ms"] != nil and not ((IsInt(attributes["duration_ms"]) or IsDouble(attributes["duration_ms"])) and attributes["duration_ms"] >= 0 and attributes["duration_ms"] <= 3600000)
+              - set(name, "kit.unlisted") where resource.attributes["service.name"] == "hello" and not (IsMatch(name, "^(?:(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|_OTHER) (/|/slow|/fail|/\\*))$") or IsMatch(name, "^(?:kit\\.lifecycle (startup|shutdown|crash))$"))
+              - keep_keys(attributes, []) where resource.attributes["service.name"] == "garage"
+            - context: spanevent
+              statements:
+              - keep_keys(attributes, [])
+          filter/kit_traces:
+            error_mode: silent
+            traces:
+              span:
+              - not (resource.attributes["service.name"] == "hello" or resource.attributes["service.name"] == "garage")
+              spanevent:
+              - IsString(name)
+          transform/kit_metrics:
+            error_mode: silent
+            metric_statements:
+            - context: resource
+              statements:
+              - keep_keys(attributes, ["k8s.cluster.name", "k8s.namespace.name", "k8s.node.name", "k8s.pod.name", "k8s.pod.uid", "k8s.container.name", "k8s.container.restart_count", "k8s.deployment.name", "k8s.statefulset.name", "k8s.daemonset.name", "k8s.replicaset.name", "k8s.job.name", "k8s.cronjob.name", "k8s.volume.name", "k8s.volume.type", "k8s.persistentvolumeclaim.name", "k8s.object.kind", "k8s.object.name", "k8s.pod.qos_class", "host.name", "os.type", "service.name", "service.version", "service.instance.id", "telemetry.sdk.language", "telemetry.sdk.name", "telemetry.sdk.version", "kit.source", "host"])
+            - context: datapoint
+              statements:
+              - keep_keys(attributes, ["direction", "interface", "condition", "k8s.container.status.reason", "k8s.container.status.state", "k8s.pod.status_reason"]) where IsMatch(metric.name, "^(?:k8s\\.node\\..*|k8s\\.pod\\..*|k8s\\.container\\..*|k8s\\.volume\\..*|k8s\\.deployment\\..*|k8s\\.statefulset\\..*|k8s\\.daemonset\\..*|k8s\\.replicaset\\..*|k8s\\.job\\..*|k8s\\.cronjob\\..*|k8s\\.namespace\\.phase|container\\..*)$")
+              - keep_keys(attributes, ["kind", "name", "namespace", "ready", "revision"]) where IsMatch(metric.name, "^(?:kit\\.flux\\.ready)$")
+              - keep_keys(attributes, ["kind", "name", "namespace"]) where IsMatch(metric.name, "^(?:gotk_.*)$")
+              - keep_keys(attributes, ["controller", "result"]) where IsMatch(metric.name, "^(?:controller_runtime_reconcile_.*|workqueue_depth)$")
+              - keep_keys(attributes, ["datname", "state", "slot_name"]) where IsMatch(metric.name, "^(?:cnpg_.*|barman_cloud_.*)$")
+              - keep_keys(attributes, ["api_endpoint", "status_code", "table_name"]) where IsMatch(metric.name, "^(?:garage_.*|cluster_.*|api_s3_.*|api_admin_.*|block_.*|rpc_.*|table_.*)$")
+              - keep_keys(attributes, ["volume", "pvc", "pvc_namespace", "node", "disk", "condition"]) where IsMatch(metric.name, "^(?:longhorn_.*)$")
+              - keep_keys(attributes, []) where IsMatch(metric.name, "^(?:ClickHouseMetrics_.*|ClickHouseAsyncMetrics_.*)$")
+              - keep_keys(attributes, []) where IsMatch(metric.name, "^(?:process_resident_memory_bytes|go_memstats_heap_inuse_bytes)$")
+              - keep_keys(attributes, ["receiver", "processor", "exporter"]) where IsMatch(metric.name, "^(?:otelcol_.*)$")
+              - keep_keys(attributes, []) where IsMatch(metric.name, "^(?:up)$")
+              - keep_keys(attributes, []) where IsMatch(metric.name, "^(?:kit_usb_.*|kit_postgres_drill_.*)$")
+              - keep_keys(attributes, ["http.request.method", "http.route", "http.response.status_code", "error.type"]) where resource.attributes["service.name"] == "hello" and metric.name == "http.server.request.duration"
+              - set(attributes["http.response.status_code"], Int(attributes["http.response.status_code"])) where resource.attributes["service.name"] == "hello" and metric.name == "http.server.request.duration" and IsDouble(attributes["http.response.status_code"])
+              - delete_key(attributes, "http.request.method") where resource.attributes["service.name"] == "hello" and metric.name == "http.server.request.duration" and attributes["http.request.method"] != nil and not (attributes["http.request.method"] == "GET" or attributes["http.request.method"] == "HEAD" or attributes["http.request.method"] == "POST" or attributes["http.request.method"] == "PUT" or attributes["http.request.method"] == "PATCH" or attributes["http.request.method"] == "DELETE" or attributes["http.request.method"] == "OPTIONS" or attributes["http.request.method"] == "_OTHER")
+              - delete_key(attributes, "http.route") where resource.attributes["service.name"] == "hello" and metric.name == "http.server.request.duration" and attributes["http.route"] != nil and not (attributes["http.route"] == "/" or attributes["http.route"] == "/slow" or attributes["http.route"] == "/fail" or attributes["http.route"] == "/*")
+              - delete_key(attributes, "http.response.status_code") where resource.attributes["service.name"] == "hello" and metric.name == "http.server.request.duration" and attributes["http.response.status_code"] != nil and not (IsInt(attributes["http.response.status_code"]) and attributes["http.response.status_code"] >= 100 and attributes["http.response.status_code"] <= 599)
+              - delete_key(attributes, "error.type") where resource.attributes["service.name"] == "hello" and metric.name == "http.server.request.duration" and attributes["error.type"] != nil and not (IsString(attributes["error.type"]) and IsMatch(attributes["error.type"], "^(?:[A-Za-z_][A-Za-z0-9_.]{0,127})$"))
+              - keep_keys(attributes, []) where metric.name == "http.server.request.duration" and resource.attributes["service.name"] != "hello"
+              - keep_keys(attributes, []) where metric.name == "kit.telemetry.dropped"
+          filter/kit_metrics:
+            error_mode: silent
+            metrics:
+              metric:
+              - not IsMatch(name, "^(?:k8s\\.node\\..*|k8s\\.pod\\..*|k8s\\.container\\..*|k8s\\.volume\\..*|k8s\\.deployment\\..*|k8s\\.statefulset\\..*|k8s\\.daemonset\\..*|k8s\\.replicaset\\..*|k8s\\.job\\..*|k8s\\.cronjob\\..*|k8s\\.namespace\\.phase|container\\..*|kit\\.flux\\.ready|gotk_.*|controller_runtime_reconcile_.*|workqueue_depth|cnpg_.*|barman_cloud_.*|garage_.*|cluster_.*|api_s3_.*|api_admin_.*|block_.*|rpc_.*|table_.*|longhorn_.*|ClickHouseMetrics_.*|ClickHouseAsyncMetrics_.*|process_resident_memory_bytes|go_memstats_heap_inuse_bytes|otelcol_.*|up|kit_usb_.*|kit_postgres_drill_.*|http\\.server\\.request\\.duration|kit\\.telemetry\\.dropped)$")
+          batch/meter: null
+          signozlogsnormalizer: null
+        exporters:
+          signozclickhousemeter: null
+        extensions:
+          zpages: null
+          pprof: null
+        service:
+          extensions:
+          - health_check
+          pipelines:
+            traces:
+              receivers:
+              - otlp
+              processors:
+              - memory_limiter
+              - signozspanmapper
+              - signozllmpricing
+              - filter/drop_stale
+              - transform/kit_traces
+              - filter/kit_traces
+              - signozspanmetrics/delta
+              - batch
+              exporters:
+              - clickhousetraces
+              - metadataexporter
+            metrics:
+              receivers:
+              - otlp
+              processors: &id001
+              - memory_limiter
+              - filter/drop_stale
+              - transform/kit_metrics
+              - filter/kit_metrics
+              - batch
+              exporters: &id002
+              - metadataexporter
+              - signozclickhousemetrics
+            metrics/agent:
+              receivers:
+              - otlp/agent
+              processors: *id001
+              exporters: *id002
+            metrics/kit:
+              receivers:
+              - count/kit
+              processors: *id001
+              exporters: *id002
+            metrics/scrapes:
+              receivers:
+              - prometheus/kit
+              processors: *id001
+              exporters: *id002
+            logs:
+              receivers:
+              - otlp
+              processors:
+              - memory_limiter
+              - filter/drop_stale
+              - transform/kit_client_logs
+              - batch
+              exporters: &id003
+              - clickhouselogsexporter
+              - metadataexporter
+              - count/kit
+            logs/agent:
+              receivers:
+              - otlp/agent
+              processors:
+              - memory_limiter
+              - filter/drop_stale
+              - transform/kit_agent_logs
+              - batch
+              exporters: *id003
+            metrics/meter: null
