@@ -47,9 +47,11 @@ spec:
               # found <text>...: a line "<text> <table> <rows>" for each SigNoz table that holds one of them. One client
               # run for all the tables; a query that fails stops it. ClickHouse works near its memory cap, so the search reads
               # small blocks on one thread, and starts again up to three times; one that keeps failing fails the test.
+              # ClickHouse logs a failed query, and that line is stored: so the query holds each text in two pieces that
+              # ClickHouse joins as it runs (materialize: not before), or the next try would find the query itself.
               found() {
                 list=""
-                for v in "$@"; do list="$list${list:+, }'$v'"; done
+                for v in "$@"; do end="${v#????}"; list="$list${list:+, }concat(materialize('${v%"$end"}'), '$end')"; done
                 for t in $tables; do
                   echo "SELECT v, '$t', count() FROM (SELECT formatRow('TSV', *) AS r FROM $t) ARRAY JOIN [$list] AS v WHERE position(r, v) > 0 GROUP BY v SETTINGS max_execution_time = 60, max_threads = 1, max_block_size = 1000;"
                 done > /tmp/search.sql
@@ -120,7 +122,11 @@ spec:
                   { echo "✖ round $1: the search failed"; exit 1; }
                 echo "$held" | grep -q "^kept-$m" || { echo "✖ round $1: the search didn't find the kept line, so it proves nothing"; exit 1; }
                 leaked="$(echo "$held" | grep -v "^kept-$m" || true)"
-                [ -z "$leaked" ] || { echo "✖ round $1: these are stored:"; echo "$leaked"; exit 1; }
+                [ -z "$leaked" ] || {
+                  echo "✖ round $1: these are stored:"; echo "$leaked"
+                  echo "the log rows with this round's marker (container, text):"
+                  echo "SELECT resources_string['k8s.container.name'], substring(body, 1, 400) FROM signoz_logs.distributed_logs_v2 WHERE positionCaseInsensitive(body, '$m') > 0 LIMIT 10" | chq || true
+                  exit 1; }
                 echo "✔ round $1: the kept line arrived with [filtered]; no secret, unlisted text, key or label is in any of $(echo "$tables" | wc -l) tables"
                 for p in "garage chainsaw-allow-setup-$1" "default chainsaw-allow-chatter-$1" "hello chainsaw-allow-otlp-$1"; do
                   set -- $p; kubectl -n "$1" delete pod "$2" --wait=false >/dev/null 2>&1 || true
