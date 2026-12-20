@@ -1,0 +1,49 @@
+# The desktop stream: the intake on 127.0.0.1 and its way out.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+extensions:
+  file_storage/desktop:
+    directory: "${env:KIT_OTEL_DATA}/queue-desktop"
+    create_directory: true
+    compaction:
+      on_start: true
+      on_rebound: true
+      directory: "${env:KIT_OTEL_DATA}/queue-desktop"
+  bearertokenauth/desktop:
+    filename: "${env:KIT_OTEL_KEYS}/desktop.token"
+  bearertokenauth/intake:
+    filename: "${env:KIT_OTEL_KEYS}/intake.key"
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: "127.0.0.1:${env:KIT_OTEL_GRPC_PORT}"
+        auth:
+          authenticator: bearertokenauth/intake
+        max_recv_msg_size_mib: 4
+      http:
+        endpoint: "127.0.0.1:${env:KIT_OTEL_HTTP_PORT}"
+        auth:
+          authenticator: bearertokenauth/intake
+        max_request_body_size: 4194304
+exporters:
+  otlp_http/desktop:
+    endpoint: "${env:KIT_OTEL_DESKTOP_ENDPOINT}"
+    auth:
+      authenticator: bearertokenauth/desktop
+    tls:
+      ca_file: "${env:KIT_OTEL_KEYS}/desktop-ca.crt"
+      min_version: '1.2'
+      reload_interval: 1m
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 1m
+      max_elapsed_time: 0s
+    sending_queue:
+      enabled: true
+      storage: file_storage/desktop
+      sizer: bytes
+      queue_size: 314572800
+      block_on_overflow: false
+      num_consumers: 2

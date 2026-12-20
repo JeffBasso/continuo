@@ -1,0 +1,8 @@
+# Which extensions start.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+service:
+  extensions:
+  - file_storage/positions
+  - file_storage/desktop
+  - bearertokenauth/desktop
+  - bearertokenauth/intake

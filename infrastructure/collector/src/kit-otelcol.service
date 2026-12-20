@@ -1,0 +1,52 @@
+# The collector on a Proxmox host. install-linux.sh puts it in place; its settings are in /etc/kit/otelcol/service.env.
+[Unit]
+Description=PCB Kit telemetry collector
+Documentation=https://github.com/JeffBasso/continuo
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=kit-otelcol
+Group=kit-otelcol
+# The group that owns the API access log. Everything else it can read is hidden below.
+SupplementaryGroups=www-data
+EnvironmentFile=/etc/kit/otelcol/service.env
+ExecStart=/opt/kit/otelcol/current/otelcol-contrib $KIT_OTELCOL_ARGS
+Restart=always
+RestartSec=5
+StateDirectory=kit-otelcol
+StateDirectoryMode=0700
+UMask=0077
+MemoryMax=256M
+TasksMax=128
+
+# It sees the two logs it reads, its own folders and the system's programs, all read-only but its data.
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/etc/pve -/var/lib/pve-cluster -/var/lib/vz -/etc/ssh
+TemporaryFileSystem=/var/log:ro
+BindReadOnlyPaths=-/var/log/pveproxy -/var/log/pve/tasks
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# One of its libraries tries a call outside that list as it starts: it is told no, not stopped.
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

@@ -22,7 +22,10 @@ param(
     [switch]$Resume,
     [switch]$UsbBackup,
     [string]$AlertLabel,
-    [string]$ReportIssue
+    [string]$ReportIssue,
+    [switch]$CollectorOnly,
+    [switch]$CollectorPc,
+    [ValidateSet('collector', 'helper')][string]$DeskUpdate
 )
 
 $script:KbBuilt = $true
@@ -455,6 +458,860 @@ write_files:
 runcmd:
   - [ /usr/local/lib/kit/bootstrap.sh ]
 '@
+$script:KbData['collector/SHA256SUMS'] = @'
+837c1ff43b15cc5088f57bf06b59a5b3b694db0afbeae55d0762c91b41c989e8  config/base.yaml
+bed77630194d06ccf69d069e53f8dc2671deca7dc71d5c61d18183baf567e0b1  config/desktop.yaml
+8e24325ad350c96f87ff3e597c48eb98455a0b741666bfb73d109233bd985688  config/host-hyperv.yaml
+a173d183fd835b5ece15c9a79ed0a0b1dcd52534c51c71977a81d6bd071813f9  config/host-proxmox.yaml
+6e39030bc5a349cc2502b374f20ef1867a0c9fb38dfd035802a170fea3482818  config/host.yaml
+f5232e34fa6f1aae13eb58ac8344eb0740b9c197650066078e1ea8bf3240324d  config/sender-kit-collector-test.yaml
+5a900eaad812a17da3ff673d724727a0c08955503d19766a91d3aed61876ad05  config/with-both.yaml
+7a82d2f8ec4d09914161b214a2ca6d135ea7c531aa2aa0956486b72d3acd5208  config/with-desktop.yaml
+4bd14f44f2e10bf054cb8896c3ff3c28d36813d5d0e52655b85f5d8a30f533c2  config/with-host.yaml
+04170a86e1366fa551184d733bff6fad03344fe783adc9247aba508b4b1a8f54  install-linux.sh
+1483fec0ab7884e3e2806707bc6b1917cc4157788a4a90917668251aea024c11  kit-otelcol.service
+3874caf6800a58555af1f98bd8835b26b488d0348cae5453c98e5bf1dd85ba6b  pins.json
+'@
+$script:KbData['collector/config/base.yaml'] = @'
+# Every machine: the positions, the memory limit and the collector's own numbers.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+extensions:
+  file_storage/positions:
+    directory: "${env:KIT_OTEL_DATA}/positions"
+    create_directory: true
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 200
+    spike_limit_mib: 40
+service:
+  extensions:
+  - file_storage/positions
+  telemetry:
+    logs:
+      level: info
+      encoding: json
+    metrics:
+      level: normal
+      readers:
+      - pull:
+          exporter:
+            prometheus:
+              host: 127.0.0.1
+              port: "${env:KIT_OTEL_METRICS_PORT}"
+'@
+$script:KbData['collector/config/desktop.yaml'] = @'
+# The desktop stream: the intake on 127.0.0.1 and its way out.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+extensions:
+  file_storage/desktop:
+    directory: "${env:KIT_OTEL_DATA}/queue-desktop"
+    create_directory: true
+    compaction:
+      on_start: true
+      on_rebound: true
+      directory: "${env:KIT_OTEL_DATA}/queue-desktop"
+  bearertokenauth/desktop:
+    filename: "${env:KIT_OTEL_KEYS}/desktop.token"
+  bearertokenauth/intake:
+    filename: "${env:KIT_OTEL_KEYS}/intake.key"
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: "127.0.0.1:${env:KIT_OTEL_GRPC_PORT}"
+        auth:
+          authenticator: bearertokenauth/intake
+        max_recv_msg_size_mib: 4
+      http:
+        endpoint: "127.0.0.1:${env:KIT_OTEL_HTTP_PORT}"
+        auth:
+          authenticator: bearertokenauth/intake
+        max_request_body_size: 4194304
+exporters:
+  otlp_http/desktop:
+    endpoint: "${env:KIT_OTEL_DESKTOP_ENDPOINT}"
+    auth:
+      authenticator: bearertokenauth/desktop
+    tls:
+      ca_file: "${env:KIT_OTEL_KEYS}/desktop-ca.crt"
+      min_version: '1.2'
+      reload_interval: 1m
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 1m
+      max_elapsed_time: 0s
+    sending_queue:
+      enabled: true
+      storage: file_storage/desktop
+      sizer: bytes
+      queue_size: 314572800
+      block_on_overflow: false
+      num_consumers: 2
+'@
+$script:KbData['collector/config/host-hyperv.yaml'] = @'
+# Reading the Hyper-V host's activity: the JEA transcripts.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+receivers:
+  file_log/host:
+    include:
+    - "${env:KIT_OTEL_HOST_FILES}/PowerShell_transcript.*.txt"
+    start_at: beginning
+    fingerprint_size: 500
+    include_file_name: true
+    include_file_record_offset: true
+    storage: file_storage/positions
+    max_log_size: 64KiB
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 0s
+    header:
+      pattern: '^\x{FEFF}?(\*{22}|Windows PowerShell transcript start|(Start time|Username|RunAs User|Configuration Name|Machine|Host Application|Process ID|PSVersion|PSEdition|PSCompatibleVersions|BuildVersion|CLRVersion|WSManStackVersion|PSRemotingProtocolVersion|SerializationVersion): .*)\s*$$'
+      metadata_operators:
+      - type: regex_parser
+        on_error: send_quiet
+        regex: '^Username: (?P<account>[A-Za-z0-9._-]{1,64}\\[A-Za-z0-9._-]{1,64})\s*$$'
+      - type: regex_parser
+        on_error: send_quiet
+        regex: '^RunAs User: (?P<run_as>WinRM Virtual Users\\[A-Za-z0-9 ._-]{1,128})\s*$$'
+      - type: regex_parser
+        on_error: send_quiet
+        regex: '^Configuration Name: (?P<door>kit\.hv\.install|kit\.hv\.read)\s*$$'
+    operators:
+    - type: regex_parser
+      parse_from: body
+      on_error: drop_quiet
+      regex: '^(PS>|>> )?(CommandInvocation\((?P<cmd>Get-VMIntegrationService|Remove-VMNetworkAdapter|Remove-VMHardDiskDrive|Add-VMNetworkAdapter|Get-VMNetworkAdapter|Add-VMHardDiskDrive|Get-VMHardDiskDrive|Remove-VMDvdDrive|Set-KitHvBootDisk|Set-VMProcessor|Add-VMDvdDrive|Exit-PSSession|Get-FormatData|Get-VMDvdDrive|Get-VMSnapshot|Measure-Object|Set-VMFirmware|Select-Object|Get-VMSwitch|New-VMSwitch|Set-VMMemory|Get-Command|Clear-Host|Get-VMHost|Measure-VM|Resize-VHD|Remove-VM|Rename-VM|Get-Help|Start-VM|Get-VHD|New-VHD|Stop-VM|Get-VM|New-VM|Set-VM)\): "|ParameterBinding\((?P<pcmd>Get-VMIntegrationService|Remove-VMNetworkAdapter|Remove-VMHardDiskDrive|Add-VMNetworkAdapter|Get-VMNetworkAdapter|Add-VMHardDiskDrive|Get-VMHardDiskDrive|Remove-VMDvdDrive|Set-KitHvBootDisk|Set-VMProcessor|Add-VMDvdDrive|Exit-PSSession|Get-FormatData|Get-VMDvdDrive|Get-VMSnapshot|Measure-Object|Set-VMFirmware|Select-Object|Get-VMSwitch|New-VMSwitch|Set-VMMemory|Get-Command|Clear-Host|Get-VMHost|Measure-VM|Resize-VHD|Remove-VM|Rename-VM|Get-Help|Start-VM|Get-VHD|New-VHD|Stop-VM|Get-VM|New-VM|Set-VM)\): name="(?P<param>AutomaticCheckpointsEnabled|AutomaticStartAction|DynamicMemoryEnabled|AutomaticStopAction|InformationVariable|ControllerLocation|MemoryStartupBytes|SecureBootTemplate|InformationAction|ControllerNumber|EnableSecureBoot|PipelineVariable|StaticMacAddress|WarningVariable|CheckpointType|ControllerType|ErrorVariable|WarningAction|ArgumentList|ComputerName|ListImported|StartupBytes|CommandType|ErrorAction|OutVariable|Generation|SwitchName|SwitchType|OutBuffer|SizeBytes|Property|TypeName|Confirm|Dynamic|NewName|TurnOff|Verbose|Module|VMName|WhatIf|Count|Debug|Force|NoVHD|Notes|Name|Path|All|Id)"; value=)'
+    - type: add
+      field: body
+      value: 'EXPR((attributes.param ?? "") == "" ? "!" : attributes.param)'
+    - type: filter
+      expr: attributes.door == nil
+    - type: regex_parser
+      parse_from: attributes["log.file.name"]
+      on_error: drop_quiet
+      regex: ^PowerShell_transcript\.[^.]{1,64}\.(?P<session>[A-Za-z0-9+_=%-]{1,40})\.(?P<y>\d{4})(?P<mo>\d\d)(?P<d>\d\d)(?P<h>\d\d)(?P<mi>\d\d)(?P<s>\d\d)\.txt$$
+    - type: add
+      field: attributes.action
+      value: 'EXPR((attributes.cmd ?? "") == "" ? attributes.pcmd : attributes.cmd)'
+    - type: add
+      field: attributes.ident
+      value: EXPR(attributes["log.file.name"])
+    - type: add
+      field: attributes.offset
+      value: EXPR(attributes["log.file.record_offset"])
+    - type: add
+      field: attributes.started
+      value: EXPR(attributes.y + "-" + attributes.mo + "-" + attributes.d + "T" + attributes.h + ":" + attributes.mi + ":" + attributes.s)
+    - type: add
+      field: attributes.key
+      value: EXPR(attributes.ident + "|" + attributes.action)
+    - type: recombine
+      combine_field: body
+      combine_with: ','
+      is_first_entry: body == "!"
+      source_identifier: attributes.key
+      overwrite_with: oldest
+      force_flush_period: 1s
+      max_log_size: 16KiB
+    - type: filter
+      expr: not (body startsWith "!")
+    - type: add
+      field: attributes.parameters
+      value: 'EXPR(len(body) > 2 ? body[2:] : "")'
+service:
+  pipelines:
+    logs/host:
+      receivers:
+      - file_log/host
+      processors:
+      - memory_limiter
+      - filter/host
+      - transform/host
+      exporters:
+      - failover/host
+'@
+$script:KbData['collector/config/host-proxmox.yaml'] = @'
+# Reading the Proxmox host's activity: the API access log and the task log.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+receivers:
+  file_log/api:
+    include:
+    - "${env:KIT_OTEL_HOST_FILES}/pveproxy/access.log"
+    - "${env:KIT_OTEL_HOST_FILES}/pveproxy/access.log.1"
+    start_at: beginning
+    fingerprint_size: 72
+    include_file_name: true
+    include_file_record_offset: true
+    storage: file_storage/positions
+    max_log_size: 64KiB
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 0s
+    operators:
+    - type: regex_parser
+      parse_from: body
+      on_error: drop_quiet
+      regex: '^\S+ - (?P<account>(mcp-install@pve|mcp-reader@pve)(![A-Za-z0-9._-]{1,64})?) \[(?P<time>\d\d/\d\d/\d{4}:\d\d:\d\d:\d\d [+-]\d{4})\] "(?P<method>GET|POST|PUT|DELETE) /api2/(json|extjs)(?P<path>/[^? "]*)[^"]*" ((?P<good>[123]\d\d)|\d{3}) '
+    - type: add
+      field: body
+      value: ''
+    - type: add
+      field: attributes.action
+      value: 'EXPR(attributes.method + " " + join(map(split(trimSuffix(attributes.path, "/"), "/"), # == "" or # in ["access", "acl", "acme", "agent", "aplinfo", "apt", "backup", "backup-info", "capabilities", "ceph", "certificates", "clone", "cloudinit", "cluster", "config", "content", "current", "directory", "disks", "dns", "domains", "download-url", "exec", "exec-status", "feature", "file-read", "firewall", "get-fsinfo", "get-host-name", "get-osinfo", "groups", "ha", "hardware", "hosts", "info", "jobs", "journal", "list", "log", "lvm", "lvmthin", "lxc", "mapping", "metrics", "migrate", "move_disk", "netstat", "network", "network-get-interfaces", "nextid", "nodes", "notifications", "options", "pci", "pending", "permissions", "ping", "pools", "qemu", "query-url-metadata", "reboot", "replication", "report", "reset", "resize", "resources", "resume", "roles", "rollback", "rrd", "rrddata", "scan", "sdn", "sendkey", "services", "shutdown", "smart", "snapshot", "start", "startall", "status", "stop", "stopall", "storage", "subscription", "suspend", "syslog", "tasks", "template", "termproxy", "ticket", "time", "token", "unlink", "updates", "upload", "usb", "users", "version", "vmstate", "vncproxy", "vncshell", "vncwebsocket", "vnets", "vzdump", "zfs", "zones"] ? # : "{}"), "/"))'
+    - type: remove
+      field: attributes.path
+    - type: time_parser
+      parse_from: attributes.time
+      layout: '%d/%m/%Y:%H:%M:%S %z'
+      on_error: send_quiet
+    - type: add
+      field: attributes.door
+      value: api
+    - type: add
+      field: attributes.result
+      value: 'EXPR((attributes.good ?? "") == "" ? "error" : "ok")'
+    - type: add
+      field: attributes.offset
+      value: EXPR(attributes["log.file.record_offset"])
+    - type: add
+      field: attributes.ident
+      value: EXPR(attributes.time + "|" + attributes.account + "|" + string(attributes.offset))
+  file_log/task:
+    include:
+    - "${env:KIT_OTEL_HOST_FILES}/pve/tasks/index"
+    - "${env:KIT_OTEL_HOST_FILES}/pve/tasks/index.1"
+    start_at: beginning
+    fingerprint_size: 64
+    include_file_name: true
+    include_file_record_offset: true
+    storage: file_storage/positions
+    max_log_size: 64KiB
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 0s
+    operators:
+    - type: regex_parser
+      parse_from: body
+      on_error: drop_quiet
+      regex: '^UPID:[^:\s]{1,64}:(?P<session>[0-9A-F]{8}):(?P<pstart>[0-9A-F]{8,9}):(?P<started_hex>[0-9A-F]{8}):((?P<kind>auth-realm-sync-test|reloadnetworkall|auth-realm-sync|cephdestroypool|acmedeactivate|cephcreatepool|cephdestroymds|cephdestroymgr|cephdestroymon|cephdestroyosd|cephcreatemds|cephcreatemgr|cephcreatemon|cephcreateosd|lvmthincreate|lvmthinremove|qmdelsnapshot|unknownimgdel|vzdelsnapshot|acmeregister|cephfscreate|pbs-download|acmenewcert|acmerefresh|clusterjoin|move_volume|acmerevoke|acmeupdate|hashutdown|migrateall|qmrollback|qmshutdown|qmsnapshot|qmtemplate|spiceproxy|spiceshell|srvrestart|suspendall|vzrollback|vzshutdown|vzsnapshot|vztemplate|acmerenew|aptupdate|dircreate|dirremove|hamigrate|lvmcreate|lvmremove|pull_file|push_file|qmdestroy|qmrestore|qmsuspend|srvreload|vzdestroy|vzmigrate|vzrestore|vzsuspend|zfscreate|zfsremove|download|qmconfig|qmcreate|qmigrate|qmreboot|qmresize|qmresume|srvstart|startall|vncproxy|vncshell|vzcreate|vzreboot|vzresume|vzumount|wipedisk|hastart|imgcopy|qmclone|qmpause|qmreset|qmstart|srvstop|stopall|vzclone|vzmount|vzstart|backup|hastop|imgdel|qmmove|qmstop|resize|vzdump|vzstop)|[^:\s]{1,64}):[^:\s]*:(?P<account>[A-Za-z0-9._-]{1,64}@[A-Za-z0-9._-]{1,64}(![A-Za-z0-9._-]{1,64})?): (?P<end_hex>[0-9A-F]{8}) ((?P<good>OK|WARNINGS: \d{1,9})\s*$$|.)'
+    - type: add
+      field: body
+      value: ''
+    - type: add
+      field: attributes.action
+      value: 'EXPR((attributes.kind ?? "") == "" ? "other" : attributes.kind)'
+    - type: add
+      field: attributes.door
+      value: task
+    - type: add
+      field: attributes.result
+      value: 'EXPR((attributes.good ?? "") == "" ? "error" : "ok")'
+    - type: add
+      field: attributes.ident
+      value: EXPR("task|" + attributes.session + attributes.pstart + attributes.started_hex)
+    - type: add
+      field: attributes.offset
+      value: 0
+service:
+  pipelines:
+    logs/host:
+      receivers:
+      - file_log/api
+      - file_log/task
+      processors:
+      - memory_limiter
+      - filter/host
+      - transform/host
+      exporters:
+      - failover/host
+'@
+$script:KbData['collector/config/host.yaml'] = @'
+# The host stream, the same on both hosts: one record per action, names only.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+extensions:
+  file_storage/host:
+    directory: "${env:KIT_OTEL_DATA}/queue-host"
+    create_directory: true
+    compaction:
+      on_start: true
+      on_rebound: true
+      directory: "${env:KIT_OTEL_DATA}/queue-host"
+  bearertokenauth/host:
+    filename: "${env:KIT_OTEL_KEYS}/host.token"
+processors:
+  filter/host:
+    error_mode: propagate
+    logs:
+      log_record:
+      - log.attributes["action"] == nil or log.attributes["door"] == nil or log.attributes["ident"] == nil
+  transform/host:
+    error_mode: propagate
+    log_statements:
+    - keep_keys(resource.attributes, [])
+    - set(resource.attributes["service.name"], "kit-host-activity")
+    - "set(resource.attributes[\"kit.host.kind\"], \"${env:KIT_OTEL_HOST_KIND}\")"
+    - set(log.attributes["started"], FormatTime(Unix(ParseInt(log.attributes["started_hex"], 16)), "%Y-%m-%dT%H:%M:%S%z")) where log.attributes["started_hex"] != nil
+    - set(log.time, Unix(ParseInt(log.attributes["end_hex"], 16))) where log.attributes["end_hex"] != nil
+    - set(log.trace_id.string, Substring(SHA256(log.attributes["ident"]), 0, 32))
+    - set(log.span_id.string, Substring(SHA256(Concat([log.attributes["ident"], log.attributes["action"], String(log.attributes["offset"])], "|")), 0, 16))
+    - set(log.body, log.attributes["action"])
+    - set(log.attributes["kit.host.door"], log.attributes["door"]) where log.attributes["door"] != nil and log.attributes["door"] != ""
+    - set(log.attributes["kit.host.account"], log.attributes["account"]) where log.attributes["account"] != nil and log.attributes["account"] != ""
+    - set(log.attributes["kit.host.run_as"], log.attributes["run_as"]) where log.attributes["run_as"] != nil and log.attributes["run_as"] != ""
+    - set(log.attributes["kit.host.action"], log.attributes["action"]) where log.attributes["action"] != nil and log.attributes["action"] != ""
+    - set(log.attributes["kit.host.parameters"], log.attributes["parameters"]) where log.attributes["parameters"] != nil and log.attributes["parameters"] != ""
+    - set(log.attributes["kit.host.result"], log.attributes["result"]) where log.attributes["result"] != nil and log.attributes["result"] != ""
+    - set(log.attributes["kit.host.session"], log.attributes["session"]) where log.attributes["session"] != nil and log.attributes["session"] != ""
+    - set(log.attributes["kit.host.started"], log.attributes["started"]) where log.attributes["started"] != nil and log.attributes["started"] != ""
+    - keep_matching_keys(log.attributes, "^kit[.]host[.]")
+exporters:
+  otlp_http/host:
+    endpoint: "${env:KIT_OTEL_HOST_ENDPOINT}"
+    auth:
+      authenticator: bearertokenauth/host
+    tls:
+      ca_file: "${env:KIT_OTEL_KEYS}/host-ca.crt"
+      min_version: '1.2'
+      reload_interval: 1m
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 1m
+      max_elapsed_time: 0s
+    sending_queue:
+      enabled: false
+  file/refused:
+    path: "${env:KIT_OTEL_DATA}/refused/host.json"
+    create_directory: true
+    flush_interval: 1s
+    rotation:
+      max_megabytes: 100
+      max_backups: 1
+connectors:
+  failover/host:
+    priority_levels:
+    - - logs/host-send
+    - - logs/host-refused
+    retry_interval: 1m
+    condition:
+      error:
+        contains:
+        - HTTP Status Code 400
+        - HTTP Status Code 401
+        - HTTP Status Code 403
+        - HTTP Status Code 404
+        - HTTP Status Code 405
+        - HTTP Status Code 413
+        - HTTP Status Code 415
+        - HTTP Status Code 500
+        - HTTP Status Code 501
+    sending_queue:
+      enabled: true
+      storage: file_storage/host
+      sizer: bytes
+      queue_size: 314572800
+      block_on_overflow: true
+      num_consumers: 2
+receivers:
+  otlp_json_file/replay:
+    include:
+    - "${env:KIT_OTEL_DATA}/refused/replay-*.json"
+    start_at: beginning
+    storage: file_storage/positions
+service:
+  pipelines:
+    logs/host-replay:
+      receivers:
+      - otlp_json_file/replay
+      processors:
+      - memory_limiter
+      exporters:
+      - failover/host
+    logs/host-send:
+      receivers:
+      - failover/host
+      exporters:
+      - otlp_http/host
+    logs/host-refused:
+      receivers:
+      - failover/host
+      exporters:
+      - file/refused
+'@
+$script:KbData['collector/config/sender-kit-collector-test.yaml'] = @'
+# One sender's pipelines.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+processors:
+  groupbyattrs/plain: {}
+  filter/kit-collector-test-logs:
+    error_mode: propagate
+    logs:
+      log_record:
+      - resource.attributes["service.name"] != "kit-collector-test"
+  transform/kit-collector-test-logs:
+    error_mode: propagate
+    log_statements:
+    - context: resource
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["service.name", "service.version", "service.instance.id"])
+      - delete_key(attributes, "service.name") where attributes["service.name"] != nil and not (attributes["service.name"] == "kit-collector-test")
+      - delete_key(attributes, "service.version") where attributes["service.version"] != nil and not (IsString(attributes["service.version"]) and IsMatch(attributes["service.version"], "^([A-Za-z0-9._+-]{1,64})$$"))
+      - delete_key(attributes, "service.instance.id") where attributes["service.instance.id"] != nil and not (IsString(attributes["service.instance.id"]) and IsMatch(attributes["service.instance.id"], "^([0-9a-fA-F-]{1,64})$$"))
+    - context: scope
+      statements:
+      - set(name, "")
+      - set(version, "")
+      - keep_keys(attributes, [])
+    - context: log
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["kit.test.run", "kit.test.kind", "kit.test.count"])
+      - delete_key(attributes, "kit.test.run") where attributes["kit.test.run"] != nil and not (IsString(attributes["kit.test.run"]) and IsMatch(attributes["kit.test.run"], "^([a-z0-9-]{1,64})$$"))
+      - delete_key(attributes, "kit.test.kind") where attributes["kit.test.kind"] != nil and not (attributes["kit.test.kind"] == "install" or attributes["kit.test.kind"] == "update" or attributes["kit.test.kind"] == "status")
+      - delete_key(attributes, "kit.test.count") where attributes["kit.test.count"] != nil and not (IsInt(attributes["kit.test.count"]) and attributes["kit.test.count"] >= 0 and attributes["kit.test.count"] <= 1000)
+      - set(body, "kit.unlisted") where not IsString(body)
+      - set(body, "kit.unlisted") where not (body == "collector.test")
+      - set(severity_text, "") where not IsMatch(severity_text, "^[A-Za-z0-9]{0,16}$$")
+      - set(event_name, "")
+  filter/kit-collector-test-traces:
+    error_mode: propagate
+    traces:
+      span:
+      - resource.attributes["service.name"] != "kit-collector-test"
+  transform/kit-collector-test-traces:
+    error_mode: propagate
+    trace_statements:
+    - context: resource
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["service.name", "service.version", "service.instance.id"])
+      - delete_key(attributes, "service.name") where attributes["service.name"] != nil and not (attributes["service.name"] == "kit-collector-test")
+      - delete_key(attributes, "service.version") where attributes["service.version"] != nil and not (IsString(attributes["service.version"]) and IsMatch(attributes["service.version"], "^([A-Za-z0-9._+-]{1,64})$$"))
+      - delete_key(attributes, "service.instance.id") where attributes["service.instance.id"] != nil and not (IsString(attributes["service.instance.id"]) and IsMatch(attributes["service.instance.id"], "^([0-9a-fA-F-]{1,64})$$"))
+    - context: scope
+      statements:
+      - set(name, "")
+      - set(version, "")
+      - keep_keys(attributes, [])
+    - context: span
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["kit.test.run", "kit.test.kind", "kit.test.count"])
+      - delete_key(attributes, "kit.test.run") where attributes["kit.test.run"] != nil and not (IsString(attributes["kit.test.run"]) and IsMatch(attributes["kit.test.run"], "^([a-z0-9-]{1,64})$$"))
+      - delete_key(attributes, "kit.test.kind") where attributes["kit.test.kind"] != nil and not (attributes["kit.test.kind"] == "install" or attributes["kit.test.kind"] == "update" or attributes["kit.test.kind"] == "status")
+      - delete_key(attributes, "kit.test.count") where attributes["kit.test.count"] != nil and not (IsInt(attributes["kit.test.count"]) and attributes["kit.test.count"] >= 0 and attributes["kit.test.count"] <= 1000)
+      - set(name, "kit.unlisted") where not (name == "collector.test")
+      - set(status.message, "")
+      - set(trace_state, "")
+      - set(links, nil)
+    - context: spanevent
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["kit.test.run", "kit.test.kind", "kit.test.count"])
+      - delete_key(attributes, "kit.test.run") where attributes["kit.test.run"] != nil and not (IsString(attributes["kit.test.run"]) and IsMatch(attributes["kit.test.run"], "^([a-z0-9-]{1,64})$$"))
+      - delete_key(attributes, "kit.test.kind") where attributes["kit.test.kind"] != nil and not (attributes["kit.test.kind"] == "install" or attributes["kit.test.kind"] == "update" or attributes["kit.test.kind"] == "status")
+      - delete_key(attributes, "kit.test.count") where attributes["kit.test.count"] != nil and not (IsInt(attributes["kit.test.count"]) and attributes["kit.test.count"] >= 0 and attributes["kit.test.count"] <= 1000)
+      - set(name, "kit.unlisted")
+  filter/kit-collector-test-metrics:
+    error_mode: propagate
+    metrics:
+      metric:
+      - resource.attributes["service.name"] != "kit-collector-test" or not (name == "kit.collector.test")
+  transform/kit-collector-test-metrics:
+    error_mode: propagate
+    metric_statements:
+    - context: resource
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["service.name", "service.version", "service.instance.id"])
+      - delete_key(attributes, "service.name") where attributes["service.name"] != nil and not (attributes["service.name"] == "kit-collector-test")
+      - delete_key(attributes, "service.version") where attributes["service.version"] != nil and not (IsString(attributes["service.version"]) and IsMatch(attributes["service.version"], "^([A-Za-z0-9._+-]{1,64})$$"))
+      - delete_key(attributes, "service.instance.id") where attributes["service.instance.id"] != nil and not (IsString(attributes["service.instance.id"]) and IsMatch(attributes["service.instance.id"], "^([0-9a-fA-F-]{1,64})$$"))
+    - context: scope
+      statements:
+      - set(name, "")
+      - set(version, "")
+      - keep_keys(attributes, [])
+    - context: metric
+      statements:
+      - set(description, "")
+      - set(unit, "")
+      - clear(metadata)
+    - context: datapoint
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["kit.test.run", "kit.test.kind", "kit.test.count"])
+      - delete_key(attributes, "kit.test.run") where attributes["kit.test.run"] != nil and not (IsString(attributes["kit.test.run"]) and IsMatch(attributes["kit.test.run"], "^([a-z0-9-]{1,64})$$"))
+      - delete_key(attributes, "kit.test.kind") where attributes["kit.test.kind"] != nil and not (attributes["kit.test.kind"] == "install" or attributes["kit.test.kind"] == "update" or attributes["kit.test.kind"] == "status")
+      - delete_key(attributes, "kit.test.count") where attributes["kit.test.count"] != nil and not (IsInt(attributes["kit.test.count"]) and attributes["kit.test.count"] >= 0 and attributes["kit.test.count"] <= 1000)
+    - context: exemplar
+      statements:
+      - keep_keys(filtered_attributes, [])
+service:
+  pipelines:
+    logs/kit-collector-test:
+      receivers:
+      - otlp
+      processors:
+      - memory_limiter
+      - filter/kit-collector-test-logs
+      - transform/kit-collector-test-logs
+      - groupbyattrs/plain
+      exporters:
+      - otlp_http/desktop
+    traces/kit-collector-test:
+      receivers:
+      - otlp
+      processors:
+      - memory_limiter
+      - filter/kit-collector-test-traces
+      - transform/kit-collector-test-traces
+      - groupbyattrs/plain
+      exporters:
+      - otlp_http/desktop
+    metrics/kit-collector-test:
+      receivers:
+      - otlp
+      processors:
+      - memory_limiter
+      - filter/kit-collector-test-metrics
+      - transform/kit-collector-test-metrics
+      - groupbyattrs/plain
+      exporters:
+      - otlp_http/desktop
+'@
+$script:KbData['collector/config/with-both.yaml'] = @'
+# Which extensions start.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+service:
+  extensions:
+  - file_storage/positions
+  - file_storage/host
+  - bearertokenauth/host
+  - file_storage/desktop
+  - bearertokenauth/desktop
+  - bearertokenauth/intake
+'@
+$script:KbData['collector/config/with-desktop.yaml'] = @'
+# Which extensions start.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+service:
+  extensions:
+  - file_storage/positions
+  - file_storage/desktop
+  - bearertokenauth/desktop
+  - bearertokenauth/intake
+'@
+$script:KbData['collector/config/with-host.yaml'] = @'
+# Which extensions start.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+service:
+  extensions:
+  - file_storage/positions
+  - file_storage/host
+  - bearertokenauth/host
+'@
+$script:KbData['collector/install-linux.sh'] = @'
+#!/bin/sh
+# The collector on a Proxmox host (any Linux with systemd): status, install or remove. The bootstrap runs it as root
+# over its own SSH connection; docs/features/collector.md has the whole picture.
+#
+#   install-linux.sh status            what is set up, as key=value lines (nothing when it isn't)
+#   install-linux.sh install <folder>  from a folder that holds: settings, host.token, host-ca.crt, config/*.yaml,
+#                                      kit-otelcol.service
+#   install-linux.sh remove
+#
+# settings holds key=value lines: version url sha256 config configs gates kind files endpoint mark port
+# An install that doesn't come up is put back to the one before. No token is printed or put on a command line.
+set -eu
+umask 077
+
+name=kit-otelcol
+opt=/opt/kit/otelcol
+etc=/etc/kit/otelcol
+lib=/var/lib/$name
+unit=/etc/systemd/system/$name.service
+
+die() { echo "$*" >&2; exit 1; }
+
+# get <file> <key>: the value, or nothing
+get() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }
+
+metrics() { curl -s --max-time 5 "http://127.0.0.1:$1/metrics" 2>/dev/null || true; }
+
+# sum <port> <metric> <exporter>: a counter over its lines, 0 without one
+sum() {
+  metrics "$1" | awk -v m="$2" -v e="exporter=\"$3\"" \
+    'index($0, m) == 1 && index($0, e) { n += $NF } END { printf "%d\n", n }'
+}
+
+status() {
+  [ -f "$etc/installed" ] || return 0
+  cat "$etc/installed"
+  echo "service=$(systemctl is-active "$name" 2>/dev/null || true)"
+  port=$(get "$etc/installed" port)
+  echo "sent=$(sum "$port" otelcol_exporter_sent_log_records otlp_http/host)"
+  # what waits in the file, also from before a restart: one line is one batch
+  echo "refused=$(cat "$lib"/refused/host*.json 2>/dev/null | wc -l)"
+  echo "queue=$(sum "$port" otelcol_exporter_queue_size failover/host)"
+}
+
+# Up: three answers in a row, so one that starts and then stops doesn't count.
+wait_up() {
+  ok=0
+  i=0
+  while [ "$i" -lt 60 ]; do
+    case "$(metrics "$1")" in
+      *otelcol_process_uptime*) ok=$((ok + 1)); [ "$ok" -ge 3 ] && return 0 ;;
+      *) ok=0 ;;
+    esac
+    i=$((i + 1))
+    sleep 1
+  done
+  return 1
+}
+
+# The last error it logged, with the lines after it, which have the reason; without one, systemd's last line.
+last_error() {
+  journalctl -u "$name" -n 60 --no-pager -o cat 2>/dev/null |
+    awk 'NF { l = $0 } /^Error:|\terror\t/ { t = $0; next } t != "" && NF && !/^kit-otelcol\.service: |^(Started|Stopped|Starting|Stopping) / { t = t " " $0 } END { print substr(t != "" ? t : l, 1, 400) }'
+}
+
+# What the cluster refused is sent again: the collector reads refused/replay-*.json once.
+replay() {
+  [ -d "$lib/refused" ] || return 0
+  find "$lib/refused" -maxdepth 1 -type f -name 'replay-*.json' -mtime +7 -delete
+  n=0
+  for f in "$lib"/refused/host*.json; do
+    [ -s "$f" ] || continue
+    n=$((n + 1))
+    to=$lib/refused/replay-$(date -u +%Y%m%d%H%M%S)-$n.json
+    mv "$f" "$to"
+    touch "$to"   # its week to be read starts now
+  done
+}
+
+# One record of the kit's own, straight to the cluster: the certificate, the token and the address all work from here.
+test_record() {
+  id=$(cat /proc/sys/kernel/random/uuid)
+  printf 'Authorization: Bearer %s\n' "$(cat "$1/host.token")" > "$1/header"
+  printf '%s' '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"kit-collector-test"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"'"$(date +%s)"'000000000","body":{"stringValue":"collector.test"},"attributes":[{"key":"kit.test.run","value":{"stringValue":"'"$id"'"}},{"key":"kit.test.kind","value":{"stringValue":"install"}}]}]}]}]}' > "$1/record"
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --cacert "$1/host-ca.crt" -H "@$1/header" \
+    -H 'Content-Type: application/json' --data-binary "@$1/record" "$2/v1/logs" || true)
+  [ "$code" = 200 ] || die "the collector runs, but the cluster didn't take its test record from this host ($2 answered $code)"
+  echo "the cluster took the test record $id"
+}
+
+# The new files in place of the old ones, and the service up with them. Any failure in here is undone by install_it.
+put_new() {
+  systemctl stop "$name" 2>/dev/null || true
+  replay
+  chown root:"$name" "$etc/keys"
+  chmod 0750 "$etc/keys"
+  for f in host.token host-ca.crt; do install -o root -g "$name" -m 0640 "$d/$f" "$etc/keys/$f"; done
+  args="--feature-gates=$(get "$s" gates)"
+  for f in $(get "$s" configs); do
+    [ -f "$etc/config/$config/$f" ] || die "the config file $f wasn't sent"
+    args="$args --config=$etc/config/$config/$f"
+  done
+  {
+    echo "KIT_OTELCOL_ARGS=$args"
+    echo "KIT_OTEL_DATA=$lib"
+    echo "KIT_OTEL_KEYS=$etc/keys"
+    echo "KIT_OTEL_METRICS_PORT=$port"
+    echo "KIT_OTEL_HOST_KIND=$(get "$s" kind)"
+    echo "KIT_OTEL_HOST_ENDPOINT=$endpoint"
+    echo "KIT_OTEL_HOST_FILES=$(get "$s" files)"
+    echo "GOMEMLIMIT=200MiB"
+  } > "$etc/service.env"
+  install -o root -g root -m 0644 "$d/kit-otelcol.service" "$unit"
+  ln -sfn "$opt/$version" "$opt/current"
+  systemctl daemon-reload
+  systemctl enable --quiet "$name"
+  systemctl start "$name"
+  wait_up "$port" || die "it didn't answer on 127.0.0.1:$port within a minute"
+}
+
+install_it() {
+  d=$1
+  s=$d/settings
+  version=$(get "$s" version)
+  config=$(get "$s" config)
+  port=$(get "$s" port)
+  endpoint=$(get "$s" endpoint)
+  echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die "no version in the settings"
+  echo "$config" | grep -Eq '^[0-9a-f]{12}$' || die "no config in the settings"
+  echo "$port" | grep -Eq '^[0-9]{2,5}$' || die "no port in the settings"
+  [ -s "$d/host.token" ] && [ -s "$d/host-ca.crt" ] || die "no token or certificate was sent"
+  command -v curl >/dev/null || die "curl isn't on this host"
+  [ "$(uname -m)" = x86_64 ] || die "the collector's download is for x86_64, and this host is $(uname -m)"
+
+  mkdir -p "$opt" "$etc/config" "$etc/keys"
+  chmod 0755 /opt/kit "$opt" /etc/kit "$etc" "$etc/config"
+  if [ ! -x "$opt/$version/otelcol-contrib" ]; then
+    rm -rf "${opt:?}/$version" "$opt/new"
+    mkdir "$opt/new"
+    curl -fsSL --proto '=https' --max-time 900 -o "$opt/new/otelcol.tar.gz" "$(get "$s" url)" || die "the collector's download failed"
+    echo "$(get "$s" sha256)  $opt/new/otelcol.tar.gz" | sha256sum -c --quiet >/dev/null 2>&1 || { rm -rf "$opt/new"; die "the collector's download doesn't match its SHA-256; nothing was installed"; }
+    tar -xzf "$opt/new/otelcol.tar.gz" -C "$opt/new" --no-same-owner otelcol-contrib
+    rm "$opt/new/otelcol.tar.gz"
+    chmod 0755 "$opt/new" "$opt/new/otelcol-contrib"
+    mv "$opt/new" "$opt/$version"
+  fi
+  getent passwd "$name" >/dev/null || useradd --system --user-group --no-create-home --home-dir "$lib" --shell /usr/sbin/nologin "$name"
+  mkdir -p "$etc/config/$config"
+  cp "$d"/config/*.yaml "$etc/config/$config/"
+  chmod 0755 "$etc/config/$config"
+  chmod 0644 "$etc/config/$config"/*.yaml
+
+  # The one before, kept until the new one is up.
+  old=$d/old
+  mkdir "$old"
+  for f in "$unit" "$etc/service.env" "$etc/keys/host.token" "$etc/keys/host-ca.crt"; do [ -f "$f" ] && cp -p "$f" "$old/"; done
+  was=$(readlink "$opt/current" 2>/dev/null || true)
+
+  # In its own shell, and not in an if, so that set -e stops it at the first failure.
+  set +e
+  ( set -e; put_new ) 2> "$d/why"
+  rc=$?
+  set -e
+  if [ "$rc" != 0 ]; then
+    why="$(tr '\n' ' ' < "$d/why" | cut -c1-300) $(last_error)"
+    systemctl stop "$name" 2>/dev/null || true
+    if [ -n "$was" ] && [ -f "$old/service.env" ]; then
+      cp -p "$old/kit-otelcol.service" "$unit"
+      cp -p "$old/service.env" "$etc/service.env"
+      cp -p "$old/host.token" "$old/host-ca.crt" "$etc/keys/"
+      ln -sfn "$was" "$opt/current"
+      systemctl daemon-reload
+      systemctl start "$name" || true
+      wait_up "$(get "$old/service.env" KIT_OTEL_METRICS_PORT)" || die "the collector did not start with its new version or settings ($why), and the one before does not run either"
+      die "the collector did not start with its new version or settings, so the one before runs again: $why"
+    fi
+    die "the collector did not start: $why"
+  fi
+
+  record() {
+    for k in version config endpoint mark port; do echo "$k=$(get "$s" "$k")"; done
+    echo "tested=$1"
+  }
+  record no > "$etc/installed"
+  for x in "$opt"/*; do case "$x" in "$opt/$version" | "$opt/current") ;; *) rm -rf "$x" ;; esac; done
+  for x in "$etc"/config/*; do [ "$x" = "$etc/config/$config" ] || rm -rf "$x"; done
+  test_record "$d" "$endpoint"
+  record yes > "$etc/installed"
+  echo "the collector $version is running"
+}
+
+remove_it() {
+  systemctl disable --now "$name" 2>/dev/null || true
+  rm -f "$unit"
+  systemctl daemon-reload
+  rm -rf "$opt" "$etc" "$lib"
+  rmdir /opt/kit /etc/kit 2>/dev/null || true
+  if getent passwd "$name" >/dev/null; then userdel "$name"; fi
+  echo "the collector, its account and its files are off this host (the host's own logs stay)"
+}
+
+[ "$(id -u)" = 0 ] || die "run this as root"
+case "${1:-}" in
+  status) status ;;
+  install) [ -d "${2:-}" ] || die "install needs the folder with the files"; install_it "$2" ;;
+  remove) remove_it ;;
+  *) die "use: install-linux.sh status | install <folder> | remove" ;;
+esac
+'@
+$script:KbData['collector/kit-otelcol.service'] = @'
+# The collector on a Proxmox host. install-linux.sh puts it in place; its settings are in /etc/kit/otelcol/service.env.
+[Unit]
+Description=PCB Kit telemetry collector
+Documentation=https://github.com/JeffBasso/continuo
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=kit-otelcol
+Group=kit-otelcol
+# The group that owns the API access log. Everything else it can read is hidden below.
+SupplementaryGroups=www-data
+EnvironmentFile=/etc/kit/otelcol/service.env
+ExecStart=/opt/kit/otelcol/current/otelcol-contrib $KIT_OTELCOL_ARGS
+Restart=always
+RestartSec=5
+StateDirectory=kit-otelcol
+StateDirectoryMode=0700
+UMask=0077
+MemoryMax=256M
+TasksMax=128
+
+# It sees the two logs it reads, its own folders and the system's programs, all read-only but its data.
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=-/etc/pve -/var/lib/pve-cluster -/var/lib/vz -/etc/ssh
+TemporaryFileSystem=/var/log:ro
+BindReadOnlyPaths=-/var/log/pveproxy -/var/log/pve/tasks
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# One of its libraries tries a call outside that list as it starts: it is told no, not stopped.
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+'@
+$script:KbData['collector/pins.json'] = @'
+{
+  "version": "0.167.0",
+  "feature_gates": "stanza.synchronousLogEmitter",
+  "windows": {
+    "url": "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.167.0/otelcol-contrib_0.167.0_windows_amd64.tar.gz",
+    "sha256": "ef35fd842f49c3627c3b252a4ff59842114753160fd97fdac877b3dc218dd51a"
+  },
+  "linux": {
+    "url": "https://github.com/open-telemetry/opentelemetry-collector-releases/releases/download/v0.167.0/otelcol-contrib_0.167.0_linux_amd64.tar.gz",
+    "sha256": "d18d46290e760f6bdd3bed1a5d867e3431609532f429976d70082f37418872b8"
+  },
+  "winsw": {
+    "version": "2.15.0",
+    "url": "https://github.com/winsw/winsw/releases/download/v2.15.0/WinSW-x64.exe",
+    "sha256": "224bc2a25e9a7897cd465fa77e1e042d8fe317e48ab45c6f8ae1f15452f8f99a"
+  }
+}
+'@
 $script:KbData['defaults.psd1'] = @'
 # Sizes and names for the bootstrap's cluster VM.
 # The script's -Name, -Cpu, -MemoryGiB, -DiskGiB, -LonghornDiskGiB and -ProxmoxIp override these. Constants only.
@@ -497,6 +1354,127 @@ $script:KbData['defaults.psd1'] = @'
     # Flux: the public base a paste without -Temperament watches (its main branch).
     ContinuoUrl    = 'https://github.com/JeffBasso/continuo.git'
 }
+'@
+$script:KbData['desk/kit-desk-update.ps1'] = @'
+# The administrator's part of the desktop icon "Kit updates waiting" (docs/features/desk-updates.md). The bootstrap puts
+# it in %ProgramFiles%\kit\desk, where only administrators write; the icon starts it through one Windows prompt.
+#   kit-desk-update.ps1 -Names collector,helper
+# It takes names of updates it knows and nothing else: no path, no command. Each update's files come from the newest
+# published bootstrap release, checked against its SHA256SUMS, and never from a folder the person's account can write.
+# It never goes back to an older release. What happened goes in result.json next to it.
+param([string]$Names)
+# Only Windows' own modules, and before any cmdlet: the first one called would be looked up in the person's own module
+# folder, where any of their programs can put one.
+if ($MyInvocation.InvocationName -ne '.') { $env:PSModulePath = [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\Modules' }
+$ErrorActionPreference = 'Stop'
+
+$script:DeskKnown = @('collector', 'helper')
+$script:DeskRepo = 'JeffBasso/continuo'
+$script:DeskDir = $PSScriptRoot
+
+# ---- Seams the tests stand in for.
+function Test-DeskAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+function Get-DeskWeb([string]$Url, [string]$OutFile) {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $ProgressPreference = 'SilentlyContinue'
+    if ($OutFile) { Invoke-WebRequest -UseBasicParsing -TimeoutSec 300 -Uri $Url -OutFile $OutFile -UserAgent 'kit-desk-update'; return }
+    return [string](Invoke-WebRequest -UseBasicParsing -TimeoutSec 60 -Uri $Url -UserAgent 'kit-desk-update').Content
+}
+# Runs the release's own steps for one update. @{ Exit; Out }
+function Invoke-DeskBootstrap([string]$Script, [string]$Name) {
+    $exe = [Environment]::SystemDirectory + '\WindowsPowerShell\v1.0\powershell.exe'
+    $ErrorActionPreference = 'Continue'
+    $out = & $exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $Script -Target hyperv -DeskUpdate $Name 2>&1 | Out-String
+    return @{ Exit = $LASTEXITCODE; Out = $out }
+}
+
+# ----
+function Get-DeskSha256([string]$Path) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $fs = [IO.File]::OpenRead($Path)
+    try { return (-join ($sha.ComputeHash($fs) | ForEach-Object { $_.ToString('x2') })) } finally { $fs.Dispose(); $sha.Dispose() }
+}
+function Get-DeskNewest {
+    $n = 0
+    foreach ($r in @(ConvertFrom-Json (Get-DeskWeb "https://api.github.com/repos/$($script:DeskRepo)/releases?per_page=30") | ForEach-Object { $_ })) {
+        if (-not $r.draft -and -not $r.prerelease -and [string]$r.tag_name -match '^bootstrap-v(\d{1,9})$') { $n = [Math]::Max($n, [int]$Matches[1]) }
+    }
+    if (-not $n) { throw 'no published bootstrap release was found' }
+    return $n
+}
+function Get-DeskInstalled {
+    $f = Join-Path $script:DeskDir 'installed.json'
+    if (-not (Test-Path -LiteralPath $f)) { return 0 }
+    return [int](ConvertFrom-Json ([IO.File]::ReadAllText($f))).Release
+}
+function Write-DeskJson([string]$Name, $Value) {
+    $f = Join-Path $script:DeskDir $Name
+    [IO.File]::WriteAllText("$f.new", (ConvertTo-Json $Value -Depth 5), (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath "$f.new" -Destination $f -Force
+}
+# The release's script in a new folder here, checked. Returns its path.
+function Save-DeskRelease([int]$Release) {
+    $d = Join-Path $script:DeskDir 'run'
+    if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $d | Out-Null
+    $url = "https://github.com/$($script:DeskRepo)/releases/download/bootstrap-v$Release"
+    $sums = Join-Path $d 'SHA256SUMS'
+    $ps1 = Join-Path $d 'kit-bootstrap.ps1'
+    Get-DeskWeb "$url/SHA256SUMS" $sums
+    Get-DeskWeb "$url/kit-bootstrap.ps1" $ps1
+    $m = [regex]::Match([IO.File]::ReadAllText($sums), '(?m)^([0-9a-f]{64})  kit-bootstrap\.ps1\r?$')
+    if (-not $m.Success -or (Get-DeskSha256 $ps1) -ne $m.Groups[1].Value) {
+        Remove-Item -LiteralPath $d -Recurse -Force
+        throw "bootstrap-v$Release doesn't match its SHA256SUMS; nothing was changed"
+    }
+    return $ps1
+}
+
+# Returns the exit code: 0 all done, 1 at least one failed, 2 refused.
+function Invoke-DeskUpdate([string]$Names) {
+    $list = @($Names -split ',')
+    foreach ($n in $list) { if ($n -cnotin $script:DeskKnown) { Write-Host "'$n' is not an update this helper knows; nothing was changed"; return 2 } }
+    if (-not (Test-DeskAdmin)) { Write-Host 'this needs an administrator; nothing was changed'; return 2 }
+    $lock = New-Object Threading.Mutex($false, 'Global\kit-desk-update')
+    $mine = $false
+    try { $mine = $lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $mine = $true }
+    if (-not $mine) { Write-Host 'another update is running'; $lock.Dispose(); return 2 }
+    $res = @{ Started = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ'); Release = 0; Updates = @() }
+    $failed = $false
+    try {
+        try {
+            $new = Get-DeskNewest
+            $have = Get-DeskInstalled
+            $res.Release = $new
+            if ($new -lt $have) { throw "the newest release is bootstrap-v$new, older than bootstrap-v$have, which was used here before; nothing was changed" }
+            $ps1 = Save-DeskRelease $new
+            Write-DeskJson 'installed.json' @{ Release = $new }
+        } catch {
+            foreach ($n in $list) { $res.Updates += @{ Name = $n; Ok = $false; Message = [string]$_.Exception.Message } }
+            return 1
+        }
+        foreach ($n in ($list | Select-Object -Unique)) {
+            try {
+                $r = Invoke-DeskBootstrap $ps1 $n
+                $last = @(([string]$r.Out) -split "`r?`n" | Where-Object { $_.Trim() })
+                $text = if ($last.Count) { $last[-1].Trim() } else { '' }
+                if ($text.Length -gt 600) { $text = $text.Substring(0, 600) }
+                if ($r.Exit -ne 0) { $failed = $true }
+                $res.Updates += @{ Name = $n; Ok = ($r.Exit -eq 0); Message = $text }
+            } catch { $failed = $true; $res.Updates += @{ Name = $n; Ok = $false; Message = [string]$_.Exception.Message } }
+        }
+        Remove-Item -LiteralPath (Split-Path -Parent $ps1) -Recurse -Force -ErrorAction SilentlyContinue
+        return [int]$failed
+    } finally {
+        Write-DeskJson 'result.json' $res
+        $lock.ReleaseMutex(); $lock.Dispose()
+    }
+}
+
+if ($MyInvocation.InvocationName -ne '.') { exit ([int]@(Invoke-DeskUpdate $Names)[-1]) }
 '@
 $script:KbData['hyperv/kit-usb-backup.ps1'] = @'
 # The Hyper-V PC's USB stick backup (spec docs/superpowers/specs/2026-12-12-garage-usb-hyperv-design.md, 5 and 6).
@@ -1472,6 +2450,7 @@ function Get-KbDataText([string]$Name) {
     if ($script:KbData -and $script:KbData.ContainsKey($Name)) { return [string]$script:KbData[$Name] }
     if ($script:KbBuilt -or -not $script:KbSourceRoot) { throw "data file $Name is not in this build" }
     $p = Join-Path $script:KbSourceRoot ($Name -replace '/', '\')
+    if ($Name -like 'collector/*') { $p = Join-Path (Split-Path -Parent $script:KbSourceRoot) ('public\continuo\infrastructure\collector\src\' + ($Name.Substring(10) -replace '/', '\')) }
     if (-not (Test-Path -LiteralPath $p)) { throw "data file $Name not found at $p" }
     return [IO.File]::ReadAllText($p)
 }
@@ -1491,6 +2470,7 @@ function ConvertFrom-KbPsd1([string]$Text, [string]$Name = 'data') {
 # A step's Check returns 'done', 'todo', or @{ State = 'unknown'|'pending'|'skipped'; Reason = '...' }. It only looks.
 # skipped (for example: no Claude Desktop on this PC) prints a ! line with the reason, runs no Do and counts as done.
 # Cluster phase, in order: unknown stops the run; a todo runs Do, then Check again, which must say done.
+# -Extra: the cluster works without this step, so a problem in it counts as a failure but stops nothing.
 # MCP phase, only after every cluster step is done: every step runs; unknown or pending counts as a failure,
 # and the summary says MCP pending with the reason. Failed is the exit code.
 
@@ -1502,9 +2482,10 @@ function New-KbStep {
         [Parameter(Mandatory)][ValidateSet('cluster', 'mcp')][string]$Phase,
         [Parameter(Mandatory)][scriptblock]$Check,
         [Parameter(Mandatory)][scriptblock]$Do,
-        [switch]$Restart
+        [switch]$Restart,
+        [switch]$Extra
     )
-    return [pscustomobject]@{ Name = $Name; Phase = $Phase; Check = $Check; Do = $Do; Restart = [bool]$Restart }
+    return [pscustomobject]@{ Name = $Name; Phase = $Phase; Check = $Check; Do = $Do; Restart = [bool]$Restart; Extra = [bool]$Extra }
 }
 
 function New-KbUnknown([string]$Reason) { return @{ State = 'unknown'; Reason = $Reason } }
@@ -1544,11 +2525,11 @@ function Invoke-KbSteps {
             } else { Write-KbLine warn "$($s.Name): $($c.Reason)" }
             continue
         }
-        if ($c.State -ne 'todo') { Write-KbLine fail "$($s.Name): $($c.Reason)"; $res.Failed++; $clusterOk = $false; break }
+        if ($c.State -ne 'todo') { Write-KbLine fail "$($s.Name): $($c.Reason)"; $res.Failed++; if ($s.Extra) { continue }; $clusterOk = $false; break }
         try {
             & $s.Do | Out-Null
         } catch {
-            Write-KbLine fail "$($s.Name): $(Hide-KbSecret $_.Exception.Message)"; $res.Failed++; $clusterOk = $false; break
+            Write-KbLine fail "$($s.Name): $(Hide-KbSecret $_.Exception.Message)"; $res.Failed++; if ($s.Extra) { continue }; $clusterOk = $false; break
         }
         if ($s.Restart) {
             Write-KbLine ok "$($s.Name): done, a restart is needed to go on"
@@ -1557,7 +2538,7 @@ function Invoke-KbSteps {
         $after = Get-KbCheckState $s
         if ($after.State -ne 'done') {
             $why = if ($after.Reason) { ": $($after.Reason)" } else { '' }
-            Write-KbLine fail "$($s.Name): still $($after.State) after the change$why"; $res.Failed++; $clusterOk = $false; break
+            Write-KbLine fail "$($s.Name): still $($after.State) after the change$why"; $res.Failed++; if ($s.Extra) { continue }; $clusterOk = $false; break
         }
         Write-KbLine ok "$($s.Name): done"
         $res.Changed++
@@ -1964,7 +2945,7 @@ function Connect-KbGitHub {
 # that finishes deletes it. A cancelled UAC leaves the task as it is and says so once.
 
 $script:KbResumeTask = 'kit-bootstrap-resume'
-$script:KbParamOrder = @('Target', 'ProxmoxHost', 'ProxmoxIp', 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'LonghornDiskGiB', 'Throwaway', 'Temperament', 'Environment', 'Remove', 'RemoveData', 'Uninstall', 'WhatIf', 'Resume')
+$script:KbParamOrder = @('Target', 'ProxmoxHost', 'ProxmoxIp', 'Name', 'Cpu', 'MemoryGiB', 'DiskGiB', 'LonghornDiskGiB', 'Throwaway', 'Temperament', 'Environment', 'Remove', 'RemoveData', 'Uninstall', 'WhatIf', 'Resume', 'CollectorOnly', 'CollectorPc', 'DeskUpdate')
 
 function Test-KbAdmin {
     $p = New-Object Security.Principal.WindowsPrincipal ([Security.Principal.WindowsIdentity]::GetCurrent())
@@ -3023,9 +4004,9 @@ function Remove-KbHvRun([hashtable]$Config) {
 }
 
 # The cluster steps (Longhorn's disk among them, after K3s Ready), Cilium, Longhorn's node, Flux, the USB stick backups
-# (41-UsbBackupHyperV.ps1, the last cluster steps), then the MCP phase on this target's kubeconfig.
-$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbCiliumSteps -Config $Config -Kubeconfig $k; Get-KbLonghornSteps -Config $Config -Target hyperv -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbUsbBackupHvSteps -Config $Config; Get-KbMcpSteps -Config $Config -Target (Get-KbHvFiles).Slot -Kubeconfig $k }
-$script:KbRemovers['hyperv'] = { param($Config) Remove-KbHvRun $Config }
+# (41-UsbBackupHyperV.ps1) and the collector (42-Collector.ps1, the last cluster steps), then the MCP phase on this target's kubeconfig.
+$script:KbTargets['hyperv'] = { param($Config) Get-KbHvSteps $Config; $k = (Get-KbHvFiles).Kubeconfig; Get-KbCiliumSteps -Config $Config -Kubeconfig $k; Get-KbLonghornSteps -Config $Config -Target hyperv -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $k; Get-KbUsbBackupHvSteps -Config $Config; Get-KbCollectorSteps -Config $Config -Target hyperv -Kubeconfig $k; Get-KbMcpSteps -Config $Config -Target (Get-KbHvFiles).Slot -Kubeconfig $k }
+$script:KbRemovers['hyperv'] = { param($Config) $x = @(Remove-KbHvRun $Config)[-1]; if ($Config.Throwaway) { $x } else { Update-KbOtAfterRemove 'hyperv' $x } }
 if ($null -eq $script:KbNoAdmin) { $script:KbNoAdmin = @{} }
 $script:KbNoAdmin['hyperv'] = { param($Config) Get-KbHvNoAdminBlocker $Config }
 
@@ -3640,6 +4621,7 @@ function Uninstall-KbPxHostChanges([hashtable]$Config) {
     }
     $rec = Get-KbPxHostRecord
     if (-not $rec) { Write-KbLine ok "proxmox: nothing to uninstall on $h (no host record)"; return 0 }
+    if (Test-KbOtPxMade) { Remove-KbOtPxHost; $rec = Get-KbPxHostRecord }   # one a -Remove couldn't take off
     $snip = @($rec.HostChanges | Where-Object { $_.Kind -eq 'snippets' })
     if ($snip.Count) {
         $have = @(([string](Get-KbPxLocal).content -split ',') | Where-Object { $_ })
@@ -3669,9 +4651,9 @@ function Uninstall-KbPxHostChanges([hashtable]$Config) {
 }
 
 # The cluster steps (Longhorn's disk among them, after K3s Ready), Cilium, Longhorn's node, Flux, the USB stick backups'
-# tunnel (the last cluster steps; kept VMs only), then the MCP phase on this slot's kubeconfig.
-$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbCiliumSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbLonghornSteps -Config $Config -Target proxmox -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbBackupTunnelSteps -Config $Config; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
-$script:KbRemovers['proxmox'] = { param($Config) Remove-KbPxRun $Config }
+# tunnel and the collector (42-Collector.ps1; the last cluster steps, kept VMs only), then the MCP phase on this slot's kubeconfig.
+$script:KbTargets['proxmox'] = { param($Config) Get-KbPxSteps $Config ([string]$Config.ProxmoxHost); $f = Get-KbPxFiles; Get-KbCiliumSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbLonghornSteps -Config $Config -Target proxmox -Part node; Get-KbFluxSteps -Config $Config -Kubeconfig $f.Kubeconfig; Get-KbBackupTunnelSteps -Config $Config; Get-KbCollectorSteps -Config $Config -Target proxmox -Kubeconfig $f.Kubeconfig; Get-KbMcpSteps -Config $Config -Target $f.Slot -Kubeconfig $f.Kubeconfig }
+$script:KbRemovers['proxmox'] = { param($Config) $x = @(Remove-KbPxRun $Config)[-1]; if ($Config.Throwaway) { $x } else { Update-KbOtAfterRemove 'proxmox' (Remove-KbOtPx $x) } }
 $script:KbUninstallers['proxmox'] = { param($Config) Uninstall-KbPxHostChanges $Config }
 
 # ---- src/30-Mcp.ps1 ----
@@ -5819,6 +6801,947 @@ function Get-KbUsbBackupHvSteps([hashtable]$Config) {
     )
 }
 
+# ---- src/42-Collector.ps1 ----
+# The collector (docs/features/collector.md): what both hosts share. After Flux, kept VMs only, on every
+# paste. One step per machine: this PC (43-CollectorWindows.ps1) and, for -Target proxmox, the Proxmox host
+# (44-CollectorProxmox.ps1). Both run the same program and the same config files, the component's src folder in this build.
+#
+# What a collector sends and where:
+#   host stream      the host's own activity, always to the cluster on that host
+#   desktop stream   what programs on this PC send to the intake on 127.0.0.1, to the cluster Get-KbOtDestination picks
+# A cluster takes part when it has the Secret observability/otlp-senders (keys host and desktop: one token per sender)
+# and the authority's certificate, ca.crt in kube-system/observability-ca. A cluster without them is left alone.
+#
+# state\collector.json holds the clusters this PC installed and the desktop stream's choice: { Clusters; Desktop; For;
+# Ports }. Desktop can be changed by hand to the other cluster's name; it stays until the set of clusters changes.
+
+$script:KbOtName = 'kit-otelcol'
+
+function Reset-KbOt { $script:KbOt = @{ Views = @{}; Replayed = $false; Did = @{}; Said = @{} } }
+if ($null -eq $script:KbOt) { Reset-KbOt }
+
+# ---- The program's pins and the config files, from this build.
+function Get-KbOtPins { return (ConvertFrom-KbJson (Get-KbDataText 'collector/pins.json')) }
+
+# The files the collector starts with, in order. The same rule as file_list() in kit/collector/generate.py.
+function Get-KbOtConfigNames([string]$HostKind, [bool]$Desktop, [string[]]$Names) {
+    $out = @('base.yaml')
+    if ($HostKind) { $out += @('host.yaml', "host-$HostKind.yaml") }
+    if ($Desktop) {
+        $s = [string[]]@($Names | Where-Object { $_ -like 'sender-*' })
+        [Array]::Sort($s, [StringComparer]::Ordinal)
+        $out += @('desktop.yaml') + $s
+    }
+    $out += if ($HostKind -and $Desktop) { 'with-both.yaml' } elseif ($HostKind) { 'with-host.yaml' } else { 'with-desktop.yaml' }
+    return $out
+}
+
+# Every config file of this build: @{ Files = @{ name = text }; Hash }. The hash names the folder they are put in.
+function Get-KbOtConfigFiles {
+    $files = @{}
+    $sum = New-Object Text.StringBuilder
+    foreach ($l in ((Get-KbDataText 'collector/SHA256SUMS') -split "`r?`n")) {
+        if ($l -notmatch '^([0-9a-f]{64})  config/([A-Za-z0-9._-]+\.yaml)$') { continue }
+        $want = $Matches[1]; $name = $Matches[2]
+        $t = ((Get-KbDataText "collector/config/$name") -replace "`r`n", "`n").TrimEnd("`n") + "`n"
+        if ((Get-KbOtTextHash $t) -ne $want) { throw "the collector's $name in this build doesn't match its SHA256SUMS" }
+        $files[$name] = $t
+        $null = $sum.Append($l + "`n")
+    }
+    if (-not $files.Count) { throw "this build has no config files for the collector" }
+    return @{ Files = $files; Hash = (Get-KbOtTextHash $sum.ToString()).Substring(0, 12) }
+}
+
+function Get-KbOtTextHash([string]$Text) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return (-join ($sha.ComputeHash((New-Object Text.UTF8Encoding $false).GetBytes($Text)) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
+}
+
+# ---- The PC's list of clusters and the desktop stream's choice.
+function Get-KbOtStatePath { return (Join-Path (Get-KbPaths).State 'collector.json') }
+function Get-KbOtState {
+    $p = Get-KbOtStatePath
+    $s = @{}
+    if (Test-Path -LiteralPath $p) {
+        try { $s = ConvertTo-KbHashtable ([IO.File]::ReadAllText($p) | ConvertFrom-Json) } catch { throw "$p is unreadable ($($_.Exception.Message)); it is left as it is" }
+        if ($s -isnot [hashtable]) { throw "$p isn't a list of settings; it is left as it is" }
+    }
+    if ($s.Clusters -isnot [hashtable]) { $s.Clusters = @{} }
+    foreach ($k in 'Desktop', 'For') { $s[$k] = [string]$s[$k] }
+    $ports = @{ Grpc = 4317; Http = 4318; Metrics = 8888 }
+    if ($s.Ports -is [hashtable]) { foreach ($k in @($ports.Keys)) { if ([int]$s.Ports[$k] -gt 0) { $ports[$k] = [int]$s.Ports[$k] } } }
+    $s.Ports = $ports
+    return $s
+}
+function Save-KbOtState([hashtable]$State) {
+    $p = Get-KbOtStatePath
+    $dir = Split-Path -Parent $p
+    if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+    Write-KbTextFile $p (ConvertTo-KbJson $State)
+}
+
+# ---- What a cluster says. One kubectl call per object and run.
+function Invoke-KbOtKubectl([string]$Kubeconfig, [string[]]$ArgumentList) {
+    $exe = Get-KbKubectlPath
+    if (-not (Test-KbAdmin)) { return (Invoke-KbProcess -FilePath $exe -ArgumentList (@('--kubeconfig', $Kubeconfig) + $ArgumentList) -TimeoutSec 60) }
+    # kubectl and the kubeconfig are in the person's own folders, and a kubeconfig can name a program to run. An
+    # administrator's run uses copies no one else can change: the pinned kubectl, and the address and keys alone.
+    $d = New-KbOtPrivateDir
+    try {
+        $mine = Join-Path $d 'kubectl.exe'
+        Copy-Item -LiteralPath $exe -Destination $mine
+        if (-not (Test-KbPinnedFile -Path $mine -Pin (Get-KbPins).kubectl)) { throw "$exe isn't the pinned kubectl; rerun the whole paste" }
+        $cfg = Join-Path $d 'config'
+        [IO.File]::WriteAllText($cfg, (Get-KbOtPlainKubeconfig ([IO.File]::ReadAllText($Kubeconfig))), (New-Object Text.UTF8Encoding $false))
+        return (Invoke-KbProcess -FilePath $mine -ArgumentList (@('--kubeconfig', $cfg, '--cache-dir', (Join-Path $d 'cache')) + $ArgumentList) -TimeoutSec 60)
+    } finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+}
+# A kubeconfig with the address, the authority and the keys of the one K3s made, and nothing else of it.
+function Get-KbOtPlainKubeconfig([string]$Text) {
+    $l = @('apiVersion: v1', 'kind: Config', 'current-context: default', 'contexts:', '- name: default', '  context: {cluster: default, user: default}', 'clusters:', '- name: default', '  cluster:')
+    foreach ($k in 'server', 'certificate-authority-data', 'client-certificate-data', 'client-key-data') {
+        $m = [regex]::Match($Text, "(?m)^\s*${k}:\s*`"?([A-Za-z0-9+/=:._\[\]-]+)`"?\s*$")
+        if (-not $m.Success) { throw "its kubeconfig has no plain $k" }
+        if ($k -eq 'client-certificate-data') { $l += 'users:', '- name: default', '  user:' }
+        $l += "    ${k}: `"$($m.Groups[1].Value)`""
+    }
+    return (($l -join "`n") + "`n")
+}
+function Get-KbOtSecret([string]$Kubeconfig, [string]$Namespace, [string]$Name) {
+    $r = Invoke-KbOtKubectl $Kubeconfig @('get', 'secret', $Name, '-n', $Namespace, '-o', 'json', '--request-timeout=20s')
+    if ($r.Exit -ne 0) {
+        if ([string]$r.Err -match 'NotFound|not found') { return $null }
+        throw "kubectl get secret $Name -n ${Namespace}: $(Hide-KbSecret ([string]$r.Err).Trim())"
+    }
+    $out = @{}
+    $data = Get-KbField (ConvertFrom-KbJson ([string]$r.Out)) @('data')
+    if ($data) { foreach ($k in @($data.Keys)) { $out[[string]$k] = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([string]$data[$k])) } }
+    return $out
+}
+
+# @{ State = on|none|off; Reason; Endpoint; Ca; Tokens = @{ host; desktop } }. off: it didn't answer, so nothing that
+# is set up for it is changed.
+function Get-KbOtView([string]$Name, [string]$Kubeconfig) {
+    if ($script:KbOt.Views.ContainsKey($Name)) { return $script:KbOt.Views[$Name] }
+    $v = @{ State = 'off'; Reason = ''; Endpoint = ''; Ca = ''; Tokens = @{} }
+    try {
+        if (-not (Test-Path -LiteralPath $Kubeconfig)) { throw "its kubeconfig $Kubeconfig isn't there" }
+        $m = [regex]::Match([IO.File]::ReadAllText($Kubeconfig), '(?m)^\s*server:\s*"?https://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)(:\d+)?/?"?\s*$')
+        if (-not $m.Success) { throw "its kubeconfig $Kubeconfig names no server" }
+        $v.Endpoint = "https://$($m.Groups[1].Value)/otlp"
+        $s = Get-KbOtSecret $Kubeconfig 'observability' 'otlp-senders'
+        $ca = if ($s) { Get-KbOtSecret $Kubeconfig 'kube-system' 'observability-ca' } else { $null }
+        if (-not $s) { $v.State = 'none'; $v.Reason = "it has no telemetry stack that takes data from outside yet (no Secret observability/otlp-senders)" }
+        elseif (-not $ca -or [string]$ca['ca.crt'] -notmatch '(?s)^\s*-----BEGIN CERTIFICATE-----.+-----END CERTIFICATE-----\s*$') { $v.State = 'none'; $v.Reason = "its telemetry authority isn't ready yet (no ca.crt in Secret kube-system/observability-ca)" }
+        else {
+            foreach ($k in 'host', 'desktop') {
+                $t = ([string]$s[$k]).Trim()
+                if (-not $t) { continue }
+                Register-KbSecret $t
+                if ($t -notmatch '^[\x21-\x7e]{16,512}$') { throw "the token $k in Secret observability/otlp-senders isn't 16 to 512 plain characters" }
+                $v.Tokens[$k] = $t
+            }
+            $v.Ca = ([string]$ca['ca.crt']).Trim() + "`n"
+            $v.State = 'on'
+        }
+    } catch { $v.State = 'off'; $v.Reason = Hide-KbSecret $_.Exception.Message }
+    $script:KbOt.Views[$Name] = $v
+    return $v
+}
+
+# ---- Where the desktop stream goes (spec 7.7). $Clusters: @{ Name; Environment }. Current is the choice made for the
+# set of clusters $For. Ask: nobody decided for this set yet, and the rule doesn't either.
+function Get-KbOtSetKey([hashtable[]]$Clusters) { return ((@($Clusters | ForEach-Object { "$($_.Name)=$($_.Environment)" }) | Sort-Object) -join ',') }
+function Get-KbOtDestination([hashtable[]]$Clusters = @(), [string]$Current = '', [string]$For = '') {
+    $c = @($Clusters | Where-Object { $_ })
+    if (-not $c.Count) { return @{ Target = ''; Ask = $false } }
+    $names = @($c | ForEach-Object { [string]$_.Name })
+    if ($Current -in $names -and $For -eq (Get-KbOtSetKey $c)) { return @{ Target = $Current; Ask = $false } }
+    if ($c.Count -eq 1) { return @{ Target = $names[0]; Ask = $false } }
+    $prod = @($c | Where-Object { $_.Environment -eq 'prod' })
+    if ($prod.Count -eq 1) { return @{ Target = [string]$prod[0].Name; Ask = $false } }
+    $keep = if ($Current -in $names) { $Current } else { $names[0] }
+    return @{ Target = $keep; Ask = $true }
+}
+
+# The kit is on this PC: its installer writes this file. Without it nothing here sends, so there is no desktop stream.
+function Test-KbOtKit { return (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'build-kit\config.toml')) }
+
+# The clusters that take the desktop stream. One that is off counts: it's only not answering now.
+function Get-KbOtDesktopClusters([hashtable]$State) {
+    $out = @()
+    if (-not (Test-KbOtKit)) { return , $out }
+    foreach ($n in @($State.Clusters.Keys | Sort-Object)) {
+        $v = Get-KbOtView $n ([string]$State.Clusters[$n].Kubeconfig)
+        if (($v.State -eq 'none' -and $State.Desktop -ne $n) -or ($v.State -eq 'on' -and -not $v.Tokens.desktop)) { continue }
+        $out += @{ Name = $n; Environment = [string]$State.Clusters[$n].Environment }
+    }
+    return , $out
+}
+
+# The state file as it should be for this paste's cluster (only looks; the question is asked in Set-KbOtState).
+# -Forget: the cluster is being removed.
+function Get-KbOtNextState([string]$Cluster, [string]$Environment, [string]$Kubeconfig, [switch]$Forget) {
+    $s = Get-KbOtState
+    $known = @{}
+    foreach ($n in $s.Clusters.Keys) { $known[$n] = $s.Clusters[$n] }
+    if ($Cluster) {
+        if ($Forget) { $known.Remove($Cluster) }
+        # Only -Remove forgets a cluster: one whose stack isn't there now may be a rebuilt one.
+        elseif ($known.ContainsKey($Cluster) -or (Get-KbOtView $Cluster $Kubeconfig).State -ne 'none') { $known[$Cluster] = @{ Environment = $Environment; Kubeconfig = $Kubeconfig } }
+    }
+    $next = @{ Clusters = $known; Desktop = $s.Desktop; For = $s.For; Ports = $s.Ports }
+    $list = Get-KbOtDesktopClusters $next
+    $d = Get-KbOtDestination -Clusters $list -Current $s.Desktop -For $s.For
+    $next.Ask = $d.Ask
+    $next.Choices = @($list | ForEach-Object { $_.Name })
+    $next.Desktop = $d.Target
+    if (-not $d.Ask) { $next.For = Get-KbOtSetKey $list }
+    $next.Key = Get-KbOtSetKey $list
+    return $next
+}
+function Test-KbOtSameState([hashtable]$Next) {
+    $s = Get-KbOtState
+    if ($Next.Ask -and (Test-KbKeyInput)) { return $false }
+    if ($s.Desktop -ne $Next.Desktop -or $s.For -ne $Next.For -or $s.Clusters.Count -ne $Next.Clusters.Count) { return $false }
+    foreach ($n in $Next.Clusters.Keys) {
+        $a = $s.Clusters[$n]; $b = $Next.Clusters[$n]
+        if (-not $a -or [string]$a.Environment -ne [string]$b.Environment -or [string]$a.Kubeconfig -ne [string]$b.Kubeconfig) { return $false }
+    }
+    return $true
+}
+function Set-KbOtState([hashtable]$Next) {
+    $was = (Get-KbOtState).Desktop
+    if ($Next.Ask -and (Test-KbKeyInput)) {
+        $other = @($Next.Choices | Where-Object { $_ -ne $Next.Desktop })[0]
+        $r = ([string](Read-KbHost "This PC has two clusters. Where should what its programs send go: $($Next.Desktop) or ${other}? (Enter: $($Next.Desktop))")).Trim()
+        if ($r) {
+            if ($r -notin $Next.Choices) { throw "'$r' isn't one of $($Next.Choices -join ' and '); nothing was changed" }
+            $Next.Desktop = @($Next.Choices | Where-Object { $_ -eq $r })[0]
+        }
+        $Next.For = $Next.Key
+    }
+    Save-KbOtState @{ Clusters = $Next.Clusters; Desktop = $Next.Desktop; For = $Next.For; Ports = $Next.Ports }
+    if ($Next.Desktop -and $was -and $was -ne $Next.Desktop) { Write-KbLine info "what this PC's programs send now goes to the $($Next.Desktop) cluster (it went to $was; what is already there stays there)" }
+}
+
+# ---- A stream's settings: @{ Cluster; Endpoint; Mark; Ca; Token }, or @{ Cluster; Keep = $true } when its cluster is off
+# and it is already set up, or has no telemetry stack now: what waits here is kept until one is back. The mark tells a changed token or authority apart without showing either.
+function Get-KbOtStream([string]$Cluster, [string]$Token, [hashtable]$State, $Have) {
+    if (-not $Cluster) { return $null }
+    $v = Get-KbOtView $Cluster ([string]$State.Clusters[$Cluster].Kubeconfig)
+    if ($v.State -eq 'none' -and $Have -and $Have.Cluster -eq $Cluster) { return @{ Cluster = $Cluster; Endpoint = [string]$Have.Endpoint; Mark = [string]$Have.Mark; Keep = $true } }
+    if ($v.State -eq 'off') {
+        if ($Have -and $Have.Cluster -eq $Cluster) { return @{ Cluster = $Cluster; Endpoint = [string]$Have.Endpoint; Mark = [string]$Have.Mark; Keep = $true } }
+        if ($script:KbOt.Said[$Cluster]) { return $null }
+        $script:KbOt.Said[$Cluster] = $true
+        Write-KbLine warn "the $Cluster cluster didn't answer ($($v.Reason)), so nothing is sent to it yet; rerun the paste when it's up"
+        return $null
+    }
+    if ($v.State -ne 'on' -or -not $v.Tokens[$Token]) { return $null }
+    return @{ Cluster = $Cluster; Endpoint = $v.Endpoint; Ca = $v.Ca; Token = $v.Tokens[$Token]; Mark = (Get-KbOtTextHash "$($v.Tokens[$Token])`n$($v.Ca)").Substring(0, 8) }
+}
+
+# Two installs' streams, as text that is equal when they are.
+function Get-KbOtStreamsKey($Streams) {
+    return (@(foreach ($k in 'host', 'desktop') { if ($Streams -and $Streams[$k]) { "$k>$($Streams[$k].Cluster)>$($Streams[$k].Endpoint)>$($Streams[$k].Mark)" } }) -join ' ')
+}
+
+# $true when version $A is newer than $B.
+function Test-KbOtNewer([string]$A, [string]$B) {
+    try { return ([version]$A -gt [version]$B) } catch { return $false }
+}
+
+# ---- The steps of a target. A throwaway has none: it never gets a host stream or the desktop stream.
+function Get-KbCollectorSteps([hashtable]$Config, [string]$Target, [string]$Kubeconfig) {
+    if ($Config.Throwaway) { return @() }
+    Reset-KbOt
+    $script:KbOt.Config = $Config
+    $script:KbOt.Target = $Target
+    $script:KbOt.Kubeconfig = $Kubeconfig
+    $steps = @(New-KbStep -Name 'Collector on this PC' -Phase cluster -Extra -Check { Test-KbOtPc } -Do { Set-KbOtPc })
+    if ($Target -eq 'proxmox') { $steps += New-KbStep -Name "Collector on $($Config.ProxmoxHost)" -Phase cluster -Extra -Check { Test-KbOtPx } -Do { Set-KbOtPx } }
+    return $steps
+}
+
+# ---- src/43-CollectorWindows.ps1 ----
+# The collector on this PC: the Windows service kit-otelcol, run by WinSW under its own virtual account.
+#   %ProgramFiles%\kit\otelcol           the program, one folder per version; the config files, one folder per content;
+#                                        WinSW as kit-otelcol.exe with its kit-otelcol.xml; installed.json (what is set
+#                                        up). No secrets. Administrators write, anyone reads
+#   %ProgramData%\kit\otelcol            SYSTEM and Administrators only, and the service:
+#     keys                               reads: each stream's token and authority, and intake.key (the person's account too)
+#     data                               changes: positions, queues, and what a cluster refused
+#     logs                               changes: what the program and WinSW log
+# An update is put back when it doesn't come up. The work needs an administrator: a run without those rights starts this
+# script again with -CollectorPc, through one Windows prompt. No token is ever on a command line, in a config or logged.
+
+# ---- Seams the tests stand in for.
+function Get-KbOtPaths {
+    $bin = Join-Path $env:ProgramFiles 'kit\otelcol'
+    $root = Join-Path $env:ProgramData 'kit\otelcol'
+    return @{ Bin = $bin; Config = (Join-Path $bin 'config'); Installed = (Join-Path $bin 'installed.json'); Root = $root
+        Keys = (Join-Path $root 'keys'); Data = (Join-Path $root 'data'); Logs = (Join-Path $root 'logs')
+        Wrapper = (Join-Path $bin "$($script:KbOtName).exe"); Xml = (Join-Path $bin "$($script:KbOtName).xml"); Transcripts = (Join-Path $env:ProgramData 'kit\jea-transcripts') }
+}
+# A new folder only SYSTEM and Administrators can open, made that way from the start. The caller removes it.
+function New-KbOtPrivateDir {
+    $d = Join-Path ([Environment]::GetFolderPath('Windows')) ('Temp\kit-' + [guid]::NewGuid().ToString('N'))
+    $null = [IO.Directory]::CreateDirectory($d, (New-KbOtAcl 'root'))
+    return $d
+}
+# Windows makes a service's SID from its name, so its account can be given access before the service is there.
+function Get-KbOtSid {
+    $sha = [Security.Cryptography.SHA1]::Create()
+    try { $h = $sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($script:KbOtName.ToUpperInvariant())) } finally { $sha.Dispose() }
+    return 'S-1-5-80-' + ((0, 4, 8, 12, 16 | ForEach-Object { [BitConverter]::ToUInt32($h, $_) }) -join '-')
+}
+# The service's state, or '' when there is no such service.
+function Get-KbOtService { $s = Get-Service -Name $script:KbOtName -ErrorAction SilentlyContinue; if ($s) { return [string]$s.Status }; return '' }
+# WinSW reads its settings from the .xml next to it at every start, so only the first install touches Windows' services.
+function Install-KbOtService {
+    $n = $script:KbOtName
+    # WinSW may unpack parts of itself in the temporary folder, and the person's own is theirs to write.
+    $d = New-KbOtPrivateDir
+    $was = @{}
+    foreach ($k in 'TEMP', 'TMP', 'DOTNET_BUNDLE_EXTRACT_BASE_DIR') { $was[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $d) }
+    try { $r = Invoke-KbProcess -FilePath (Get-KbOtPaths).Wrapper -ArgumentList @('install') -TimeoutSec 60 }
+    finally {
+        foreach ($k in $was.Keys) { [Environment]::SetEnvironmentVariable($k, $was[$k]) }
+        Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    if ($r.Exit -ne 0) { throw "WinSW could not install the service (exit $($r.Exit)): $(([string]$r.Out + [string]$r.Err).Trim())" }
+    # A virtual account has no password, which WinSW's own setting asks for.
+    $r = Invoke-KbProcess -FilePath (Join-Path $env:SystemRoot 'System32\sc.exe') -ArgumentList @('config', $n, 'obj=', "NT SERVICE\$n") -TimeoutSec 60
+    if ($r.Exit -ne 0) {
+        Remove-KbOtService   # never left behind as LocalSystem
+        throw "the service could not get its own account (sc.exe exit $($r.Exit)): $(([string]$r.Out).Trim())"
+    }
+}
+function Start-KbOtService { Start-Service -Name $script:KbOtName -ErrorAction Stop }
+function Stop-KbOtService {
+    $s = Get-Service -Name $script:KbOtName -ErrorAction SilentlyContinue
+    if (-not $s -or [string]$s.Status -eq 'Stopped') { return }
+    Stop-Service -Name $script:KbOtName -Force -ErrorAction Stop
+    $s.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+}
+function Remove-KbOtService {
+    Stop-KbOtService
+    if (-not (Get-Service -Name $script:KbOtName -ErrorAction SilentlyContinue)) { return }
+    $r = Invoke-KbProcess -FilePath (Join-Path $env:SystemRoot 'System32\sc.exe') -ArgumentList @('delete', $script:KbOtName) -TimeoutSec 60
+    if ($r.Exit -ne 0) { throw "the service could not be removed (sc.exe exit $($r.Exit)): $(([string]$r.Out).Trim())" }
+}
+function Expand-KbOtProgram([string]$Archive, [string]$Destination) {
+    $r = Invoke-KbProcess -FilePath (Join-Path $env:SystemRoot 'System32\tar.exe') -ArgumentList @('-xzf', $Archive, '-C', $Destination, 'otelcol-contrib.exe') -TimeoutSec 600
+    if ($r.Exit -ne 0) { throw "unpacking the collector failed (exit $($r.Exit)): $(([string]$r.Err).Trim())" }
+}
+# The collector's own numbers as text, or '' when it doesn't answer.
+function Get-KbOtMetrics([int]$Port) {
+    try { return [string](Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 -Uri "http://127.0.0.1:$Port/metrics").Content } catch { return '' }
+}
+# The last error the program logged since $Since, for the message when it doesn't come up.
+function Get-KbOtLastError([DateTime]$Since) {
+    $f = Join-Path (Get-KbOtPaths).Logs "$($script:KbOtName).err.log"
+    if (-not (Test-Path -LiteralPath $f) -or (Get-Item -LiteralPath $f).LastWriteTimeUtc -lt $Since) { return '' }
+    $t = ''   # the last error and the lines after it, which have the reason
+    foreach ($l in @(Get-Content -LiteralPath $f -Tail 60)) { if ($l -match "^Error:|`terror`t") { $t = $l } elseif ($t) { $t += " $l" } }
+    $t = ($t -replace '\s+', ' ').Trim()
+    if (-not $t) { return '' }
+    if ($t.Length -gt 400) { $t = $t.Substring(0, 400) }
+    return (Hide-KbSecret $t)
+}
+# The same straight to a cluster, with a stream's own token and authority. Returns the HTTP status it answered.
+function Send-KbOtDirect([string]$Stream, [string]$Endpoint, [string]$Json) {
+    $keys = (Get-KbOtPaths).Keys
+    $d = New-KbOtPrivateDir
+    try {
+        [IO.File]::WriteAllText((Join-Path $d 'header'), "Authorization: Bearer $([IO.File]::ReadAllText((Join-Path $keys "$Stream.token")).Trim())`n")
+        [IO.File]::WriteAllText((Join-Path $d 'record'), $Json)
+        # -q: no settings file of the person's. A private authority has no list of withdrawn certificates to ask for.
+        $r = Invoke-KbProcess -FilePath ([Environment]::SystemDirectory + '\curl.exe') -TimeoutSec 40 -ArgumentList @('-q', '-s', '-S', '-o', 'NUL', '-w', '%{http_code}', '--noproxy', '*', '--max-time', '20', '--ssl-no-revoke'
+            '--cacert', (Join-Path $keys "$Stream-ca.crt"), '-H', "@$(Join-Path $d 'header')", '-H', 'Content-Type: application/json', '--data-binary', "@$(Join-Path $d 'record')", "$Endpoint/v1/logs")
+        return (([string]$r.Out).Trim() + $(if (([string]$r.Err).Trim()) { " ($(([string]$r.Err).Trim()))" }))
+    } finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
+}
+function Send-KbOtRecord([int]$Port, [string]$Key, [string]$Json) {
+    $null = Invoke-WebRequest -UseBasicParsing -TimeoutSec 20 -Method Post -Uri "http://127.0.0.1:$Port/v1/logs" -ContentType 'application/json' -Headers @{ Authorization = "Bearer $Key" } -Body $Json
+}
+
+# ---- Access. $Kind: root (SYSTEM and Administrators), keys (+ the service reads), data and logs (+ the service changes), intake
+# (a file: + the service and the person's account read).
+function New-KbOtAcl([string]$Kind, [string]$UserSid) {
+    $file = $Kind -eq 'intake'
+    $acl = if ($file) { New-Object Security.AccessControl.FileSecurity } else { New-Object Security.AccessControl.DirectorySecurity }
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+    $who = @(@('S-1-5-18', 'FullControl'), @('S-1-5-32-544', 'FullControl'))
+    switch ($Kind) {
+        'keys' { $who += , @((Get-KbOtSid), 'ReadAndExecute') }
+        { $_ -in 'data', 'logs' } { $who += , @((Get-KbOtSid), 'Modify') }
+        'intake' { $who += , @((Get-KbOtSid), 'Read'); if ($UserSid) { $who += , @($UserSid, 'Read') } }
+    }
+    $inherit = if ($file) { 'None' } else { 'ContainerInherit,ObjectInherit' }
+    foreach ($w in $who) {
+        $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $w[0]), $w[1], $inherit, 'None', 'Allow')))
+    }
+    return $acl
+}
+# The person's account may see the names and sizes of what a cluster refused, not read it: so a paste knows there is some.
+function Set-KbOtRefusedAccess([string]$Path) {
+    $acl = [IO.Directory]::GetAccessControl($Path, [Security.AccessControl.AccessControlSections]::Access)
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier (Get-KbHvUserSid)), 'ListDirectory, ReadAttributes', 'None', 'None', 'Allow')))
+    [IO.Directory]::SetAccessControl($Path, $acl)
+}
+function Set-KbOtAcl([string]$Path, [string]$Kind, [string]$UserSid) { Set-Acl -LiteralPath $Path -AclObject (New-KbOtAcl $Kind $UserSid) }
+function Get-KbOtOwner([string]$Path) { return (Get-Acl -LiteralPath $Path).GetOwner([Security.Principal.SecurityIdentifier]).Value }
+
+# The transcript folder's one extra entry: the service reads and lists. KitHvBootstrap.psm1 knows it. -Remove takes it out.
+function Set-KbOtTranscriptAccess([string]$Path, [switch]$Remove) {
+    $sid = New-Object Security.Principal.SecurityIdentifier (Get-KbOtSid)
+    $acl = [IO.Directory]::GetAccessControl($Path, [Security.AccessControl.AccessControlSections]::Access)
+    $acl.PurgeAccessRules($sid)
+    if (-not $Remove) { $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sid, 'ReadAndExecute', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))) }
+    [IO.Directory]::SetAccessControl($Path, $acl)
+}
+
+# ---- What is set up: @{ Version; Config; Streams; Transcripts; Ports; Tested } or $null.
+function Get-KbOtInstalled {
+    $p = (Get-KbOtPaths).Installed
+    if (-not (Test-Path -LiteralPath $p)) { return $null }
+    try { $h = ConvertTo-KbHashtable ([IO.File]::ReadAllText($p) | ConvertFrom-Json) } catch { return $null }
+    if ($h -isnot [hashtable] -or -not $h.Version) { return $null }
+    if ($h.Streams -isnot [hashtable]) { $h.Streams = @{} }
+    return $h
+}
+function Save-KbOtInstalled([hashtable]$Record) {
+    $s = @{}
+    foreach ($k in $Record.Streams.Keys) { if ($Record.Streams[$k]) { $s[$k] = @{ Cluster = $Record.Streams[$k].Cluster; Endpoint = $Record.Streams[$k].Endpoint; Mark = $Record.Streams[$k].Mark } } }
+    $Record.Streams = $s
+    Write-KbTextFile (Get-KbOtPaths).Installed (ConvertTo-KbJson $Record)
+}
+
+# What this PC should have: @{ Version; Config; Files; Streams; Ports }. -Update: the streams it has now, so no cluster
+# is asked (the update icon).
+function Get-KbOtWanted([hashtable]$State, [switch]$Update) {
+    $have = Get-KbOtInstalled
+    $cfg = Get-KbOtConfigFiles
+    $w = @{ Version = [string](Get-KbOtPins)['version']; Config = $cfg.Hash; Files = $cfg.Files; Streams = @{}; Ports = $State.Ports }
+    if ($Update) {
+        if (-not $have) { throw 'the collector is not set up on this PC; run the paste' }
+        $w.Ports = $have.Ports
+        $w.Update = $true
+        foreach ($k in $have.Streams.Keys) { $s = $have.Streams[$k].Clone(); $s.Keep = $true; $w.Streams[$k] = $s }
+    } else {
+        $old = if ($have) { $have.Streams } else { @{} }
+        $h = Get-KbOtStream $(if ($State.Clusters.hyperv) { 'hyperv' } else { '' }) 'host' $State $old['host']
+        $d = Get-KbOtStream $State.Desktop 'desktop' $State $old['desktop']
+        if ($h) { $w.Streams.host = $h }
+        if ($d) { $w.Streams.desktop = $d }
+    }
+    # Never back to an older program: an older paste leaves a newer collector, with its own config, as it is.
+    if ($have -and (Test-KbOtNewer $have.Version $w.Version)) {
+        if ($Update) { throw "the collector on this PC is $($have.Version), newer than this release's $($w.Version); nothing was changed" }
+        $w.Version = $have.Version; $w.Config = $have.Config; $w.Files = $null
+    }
+    return $w
+}
+function Get-KbOtKey($Record) {
+    $p = $Record.Ports
+    return "$($Record.Version) $($Record.Config) $($p.Grpc)/$($p.Http)/$($p.Metrics) $(Get-KbOtStreamsKey $Record.Streams)"
+}
+
+# '' when everything on this PC is as wanted, else the first thing that isn't.
+function Get-KbOtPcDiff([hashtable]$Wanted) {
+    $have = Get-KbOtInstalled
+    $svc = Get-KbOtService
+    if (-not $Wanted.Streams.Count) { if ($have -or $svc) { return 'nothing on this PC sends any more' } else { return '' } }
+    if (-not $have -or -not $svc) { return 'not set up yet' }
+    if ($have.Version -ne $Wanted.Version) { return "version $($have.Version), and $($Wanted.Version) is due" }
+    if ((Get-KbOtKey $have) -ne (Get-KbOtKey $Wanted)) { return 'its settings changed' }
+    if ($svc -ne 'Running') { return "the service is $svc" }
+    if ($Wanted.Streams.host -and -not $have.Transcripts -and (Test-Path -LiteralPath (Get-KbOtPaths).Transcripts)) { return "it can't read the transcript folder yet" }
+    if ([string]$have.Tested -ne (Get-KbOtKey $Wanted)) { return 'its test record has not arrived yet' }
+    if (-not $script:KbOt.Replayed -and (Test-KbOtRefused $have.Ports.Metrics)) { return 'the cluster refused records, which can be sent again' }
+    return ''
+}
+
+# How many log records an exporter sent since the collector started.
+function Get-KbOtSent([string]$Exporter, [int]$Port) {
+    $n = 0
+    foreach ($l in ((Get-KbOtMetrics $Port) -split "`n")) {
+        if ($l -match '^otelcol_exporter_sent_log_records(_total)?\{' -and $l -match ('exporter="' + [regex]::Escape($Exporter) + '"') -and $l -match '\}\s+([0-9.eE+]+)\s*$') { $n += [double]$Matches[1] }
+    }
+    return $n
+}
+
+# Refused records wait here: counted since the program started, or left in their file from before that.
+function Test-KbOtRefused([int]$Port) {
+    if ((Get-KbOtSent 'file/refused' $Port) -gt 0) { return $true }
+    $d = Join-Path (Get-KbOtPaths).Data 'refused'
+    try { return [bool]@((New-Object IO.DirectoryInfo $d).GetFiles('host*.json') | Where-Object { $_.Length -gt 0 }).Count } catch { return $false }
+}
+
+# ---- The step.
+function Get-KbOtPcNext {
+    $c = $script:KbOt.Config
+    return (Get-KbOtNextState -Cluster ([string]$script:KbOt.Target) -Environment ([string]$c.Environment) -Kubeconfig ([string]$script:KbOt.Kubeconfig))
+}
+function Test-KbOtPc {
+    if (-not (Test-Path -LiteralPath ([string]$script:KbOt.Kubeconfig))) { return 'todo' }   # -WhatIf before there is a cluster
+    $v = Get-KbOtView $script:KbOt.Target $script:KbOt.Kubeconfig
+    if ($v.State -eq 'off') { return (New-KbUnknown "couldn't ask the cluster about its telemetry stack: $($v.Reason)") }
+    $next = Get-KbOtPcNext
+    $same = Test-KbOtSameState $next
+    $diff = Get-KbOtPcDiff (Get-KbOtWanted $next)
+    if ($same -and -not $diff) {
+        if ($v.State -eq 'none' -and -not $script:KbOt.Did.Pc) { return @{ State = 'skipped'; Reason = "$(if ($next.Clusters.ContainsKey([string]$script:KbOt.Target)) { 'left as it is' } else { 'left out' }): $($v.Reason)" } }
+        return 'done'
+    }
+    if ($diff -and -not (Test-KbAdmin) -and -not (Test-KbKeyInput)) {
+        return @{ State = 'skipped'; Reason = "$diff; it needs an administrator, and nobody is at the keyboard to say yes to Windows. Run the paste there" }
+    }
+    return 'todo'
+}
+function Set-KbOtPc {
+    Set-KbOtState (Get-KbOtPcNext)
+    Invoke-KbOtPcApply
+    $script:KbOt.Did.Pc = $true
+}
+# The PC as state\collector.json says: here when this run is an administrator's, else in a child run.
+function Invoke-KbOtPcApply {
+    $w = Get-KbOtWanted (Get-KbOtState)
+    $diff = Get-KbOtPcDiff $w
+    if (-not $diff) { return }
+    if (Test-KbAdmin) { Install-KbOtPc $w; return }
+    if (-not (Test-KbKeyInput)) { throw "$diff; it needs an administrator, and nobody is at the keyboard to say yes to Windows" }
+    Write-KbLine info "the collector on this PC: $diff"
+    $null = Invoke-KbElevated @('-Target', 'hyperv', '-CollectorPc')
+    if ($script:KbElevatedExit) { throw 'the part that needs an administrator did not finish (the lines above say why)' }
+}
+
+# -CollectorPc: the administrator's part alone. Returns the exit code.
+function Invoke-KbOtPcRun([switch]$Update) {
+    Reset-KbOt
+    # An update is given nothing from the person's own folders.
+    $w = if ($Update) { Get-KbOtWanted @{ Ports = @{} } -Update } else { Get-KbOtWanted (Get-KbOtState) }
+    $diff = Get-KbOtPcDiff $w
+    if (-not $diff) { Write-KbLine ok 'the collector on this PC: already done'; return 0 }
+    Install-KbOtPc $w
+    Write-KbLine ok $(if ($w.Streams.Count) { "the collector on this PC: $($w.Version) is running" } else { 'the collector is off this PC' })
+    return 0
+}
+
+# After a cluster was removed: its streams stop or move. A problem here never fails the removal.
+function Update-KbOtAfterRemove([string]$Cluster, [int]$Exit) {
+    if ($Exit -ne 0) { return $Exit }
+    try {
+        Reset-KbOt
+        if (-not (Get-KbOtState).Clusters.ContainsKey($Cluster)) { return $Exit }
+        Set-KbOtState (Get-KbOtNextState -Cluster $Cluster -Forget)
+        Invoke-KbOtPcApply
+        Write-KbLine ok "the collector on this PC no longer sends to the $Cluster cluster"
+    } catch { Write-KbLine warn "the collector on this PC still has the $Cluster cluster's settings: $(Hide-KbSecret $_.Exception.Message). Rerun the paste for the cluster that is left, or -Target hyperv -CollectorPc" }
+    return $Exit
+}
+
+# ---- The administrator's work.
+function Install-KbOtPc([hashtable]$Wanted) {
+    $p = Get-KbOtPaths
+    if (-not $Wanted.Streams.Count) { Uninstall-KbOtPc; return }
+    $have = Get-KbOtInstalled
+    Add-KbDeskHelper   # later versions come through the desktop icon (45-DeskUpdate.ps1)
+    Save-KbOtProgram $Wanted
+    Set-KbOtFolders
+    $reads = $false
+    if ($Wanted.Streams.host -and (Test-Path -LiteralPath $p.Transcripts)) { Set-KbOtTranscriptAccess $p.Transcripts; $reads = $true }
+    elseif ($Wanted.Streams.host) { Write-KbLine info "there are no Hyper-V transcripts yet ($($p.Transcripts)); they are sent once the Claude extension's Hyper-V setup has run" }
+
+    $was = Get-KbOtService
+    $old = if ($was) { [IO.File]::ReadAllText($p.Xml) } else { '' }
+    $begun = [DateTime]::UtcNow
+    $oldKeys = Join-Path $p.Root 'keys.old'   # in the protected folder, until the new one is up
+    if (Test-Path -LiteralPath $oldKeys) { Remove-Item -LiteralPath $oldKeys -Recurse -Force }
+    New-Item -ItemType Directory -Path $oldKeys | Out-Null
+    Get-KbOtStreamKeys $p.Keys | Copy-Item -Destination $oldKeys
+    $kept = ''
+    try {
+        Stop-KbOtService
+        Move-KbOtRefused $p.Data
+        Set-KbOtKeys $Wanted
+        $kept = Set-KbOtWrapper
+        Write-KbTextFile $p.Xml (Get-KbOtXml $Wanted)
+        if (-not $was) { Install-KbOtService }
+        Start-KbOtService
+        Wait-KbOtUp $Wanted.Ports.Metrics
+    } catch {
+        $why = Hide-KbSecret $_.Exception.Message
+        $log = Get-KbOtLastError $begun
+        if ($log) { $why = "$why. It logged: $log" }
+        try { Stop-KbOtService } catch { }
+        if (-not $was) { throw "the collector did not start: $why" }
+        if ($kept) { Copy-Item -LiteralPath $kept -Destination $p.Wrapper -Force }
+        Write-KbTextFile $p.Xml $old
+        Get-KbOtStreamKeys $p.Keys | Remove-Item -Force
+        Get-KbOtStreamKeys $oldKeys | Copy-Item -Destination $p.Keys
+        try {
+            Start-KbOtService
+            Wait-KbOtUp $(if ($have) { $have.Ports.Metrics } else { $Wanted.Ports.Metrics })
+        } catch { throw "the collector did not start with its new version or settings ($why), and the one before does not run either: $(Hide-KbSecret $_.Exception.Message)" }
+        throw "the collector did not start with its new version or settings, so the one before runs again: $why"
+    } finally { Remove-Item -LiteralPath $oldKeys -Recurse -Force -ErrorAction SilentlyContinue }
+    $rec = @{ Version = $Wanted.Version; Config = $Wanted.Config; Streams = $Wanted.Streams; Ports = $Wanted.Ports; Transcripts = $reads; Tested = ''
+        Installed = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ') }
+    $key = Get-KbOtKey $Wanted
+    Save-KbOtInstalled $rec
+    $script:KbOt.Replayed = $true
+    Remove-KbOtOld $Wanted
+    if ($have -and $have.Version -ne $Wanted.Version) { Write-KbLine info "the collector went from $($have.Version) to $($Wanted.Version)" }
+    # A stream whose cluster doesn't answer now, and that the paste left as it was, isn't tried.
+    if ($Wanted.Streams.host -and ($Wanted.Update -or -not $Wanted.Streams.host.Keep)) { Test-KbOtHostArrives $Wanted }
+    if ($Wanted.Streams.desktop -and ($Wanted.Update -or -not $Wanted.Streams.desktop.Keep)) { Test-KbOtArrives $Wanted }
+    $rec.Tested = $key
+    Save-KbOtInstalled $rec
+}
+
+# The program of this version and the config files of this content, next to the ones in use.
+function Save-KbOtProgram([hashtable]$Wanted) {
+    $p = Get-KbOtPaths
+    $dir = Join-Path $p.Bin $Wanted.Version
+    $exe = Join-Path $dir 'otelcol-contrib.exe'
+    if (-not (Test-Path -LiteralPath $exe)) {
+        $new = "$dir.new"
+        if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Recurse -Force }
+        New-Item -ItemType Directory -Force -Path $new | Out-Null
+        $tar = Copy-KbOtPinned (Get-KbOtPins)['windows'] $new 'otelcol.tar.gz'
+        Expand-KbOtProgram $tar $new
+        Remove-Item -LiteralPath $tar -Force
+        if (-not (Test-Path -LiteralPath (Join-Path $new 'otelcol-contrib.exe'))) { throw 'the collector''s download has no otelcol-contrib.exe' }
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+        Move-Item -LiteralPath $new -Destination $dir
+        Write-KbLine info "the collector $($Wanted.Version) is in $dir"
+    }
+    if (-not $Wanted.Files) { return }
+    $cfg = Join-Path $p.Config $Wanted.Config
+    New-Item -ItemType Directory -Force -Path $cfg | Out-Null
+    foreach ($n in $Wanted.Files.Keys) { [IO.File]::WriteAllText((Join-Path $cfg $n), $Wanted.Files[$n], (New-Object Text.UTF8Encoding $false)) }
+}
+
+# A pinned file, downloaded into the protected folder $Dir and checked there: the usual download folder is the person's own.
+function Copy-KbOtPinned($Pin, [string]$Dir, [string]$As) {
+    $name = [IO.Path]::GetFileName(([Uri][string]$Pin['url']).AbsolutePath)
+    $got = Save-KbDownload -Pin @{ Url = [string]$Pin['url']; Sha256 = [string]$Pin['sha256'] } -Name $name -Directory $Dir
+    $to = Join-Path $Dir $As
+    Move-Item -LiteralPath $got -Destination $to -Force
+    return $to
+}
+# WinSW in its place, with the service stopped. Returns a copy of the one it replaced, or ''.
+function Set-KbOtWrapper {
+    $p = Get-KbOtPaths
+    $pin = (Get-KbOtPins)['winsw']
+    $there = Test-Path -LiteralPath $p.Wrapper
+    if ($there -and (Get-KbSha256 $p.Wrapper) -eq [string]$pin['sha256']) { return '' }
+    $new = Copy-KbOtPinned $pin $p.Bin 'kit-otelcol.new'
+    $old = ''
+    if ($there) { $old = Join-Path $p.Bin 'kit-otelcol.old'; Copy-Item -LiteralPath $p.Wrapper -Destination $old -Force }
+    Move-Item -LiteralPath $new -Destination $p.Wrapper -Force
+    return $old
+}
+
+function Set-KbOtFolders {
+    $p = Get-KbOtPaths
+    # The folder above is shared with the transcripts. Whoever owns it could put another folder in this one's place.
+    $up = Split-Path -Parent $p.Root
+    if (-not (Test-Path -LiteralPath $up)) { New-Item -ItemType Directory -Force -Path $up | Out-Null }
+    elseif ((Get-KbOtOwner $up) -notin 'S-1-5-32-544', 'S-1-5-18') { throw "$up was made by another account, which could change what is in it; look at it, give it to the Administrators group and run this again" }
+    if (Test-Path -LiteralPath $p.Root) {
+        # Anyone can make a folder in ProgramData. One that isn't an administrator's, or points elsewhere, isn't ours.
+        if ((Get-Item -LiteralPath $p.Root -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "$($p.Root) is a link to another place; look at it, remove it and run this again" }
+        if ((Get-KbOtOwner $p.Root) -notin 'S-1-5-32-544', 'S-1-5-18') { throw "$($p.Root) was made by another account; look at what is in it, remove it and run this again" }
+    } else { New-Item -ItemType Directory -Force -Path $p.Root | Out-Null }
+    Set-KbOtAcl $p.Root 'root'
+    foreach ($k in 'keys', 'data', 'logs') {
+        $d = $p[$k]
+        if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+        Set-KbOtAcl $d $k
+    }
+    $r = Join-Path $p.Data 'refused'
+    if (-not (Test-Path -LiteralPath $r)) { New-Item -ItemType Directory -Force -Path $r | Out-Null }
+    Set-KbOtRefusedAccess $r
+    # Its access list gets one more entry, so it has to be the folder the Hyper-V setup made.
+    if (Test-Path -LiteralPath $p.Transcripts) {
+        if (((Get-Item -LiteralPath $p.Transcripts -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Get-KbOtOwner $p.Transcripts) -notin 'S-1-5-32-544', 'S-1-5-18') { throw "$($p.Transcripts) is a link or was made by another account; look at it and run this again" }
+    }
+}
+# Each stream's token and authority in a folder: not the intake's key, which stays.
+function Get-KbOtStreamKeys([string]$Dir) { return @(Get-ChildItem -LiteralPath $Dir -File | Where-Object { $_.Name -match '^(host|desktop)(\.token|-ca\.crt)$' }) }
+
+# A secret goes next to its file and is then moved over it, so the service never reads half of one.
+function Write-KbOtKey([string]$Name, [string]$Text) {
+    $f = Join-Path (Get-KbOtPaths).Keys $Name
+    [IO.File]::WriteAllText("$f.new", $Text, (New-Object Text.UTF8Encoding $false))
+    Move-Item -LiteralPath "$f.new" -Destination $f -Force
+}
+function Set-KbOtKeys([hashtable]$Wanted) {
+    $keys = (Get-KbOtPaths).Keys
+    foreach ($k in 'host', 'desktop') {
+        $s = $Wanted.Streams[$k]
+        if (-not $s) { foreach ($f in "$k.token", "$k-ca.crt") { $x = Join-Path $keys $f; if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Force } }; continue }
+        if ($s.Keep) { if (-not (Test-Path -LiteralPath (Join-Path $keys "$k.token"))) { throw "the $($s.Cluster) cluster is off and its token isn't on this PC any more; rerun the paste when it's up" }; continue }
+        Write-KbOtKey "$k.token" $s.Token
+        Write-KbOtKey "$k-ca.crt" $s.Ca
+    }
+    $intake = Join-Path $keys 'intake.key'
+    if ($Wanted.Streams.desktop) {
+        if (-not (Test-Path -LiteralPath $intake)) {
+            $b = New-Object byte[] 32
+            $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+            try { $rng.GetBytes($b) } finally { $rng.Dispose() }
+            Write-KbOtKey 'intake.key' (-join ($b | ForEach-Object { $_.ToString('x2') }))
+        }
+        Set-KbOtAcl $intake 'intake' (Get-KbHvUserSid)
+    }
+}
+
+# What a cluster refused is sent again: the collector reads refused\replay-*.json once. Ones older than a week are read.
+function Move-KbOtRefused([string]$Data) {
+    $dir = Join-Path $Data 'refused'
+    if (-not (Test-Path -LiteralPath $dir)) { return }
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter 'replay-*.json' | Where-Object { $_.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-7) })) { Remove-Item -LiteralPath $f.FullName -Force }
+    $i = 0
+    foreach ($f in @(Get-ChildItem -LiteralPath $dir -File -Filter 'host*.json' | Where-Object { $_.Length -gt 0 })) {
+        $i++
+        $to = Join-Path $dir ("replay-{0}-{1}.json" -f [DateTime]::UtcNow.ToString('yyyyMMddHHmmss'), $i)
+        Move-Item -LiteralPath $f.FullName -Destination $to
+        [IO.File]::SetLastWriteTimeUtc($to, [DateTime]::UtcNow)
+    }
+    if ($i) { Write-KbLine info 'records the cluster refused before are sent again' }
+}
+
+function Get-KbOtArguments([hashtable]$Wanted) {
+    $cfg = Join-Path (Get-KbOtPaths).Config $Wanted.Config
+    $all = @(Get-ChildItem -LiteralPath $cfg -File -Filter '*.yaml' | ForEach-Object { $_.Name })
+    $kind = if ($Wanted.Streams.host) { 'hyperv' } else { '' }
+    $t = @("--feature-gates=$((Get-KbOtPins)['feature_gates'])")
+    foreach ($n in (Get-KbOtConfigNames $kind ([bool]$Wanted.Streams.desktop) $all)) { $t += "--config=$(Join-Path $cfg $n)" }
+    return (Join-KbCommandLine $t)
+}
+function Get-KbOtXml([hashtable]$Wanted) {
+    $p = Get-KbOtPaths
+    $x = { param($t) [Security.SecurityElement]::Escape([string]$t) }
+    $l = @('<service>', "  <id>$($script:KbOtName)</id>", '  <name>PCB Kit telemetry collector</name>'
+        '  <description>Sends what the kit does on this PC to the kit''s own cluster: names of actions, never values.</description>'
+        "  <executable>$(& $x (Join-Path $p.Bin "$($Wanted.Version)\otelcol-contrib.exe"))</executable>"
+        "  <arguments>$(& $x (Get-KbOtArguments $Wanted))</arguments>")
+    foreach ($e in (Get-KbOtEnvironment $Wanted)) { $n, $v = $e -split '=', 2; $l += "  <env name=`"$(& $x $n)`" value=`"$(& $x $v)`" />" }
+    $l += @("  <logpath>$(& $x $p.Logs)</logpath>", '  <log mode="roll-by-size"><sizeThreshold>5120</sizeThreshold><keepFiles>3</keepFiles></log>'
+        '  <startmode>Automatic</startmode>', '  <onfailure action="restart" delay="5 sec" />', '  <onfailure action="restart" delay="30 sec" />'
+        '  <onfailure action="restart" delay="60 sec" />', '  <resetfailure>1 hour</resetfailure>', '  <stoptimeout>30 sec</stoptimeout>', '</service>')
+    return (($l -join "`r`n") + "`r`n")
+}
+function Get-KbOtEnvironment([hashtable]$Wanted) {
+    $p = Get-KbOtPaths
+    $slash = { param($x) $x.Replace('\', '/') }
+    $e = @("KIT_OTEL_DATA=$(& $slash $p.Data)", "KIT_OTEL_KEYS=$(& $slash $p.Keys)", "KIT_OTEL_METRICS_PORT=$($Wanted.Ports.Metrics)", 'GOMEMLIMIT=200MiB', 'NO_WINDOWS_SERVICE=1')
+    if ($Wanted.Streams.host) { $e += @('KIT_OTEL_HOST_KIND=hyperv', "KIT_OTEL_HOST_ENDPOINT=$($Wanted.Streams.host.Endpoint)", "KIT_OTEL_HOST_FILES=$(& $slash $p.Transcripts)") }
+    if ($Wanted.Streams.desktop) { $e += @("KIT_OTEL_DESKTOP_ENDPOINT=$($Wanted.Streams.desktop.Endpoint)", "KIT_OTEL_GRPC_PORT=$($Wanted.Ports.Grpc)", "KIT_OTEL_HTTP_PORT=$($Wanted.Ports.Http)") }
+    return $e
+}
+
+# Up: it answers with its numbers three times in a row, so one that starts and then stops doesn't count.
+function Wait-KbOtUp([int]$Port) {
+    $ok = 0
+    for ($i = 0; $i -lt 60; $i++) {
+        if ((Get-KbOtMetrics $Port) -match 'otelcol_process_uptime') { $ok++; if ($ok -ge 3) { return } } else { $ok = 0 }
+        Wait-KbSleep 1
+    }
+    throw "it didn't answer on 127.0.0.1:$Port within a minute"
+}
+
+function New-KbOtTestRecord([string]$Run) {
+    $ns = ([long]([DateTime]::UtcNow - [DateTime]'1970-01-01').TotalMilliseconds).ToString() + '000000'
+    return ('{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"kit-collector-test"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"' + $ns +
+        '","body":{"stringValue":"collector.test"},"attributes":[{"key":"kit.test.run","value":{"stringValue":"' + $Run + '"}},{"key":"kit.test.kind","value":{"stringValue":"install"}}]}]}]}]}')
+}
+# The host stream's way: its address, certificate and token work from here. The collector reads that stream from files,
+# so this record goes straight to the cluster.
+function Test-KbOtHostArrives([hashtable]$Wanted) {
+    $s = $Wanted.Streams.host
+    $run = [guid]::NewGuid().ToString()
+    $said = Send-KbOtDirect 'host' $s.Endpoint (New-KbOtTestRecord $run)
+    if ($said -ne '200') { throw "the collector runs, but the $($s.Cluster) cluster didn't take its test record for the host stream ($($s.Endpoint) answered $(Hide-KbSecret $said))" }
+    Write-KbLine info "the $($s.Cluster) cluster took the host stream's test record $run"
+}
+# One record of the kit's own through the intake, and the cluster's yes to it.
+function Test-KbOtArrives([hashtable]$Wanted) {
+    $key = ([IO.File]::ReadAllText((Join-Path (Get-KbOtPaths).Keys 'intake.key'))).Trim()
+    Register-KbSecret $key
+    $begun = [DateTime]::UtcNow
+    $before = Get-KbOtSent 'otlp_http/desktop' $Wanted.Ports.Metrics
+    $run = [guid]::NewGuid().ToString()
+    Send-KbOtRecord $Wanted.Ports.Http $key (New-KbOtTestRecord $run)
+    for ($i = 0; $i -lt 30; $i++) {
+        if ((Get-KbOtSent 'otlp_http/desktop' $Wanted.Ports.Metrics) -gt $before) { Write-KbLine info "the $($Wanted.Streams.desktop.Cluster) cluster took the test record $run"; return }
+        Wait-KbSleep 1
+    }
+    $log = Get-KbOtLastError $begun
+    throw "the collector runs, but the $($Wanted.Streams.desktop.Cluster) cluster didn't take its test record within 30 seconds ($($Wanted.Streams.desktop.Endpoint))$(if ($log) { ". It logged: $log" })"
+}
+
+# The versions and configs that aren't used any more.
+function Remove-KbOtOld([hashtable]$Wanted) {
+    $p = Get-KbOtPaths
+    foreach ($d in @(Get-ChildItem -LiteralPath $p.Bin -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+(\.new)?$' -and $_.Name -ne $Wanted.Version })) { Remove-Item -LiteralPath $d.FullName -Recurse -Force }
+    foreach ($d in @(Get-ChildItem -LiteralPath $p.Config -Directory | Where-Object { $_.Name -ne $Wanted.Config })) { Remove-Item -LiteralPath $d.FullName -Recurse -Force }
+}
+
+function Uninstall-KbOtPc {
+    $p = Get-KbOtPaths
+    Remove-KbOtService
+    if (Test-Path -LiteralPath $p.Transcripts) { Set-KbOtTranscriptAccess $p.Transcripts -Remove }
+    Remove-KbDeskHelper
+    foreach ($d in $p.Root, $p.Bin) { if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+    Write-KbLine info 'the collector, its service and its files are off this PC (the Hyper-V transcripts stay)'
+}
+
+# ---- src/44-CollectorProxmox.ps1 ----
+# The collector on the Proxmox host: a systemd service under its own account, kit-otelcol, set up by the
+# component's install-linux.sh. The script and its files go over the paste's SSH connection on standard input, into a
+# root-only folder in memory that is gone when it ends, so no token is in a command or left in a temporary file.
+# The host record (state\proxmox-<host>.host.json) has a 'collector' entry while it is there: -Remove takes it off.
+
+function Get-KbOtPxText([string]$Name) { return (((Get-KbDataText "collector/$Name") -replace "`r`n", "`n").TrimEnd("`n") + "`n") }
+
+# Runs install-linux.sh on the host. $Files: name = text, next to the script.
+function Invoke-KbOtPxScript([ValidateSet('status', 'install', 'remove')][string]$Verb, [hashtable]$Files = @{}, [int]$TimeoutSec = 120) {
+    $mark = 'KIT_' + [guid]::NewGuid().ToString('N')
+    $all = @{ 'install-linux.sh' = (Get-KbOtPxText 'install-linux.sh') }
+    foreach ($k in $Files.Keys) { $all[$k] = $Files[$k] }
+    $l = @('set -eu', 'umask 077', 'd=$(mktemp -d /run/kit-otelcol.XXXXXX)', 'trap ''rm -rf "$d"'' EXIT', 'mkdir "$d/config"')
+    foreach ($n in @($all.Keys | Sort-Object)) {
+        if ($n -notmatch '^(config/)?[A-Za-z0-9][A-Za-z0-9._-]*$') { throw "'$n' is not a file name for the host" }
+        $l += "cat > `"`$d/$n`" <<'$mark'"
+        $l += $all[$n].TrimEnd("`n")
+        $l += $mark
+    }
+    $l += "sh `"`$d/install-linux.sh`" $Verb `"`$d`" < /dev/null"
+    return (Invoke-KbPx -Command 'sh -s' -InputText (($l -join "`n") + "`n") -TimeoutSec $TimeoutSec)
+}
+
+# What is set up on the host, or $null.
+function Get-KbOtPxInstalled {
+    $h = @{}
+    foreach ($l in (([string](Invoke-KbOtPxScript 'status').Out) -split "`r?`n")) { if ($l -match '^([a-z]+)=(.*)$') { $h[$Matches[1]] = $Matches[2].Trim() } }
+    if (-not $h.version) { return $null }
+    return $h
+}
+function Test-KbOtPxMade {
+    $r = Get-KbPxHostRecord
+    return [bool]($r -and @($r.HostChanges | Where-Object { $_.Kind -eq 'collector' }).Count)
+}
+
+# @{ Version; Config; Files; Stream; Port }. An older paste keeps a newer collector, with its own config.
+function Get-KbOtPxWanted($Have) {
+    $s = Get-KbOtStream 'proxmox' 'host' @{ Clusters = @{ proxmox = @{ Kubeconfig = [string]$script:KbOt.Kubeconfig } } } $null
+    if (-not $s) { return $null }
+    $cfg = Get-KbOtConfigFiles
+    $w = @{ Version = [string](Get-KbOtPins)['version']; Config = $cfg.Hash; Files = $cfg.Files; Stream = $s; Port = 8888 }
+    if ($Have -and (Test-KbOtNewer $Have.version $w.Version)) { $w.Newer = $true }
+    return $w
+}
+# '' when the host is as wanted, else the first thing that isn't.
+function Get-KbOtPxDiff([hashtable]$Wanted, $Have) {
+    if (-not $Have) { return 'not set up yet' }
+    if ($Wanted.Newer) { if ($Have.endpoint -ne $Wanted.Stream.Endpoint -or $Have.mark -ne $Wanted.Stream.Mark) { return 'newer' }; return '' }
+    if ($Have.version -ne $Wanted.Version) { return "version $($Have.version), and $($Wanted.Version) is due" }
+    if ($Have.config -ne $Wanted.Config -or $Have.endpoint -ne $Wanted.Stream.Endpoint -or $Have.mark -ne $Wanted.Stream.Mark) { return 'its settings changed' }
+    if ($Have.service -ne 'active') { return "the service is $($Have.service)" }
+    if ($Have.tested -ne 'yes') { return 'its test record has not arrived yet' }
+    if ([int]$Have.refused -gt 0 -and -not $script:KbOt.PxReplayed) { return 'the cluster refused records, which can be sent again' }
+    return ''
+}
+
+function Test-KbOtPx {
+    if (-not (Test-Path -LiteralPath ([string]$script:KbOt.Kubeconfig))) { return 'todo' }   # -WhatIf before there is a cluster
+    $v = Get-KbOtView 'proxmox' $script:KbOt.Kubeconfig
+    if ($v.State -eq 'off') { return (New-KbUnknown "couldn't ask the cluster about its telemetry stack: $($v.Reason)") }
+    if ($v.State -eq 'none' -and (Test-KbOtPxMade)) { return @{ State = 'skipped'; Reason = "left as it is: $($v.Reason)" } }
+    if ($v.State -ne 'on' -or -not $v.Tokens.host) {
+        if (Test-KbOtPxMade) { return 'todo' }
+        if ($script:KbOt.Did.Px) { return 'done' }
+        return @{ State = 'skipped'; Reason = "left out: $(if ($v.Reason) { $v.Reason } else { 'the cluster has no token for a host' })" }
+    }
+    $have = Get-KbOtPxInstalled
+    $diff = Get-KbOtPxDiff (Get-KbOtPxWanted $have) $have
+    if ($diff -eq 'newer') { return (New-KbUnknown "the collector there is $($have.version), newer than this paste's, and the cluster's token or address changed: rerun the newest paste") }
+    if (-not $diff -and -not (Test-KbOtPxMade)) { return 'todo' }   # another PC set it up: this one's record has to know
+    if ($diff) { return 'todo' }
+    Write-KbLine info "the collector there: $($have.sent) records sent since it started, $($have.refused) refused, $($have.queue) bytes waiting"
+    return 'done'
+}
+function Set-KbOtPx {
+    $have = Get-KbOtPxInstalled
+    $w = Get-KbOtPxWanted $have
+    if (-not $w) { Remove-KbOtPxHost; $script:KbOt.Did.Px = $true; return }
+    if (-not $have -or (Get-KbOtPxDiff $w $have)) {
+        # In the record first: an install that stops half way is still taken off by -Remove.
+        Add-KbPxHostChange @{ Kind = 'collector'; Version = ''; Config = '' }
+        $pin = (Get-KbOtPins)['linux']
+        $names = Get-KbOtConfigNames 'proxmox' $false @($w.Files.Keys)
+        $files = @{
+            'settings' = (@("version=$($w.Version)", "url=$($pin['url'])", "sha256=$($pin['sha256'])", "config=$($w.Config)", "configs=$($names -join ' ')"
+                    "gates=$((Get-KbOtPins)['feature_gates'])", 'kind=proxmox', 'files=/var/log', "endpoint=$($w.Stream.Endpoint)", "mark=$($w.Stream.Mark)", "port=$($w.Port)") -join "`n") + "`n"
+            'host.token' = $w.Stream.Token; 'host-ca.crt' = $w.Stream.Ca; 'kit-otelcol.service' = (Get-KbOtPxText 'kit-otelcol.service')
+        }
+        foreach ($n in $names) { $files["config/$n"] = $w.Files[$n] }
+        $r = Invoke-KbOtPxScript 'install' $files -TimeoutSec 1200
+        $script:KbOt.PxReplayed = $true
+        foreach ($l in (([string]$r.Out) -split "`r?`n")) { if ($l.Trim()) { Write-KbLine info $l.Trim() } }
+        $have = @{ version = $w.Version; config = $w.Config }
+    }
+    Add-KbPxHostChange @{ Kind = 'collector'; Version = $have.version; Config = $have.config }
+}
+
+function Remove-KbOtPxHost {
+    $r = Invoke-KbOtPxScript 'remove'
+    $rec = Get-KbPxHostRecord
+    $rec.HostChanges = @($rec.HostChanges | Where-Object { $_.Kind -ne 'collector' })
+    Save-KbRunRecord $rec
+    Write-KbLine info (([string]$r.Out).Trim())
+}
+# After -Remove took the VM out: the host's collector goes too. A problem here never fails the removal.
+function Remove-KbOtPx([int]$Exit) {
+    if ($Exit -ne 0 -or -not (Test-KbOtPxMade)) { return $Exit }
+    try { Remove-KbOtPxHost; Write-KbLine ok "the collector is off $($script:KbPxConfig.ProxmoxHost)" }
+    catch { Write-KbLine warn "the collector is still on $($script:KbPxConfig.ProxmoxHost): $(Hide-KbSecret $_.Exception.Message). -Uninstall takes it off" }
+    return $Exit
+}
+
+# ---- src/45-DeskUpdate.ps1 ----
+# The paste's side of the desktop icon "Kit updates waiting" (docs/features/desk-updates.md): it puts the
+# administrator's helper, bootstrap\desk\kit-desk-update.ps1, in %ProgramFiles%\kit\desk, and runs one update by name
+# when that helper starts this script with -DeskUpdate. The helper runs a published release, never the person's files.
+
+function Get-KbDeskDir { return (Join-Path $env:ProgramFiles 'kit\desk') }
+function Get-KbDeskHelperText { return ((((Get-KbDataText 'desk/kit-desk-update.ps1') -replace "`r`n", "`n").TrimEnd("`n") + "`n") -replace "`n", "`r`n") }
+function Install-KbDeskHelper {
+    $d = Get-KbDeskDir
+    if (-not (Test-Path -LiteralPath $d)) { New-Item -ItemType Directory -Force -Path $d | Out-Null }
+    $f = Join-Path $d 'kit-desk-update.ps1'
+    Write-KbTextFile "$f.new" (Get-KbDeskHelperText)
+    Move-Item -LiteralPath "$f.new" -Destination $f -Force
+}
+
+# The first install brings the helper. A paste never replaces one that is there: it could be an older paste.
+function Add-KbDeskHelper { if (-not (Test-Path -LiteralPath (Join-Path (Get-KbDeskDir) 'kit-desk-update.ps1'))) { Install-KbDeskHelper } }
+function Remove-KbDeskHelper { $d = Get-KbDeskDir; if (Test-Path -LiteralPath $d) { Remove-Item -LiteralPath $d -Recurse -Force } }
+
+# -DeskUpdate <name>. Returns the exit code.
+function Invoke-KbDeskUpdate([string]$Name) {
+    if (-not (Test-KbAdmin)) { Write-KbLine fail '-DeskUpdate is for the update helper, which runs as an administrator; nothing was changed'; return 1 }
+    if ($Name -eq 'helper') { Install-KbDeskHelper; Write-KbLine ok 'the update helper is current'; return 0 }
+    return [int]@(Invoke-KbOtPcRun -Update)[-1]
+}
+
 # ---- src/99-Main.ps1 ----
 # The run, from the script's bound parameters to its exit code. build.ps1 ends
 # the built file with the call; from source, tests call Invoke-KbMain directly. A3 and B1 add their targets to
@@ -5829,7 +7752,10 @@ function Read-KbHost([string]$Prompt) { return (Read-Host $Prompt) }
 function Invoke-KbMain([hashtable]$Bound = @{}) {
     try {
         $script:KbBound = $Bound
-        if (-not $script:KbLogPath) { $script:KbLogPath = (Get-KbPaths).Log }
+        if (-not $script:KbLogPath) {
+            # The update helper's run is an administrator's that nobody watches: nothing of it goes in the person's own folders.
+            $script:KbLogPath = if ($Bound['DeskUpdate'] -and (Test-KbAdmin)) { Join-Path (Get-KbDeskDir) 'update.log' } else { (Get-KbPaths).Log }
+        }
         $target = [string]$Bound['Target']
         $whatIf = [bool]$Bound['WhatIf']
         $mode = if ($whatIf) { 'WhatIf' } else { 'run' }
@@ -5863,6 +7789,21 @@ function Invoke-KbMain([hashtable]$Bound = @{}) {
         if ($config.AlertLabel -notmatch '^[A-Za-z0-9 _.-]{0,50}$') { Write-KbLine fail "-AlertLabel must be a plain label (letters, digits, space, _ . -), not '$($config.AlertLabel)'; nothing was changed"; return 1 }
         $config.ReportIssue = [string]$Bound['ReportIssue']   # Hyper-V: the issue the stick's runs report on, kept once given; 0 stops it
         if ($config.ReportIssue -notmatch '^[0-9]{0,9}$') { Write-KbLine fail "-ReportIssue must be an issue's number (0 stops the reports), not '$($config.ReportIssue)'; nothing was changed"; return 1 }
+
+        # The update helper's run (45-DeskUpdate.ps1), and the collector's own (42-Collector.ps1): the administrator's part on this PC, or a target's collector steps.
+        if ($Bound['DeskUpdate']) { return [int]@(Invoke-KbDeskUpdate ([string]$Bound['DeskUpdate']))[-1] }
+        if ($Bound['CollectorPc']) {
+            if ($whatIf) { Write-KbLine info '-CollectorPc would set up the collector on this PC as state\collector.json says'; return 0 }
+            if (Invoke-KbElevated (ConvertTo-KbArgumentList $Bound)) { return [int]$script:KbElevatedExit }
+            return [int]@(Invoke-KbOtPcRun)[-1]
+        }
+        if ($Bound['CollectorOnly']) {
+            if ($config.Throwaway) { Write-KbLine fail '-CollectorOnly: a throwaway cluster has no collector; nothing was changed'; return 1 }
+            $known = (Get-KbOtState).Clusters[$target]
+            if ($known -and -not $Bound['Environment']) { $config.Environment = [string]$known.Environment }
+            if ($target -eq 'hyperv') { $null = Set-KbHvConfig $config; $f = Get-KbHvFiles } else { $null = Set-KbPxConfig $config ''; $f = Get-KbPxFiles }
+            return [int](Invoke-KbSteps -Steps @(Get-KbCollectorSteps -Config $config -Target $target -Kubeconfig $f.Kubeconfig) -WhatIf:$whatIf).Failed
+        }
 
         # Hyper-V needs admin, unless the target says this PC is set up for its work without it; the Proxmox
         # target runs over SSH as the user. -WhatIf only looks.

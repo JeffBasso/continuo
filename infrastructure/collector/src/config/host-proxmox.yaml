@@ -1,0 +1,97 @@
+# Reading the Proxmox host's activity: the API access log and the task log.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+receivers:
+  file_log/api:
+    include:
+    - "${env:KIT_OTEL_HOST_FILES}/pveproxy/access.log"
+    - "${env:KIT_OTEL_HOST_FILES}/pveproxy/access.log.1"
+    start_at: beginning
+    fingerprint_size: 72
+    include_file_name: true
+    include_file_record_offset: true
+    storage: file_storage/positions
+    max_log_size: 64KiB
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 0s
+    operators:
+    - type: regex_parser
+      parse_from: body
+      on_error: drop_quiet
+      regex: '^\S+ - (?P<account>(mcp-install@pve|mcp-reader@pve)(![A-Za-z0-9._-]{1,64})?) \[(?P<time>\d\d/\d\d/\d{4}:\d\d:\d\d:\d\d [+-]\d{4})\] "(?P<method>GET|POST|PUT|DELETE) /api2/(json|extjs)(?P<path>/[^? "]*)[^"]*" ((?P<good>[123]\d\d)|\d{3}) '
+    - type: add
+      field: body
+      value: ''
+    - type: add
+      field: attributes.action
+      value: 'EXPR(attributes.method + " " + join(map(split(trimSuffix(attributes.path, "/"), "/"), # == "" or # in ["access", "acl", "acme", "agent", "aplinfo", "apt", "backup", "backup-info", "capabilities", "ceph", "certificates", "clone", "cloudinit", "cluster", "config", "content", "current", "directory", "disks", "dns", "domains", "download-url", "exec", "exec-status", "feature", "file-read", "firewall", "get-fsinfo", "get-host-name", "get-osinfo", "groups", "ha", "hardware", "hosts", "info", "jobs", "journal", "list", "log", "lvm", "lvmthin", "lxc", "mapping", "metrics", "migrate", "move_disk", "netstat", "network", "network-get-interfaces", "nextid", "nodes", "notifications", "options", "pci", "pending", "permissions", "ping", "pools", "qemu", "query-url-metadata", "reboot", "replication", "report", "reset", "resize", "resources", "resume", "roles", "rollback", "rrd", "rrddata", "scan", "sdn", "sendkey", "services", "shutdown", "smart", "snapshot", "start", "startall", "status", "stop", "stopall", "storage", "subscription", "suspend", "syslog", "tasks", "template", "termproxy", "ticket", "time", "token", "unlink", "updates", "upload", "usb", "users", "version", "vmstate", "vncproxy", "vncshell", "vncwebsocket", "vnets", "vzdump", "zfs", "zones"] ? # : "{}"), "/"))'
+    - type: remove
+      field: attributes.path
+    - type: time_parser
+      parse_from: attributes.time
+      layout: '%d/%m/%Y:%H:%M:%S %z'
+      on_error: send_quiet
+    - type: add
+      field: attributes.door
+      value: api
+    - type: add
+      field: attributes.result
+      value: 'EXPR((attributes.good ?? "") == "" ? "error" : "ok")'
+    - type: add
+      field: attributes.offset
+      value: EXPR(attributes["log.file.record_offset"])
+    - type: add
+      field: attributes.ident
+      value: EXPR(attributes.time + "|" + attributes.account + "|" + string(attributes.offset))
+  file_log/task:
+    include:
+    - "${env:KIT_OTEL_HOST_FILES}/pve/tasks/index"
+    - "${env:KIT_OTEL_HOST_FILES}/pve/tasks/index.1"
+    start_at: beginning
+    fingerprint_size: 64
+    include_file_name: true
+    include_file_record_offset: true
+    storage: file_storage/positions
+    max_log_size: 64KiB
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 0s
+    operators:
+    - type: regex_parser
+      parse_from: body
+      on_error: drop_quiet
+      regex: '^UPID:[^:\s]{1,64}:(?P<session>[0-9A-F]{8}):(?P<pstart>[0-9A-F]{8,9}):(?P<started_hex>[0-9A-F]{8}):((?P<kind>auth-realm-sync-test|reloadnetworkall|auth-realm-sync|cephdestroypool|acmedeactivate|cephcreatepool|cephdestroymds|cephdestroymgr|cephdestroymon|cephdestroyosd|cephcreatemds|cephcreatemgr|cephcreatemon|cephcreateosd|lvmthincreate|lvmthinremove|qmdelsnapshot|unknownimgdel|vzdelsnapshot|acmeregister|cephfscreate|pbs-download|acmenewcert|acmerefresh|clusterjoin|move_volume|acmerevoke|acmeupdate|hashutdown|migrateall|qmrollback|qmshutdown|qmsnapshot|qmtemplate|spiceproxy|spiceshell|srvrestart|suspendall|vzrollback|vzshutdown|vzsnapshot|vztemplate|acmerenew|aptupdate|dircreate|dirremove|hamigrate|lvmcreate|lvmremove|pull_file|push_file|qmdestroy|qmrestore|qmsuspend|srvreload|vzdestroy|vzmigrate|vzrestore|vzsuspend|zfscreate|zfsremove|download|qmconfig|qmcreate|qmigrate|qmreboot|qmresize|qmresume|srvstart|startall|vncproxy|vncshell|vzcreate|vzreboot|vzresume|vzumount|wipedisk|hastart|imgcopy|qmclone|qmpause|qmreset|qmstart|srvstop|stopall|vzclone|vzmount|vzstart|backup|hastop|imgdel|qmmove|qmstop|resize|vzdump|vzstop)|[^:\s]{1,64}):[^:\s]*:(?P<account>[A-Za-z0-9._-]{1,64}@[A-Za-z0-9._-]{1,64}(![A-Za-z0-9._-]{1,64})?): (?P<end_hex>[0-9A-F]{8}) ((?P<good>OK|WARNINGS: \d{1,9})\s*$$|.)'
+    - type: add
+      field: body
+      value: ''
+    - type: add
+      field: attributes.action
+      value: 'EXPR((attributes.kind ?? "") == "" ? "other" : attributes.kind)'
+    - type: add
+      field: attributes.door
+      value: task
+    - type: add
+      field: attributes.result
+      value: 'EXPR((attributes.good ?? "") == "" ? "error" : "ok")'
+    - type: add
+      field: attributes.ident
+      value: EXPR("task|" + attributes.session + attributes.pstart + attributes.started_hex)
+    - type: add
+      field: attributes.offset
+      value: 0
+service:
+  pipelines:
+    logs/host:
+      receivers:
+      - file_log/api
+      - file_log/task
+      processors:
+      - memory_limiter
+      - filter/host
+      - transform/host
+      exporters:
+      - failover/host

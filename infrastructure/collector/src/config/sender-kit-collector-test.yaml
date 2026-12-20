@@ -1,0 +1,148 @@
+# One sender's pipelines.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+processors:
+  groupbyattrs/plain: {}
+  filter/kit-collector-test-logs:
+    error_mode: propagate
+    logs:
+      log_record:
+      - resource.attributes["service.name"] != "kit-collector-test"
+  transform/kit-collector-test-logs:
+    error_mode: propagate
+    log_statements:
+    - context: resource
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["service.name", "service.version", "service.instance.id"])
+      - delete_key(attributes, "service.name") where attributes["service.name"] != nil and not (attributes["service.name"] == "kit-collector-test")
+      - delete_key(attributes, "service.version") where attributes["service.version"] != nil and not (IsString(attributes["service.version"]) and IsMatch(attributes["service.version"], "^([A-Za-z0-9._+-]{1,64})$$"))
+      - delete_key(attributes, "service.instance.id") where attributes["service.instance.id"] != nil and not (IsString(attributes["service.instance.id"]) and IsMatch(attributes["service.instance.id"], "^([0-9a-fA-F-]{1,64})$$"))
+    - context: scope
+      statements:
+      - set(name, "")
+      - set(version, "")
+      - keep_keys(attributes, [])
+    - context: log
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["kit.test.run", "kit.test.kind", "kit.test.count"])
+      - delete_key(attributes, "kit.test.run") where attributes["kit.test.run"] != nil and not (IsString(attributes["kit.test.run"]) and IsMatch(attributes["kit.test.run"], "^([a-z0-9-]{1,64})$$"))
+      - delete_key(attributes, "kit.test.kind") where attributes["kit.test.kind"] != nil and not (attributes["kit.test.kind"] == "install" or attributes["kit.test.kind"] == "update" or attributes["kit.test.kind"] == "status")
+      - delete_key(attributes, "kit.test.count") where attributes["kit.test.count"] != nil and not (IsInt(attributes["kit.test.count"]) and attributes["kit.test.count"] >= 0 and attributes["kit.test.count"] <= 1000)
+      - set(body, "kit.unlisted") where not IsString(body)
+      - set(body, "kit.unlisted") where not (body == "collector.test")
+      - set(severity_text, "") where not IsMatch(severity_text, "^[A-Za-z0-9]{0,16}$$")
+      - set(event_name, "")
+  filter/kit-collector-test-traces:
+    error_mode: propagate
+    traces:
+      span:
+      - resource.attributes["service.name"] != "kit-collector-test"
+  transform/kit-collector-test-traces:
+    error_mode: propagate
+    trace_statements:
+    - context: resource
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["service.name", "service.version", "service.instance.id"])
+      - delete_key(attributes, "service.name") where attributes["service.name"] != nil and not (attributes["service.name"] == "kit-collector-test")
+      - delete_key(attributes, "service.version") where attributes["service.version"] != nil and not (IsString(attributes["service.version"]) and IsMatch(attributes["service.version"], "^([A-Za-z0-9._+-]{1,64})$$"))
+      - delete_key(attributes, "service.instance.id") where attributes["service.instance.id"] != nil and not (IsString(attributes["service.instance.id"]) and IsMatch(attributes["service.instance.id"], "^([0-9a-fA-F-]{1,64})$$"))
+    - context: scope
+      statements:
+      - set(name, "")
+      - set(version, "")
+      - keep_keys(attributes, [])
+    - context: span
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["kit.test.run", "kit.test.kind", "kit.test.count"])
+      - delete_key(attributes, "kit.test.run") where attributes["kit.test.run"] != nil and not (IsString(attributes["kit.test.run"]) and IsMatch(attributes["kit.test.run"], "^([a-z0-9-]{1,64})$$"))
+      - delete_key(attributes, "kit.test.kind") where attributes["kit.test.kind"] != nil and not (attributes["kit.test.kind"] == "install" or attributes["kit.test.kind"] == "update" or attributes["kit.test.kind"] == "status")
+      - delete_key(attributes, "kit.test.count") where attributes["kit.test.count"] != nil and not (IsInt(attributes["kit.test.count"]) and attributes["kit.test.count"] >= 0 and attributes["kit.test.count"] <= 1000)
+      - set(name, "kit.unlisted") where not (name == "collector.test")
+      - set(status.message, "")
+      - set(trace_state, "")
+      - set(links, nil)
+    - context: spanevent
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["kit.test.run", "kit.test.kind", "kit.test.count"])
+      - delete_key(attributes, "kit.test.run") where attributes["kit.test.run"] != nil and not (IsString(attributes["kit.test.run"]) and IsMatch(attributes["kit.test.run"], "^([a-z0-9-]{1,64})$$"))
+      - delete_key(attributes, "kit.test.kind") where attributes["kit.test.kind"] != nil and not (attributes["kit.test.kind"] == "install" or attributes["kit.test.kind"] == "update" or attributes["kit.test.kind"] == "status")
+      - delete_key(attributes, "kit.test.count") where attributes["kit.test.count"] != nil and not (IsInt(attributes["kit.test.count"]) and attributes["kit.test.count"] >= 0 and attributes["kit.test.count"] <= 1000)
+      - set(name, "kit.unlisted")
+  filter/kit-collector-test-metrics:
+    error_mode: propagate
+    metrics:
+      metric:
+      - resource.attributes["service.name"] != "kit-collector-test" or not (name == "kit.collector.test")
+  transform/kit-collector-test-metrics:
+    error_mode: propagate
+    metric_statements:
+    - context: resource
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["service.name", "service.version", "service.instance.id"])
+      - delete_key(attributes, "service.name") where attributes["service.name"] != nil and not (attributes["service.name"] == "kit-collector-test")
+      - delete_key(attributes, "service.version") where attributes["service.version"] != nil and not (IsString(attributes["service.version"]) and IsMatch(attributes["service.version"], "^([A-Za-z0-9._+-]{1,64})$$"))
+      - delete_key(attributes, "service.instance.id") where attributes["service.instance.id"] != nil and not (IsString(attributes["service.instance.id"]) and IsMatch(attributes["service.instance.id"], "^([0-9a-fA-F-]{1,64})$$"))
+    - context: scope
+      statements:
+      - set(name, "")
+      - set(version, "")
+      - keep_keys(attributes, [])
+    - context: metric
+      statements:
+      - set(description, "")
+      - set(unit, "")
+      - clear(metadata)
+    - context: datapoint
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["kit.test.run", "kit.test.kind", "kit.test.count"])
+      - delete_key(attributes, "kit.test.run") where attributes["kit.test.run"] != nil and not (IsString(attributes["kit.test.run"]) and IsMatch(attributes["kit.test.run"], "^([a-z0-9-]{1,64})$$"))
+      - delete_key(attributes, "kit.test.kind") where attributes["kit.test.kind"] != nil and not (attributes["kit.test.kind"] == "install" or attributes["kit.test.kind"] == "update" or attributes["kit.test.kind"] == "status")
+      - delete_key(attributes, "kit.test.count") where attributes["kit.test.count"] != nil and not (IsInt(attributes["kit.test.count"]) and attributes["kit.test.count"] >= 0 and attributes["kit.test.count"] <= 1000)
+    - context: exemplar
+      statements:
+      - keep_keys(filtered_attributes, [])
+service:
+  pipelines:
+    logs/kit-collector-test:
+      receivers:
+      - otlp
+      processors:
+      - memory_limiter
+      - filter/kit-collector-test-logs
+      - transform/kit-collector-test-logs
+      - groupbyattrs/plain
+      exporters:
+      - otlp_http/desktop
+    traces/kit-collector-test:
+      receivers:
+      - otlp
+      processors:
+      - memory_limiter
+      - filter/kit-collector-test-traces
+      - transform/kit-collector-test-traces
+      - groupbyattrs/plain
+      exporters:
+      - otlp_http/desktop
+    metrics/kit-collector-test:
+      receivers:
+      - otlp
+      processors:
+      - memory_limiter
+      - filter/kit-collector-test-metrics
+      - transform/kit-collector-test-metrics
+      - groupbyattrs/plain
+      exporters:
+      - otlp_http/desktop

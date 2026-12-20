@@ -1,0 +1,112 @@
+# The host stream, the same on both hosts: one record per action, names only.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+extensions:
+  file_storage/host:
+    directory: "${env:KIT_OTEL_DATA}/queue-host"
+    create_directory: true
+    compaction:
+      on_start: true
+      on_rebound: true
+      directory: "${env:KIT_OTEL_DATA}/queue-host"
+  bearertokenauth/host:
+    filename: "${env:KIT_OTEL_KEYS}/host.token"
+processors:
+  filter/host:
+    error_mode: propagate
+    logs:
+      log_record:
+      - log.attributes["action"] == nil or log.attributes["door"] == nil or log.attributes["ident"] == nil
+  transform/host:
+    error_mode: propagate
+    log_statements:
+    - keep_keys(resource.attributes, [])
+    - set(resource.attributes["service.name"], "kit-host-activity")
+    - "set(resource.attributes[\"kit.host.kind\"], \"${env:KIT_OTEL_HOST_KIND}\")"
+    - set(log.attributes["started"], FormatTime(Unix(ParseInt(log.attributes["started_hex"], 16)), "%Y-%m-%dT%H:%M:%S%z")) where log.attributes["started_hex"] != nil
+    - set(log.time, Unix(ParseInt(log.attributes["end_hex"], 16))) where log.attributes["end_hex"] != nil
+    - set(log.trace_id.string, Substring(SHA256(log.attributes["ident"]), 0, 32))
+    - set(log.span_id.string, Substring(SHA256(Concat([log.attributes["ident"], log.attributes["action"], String(log.attributes["offset"])], "|")), 0, 16))
+    - set(log.body, log.attributes["action"])
+    - set(log.attributes["kit.host.door"], log.attributes["door"]) where log.attributes["door"] != nil and log.attributes["door"] != ""
+    - set(log.attributes["kit.host.account"], log.attributes["account"]) where log.attributes["account"] != nil and log.attributes["account"] != ""
+    - set(log.attributes["kit.host.run_as"], log.attributes["run_as"]) where log.attributes["run_as"] != nil and log.attributes["run_as"] != ""
+    - set(log.attributes["kit.host.action"], log.attributes["action"]) where log.attributes["action"] != nil and log.attributes["action"] != ""
+    - set(log.attributes["kit.host.parameters"], log.attributes["parameters"]) where log.attributes["parameters"] != nil and log.attributes["parameters"] != ""
+    - set(log.attributes["kit.host.result"], log.attributes["result"]) where log.attributes["result"] != nil and log.attributes["result"] != ""
+    - set(log.attributes["kit.host.session"], log.attributes["session"]) where log.attributes["session"] != nil and log.attributes["session"] != ""
+    - set(log.attributes["kit.host.started"], log.attributes["started"]) where log.attributes["started"] != nil and log.attributes["started"] != ""
+    - keep_matching_keys(log.attributes, "^kit[.]host[.]")
+exporters:
+  otlp_http/host:
+    endpoint: "${env:KIT_OTEL_HOST_ENDPOINT}"
+    auth:
+      authenticator: bearertokenauth/host
+    tls:
+      ca_file: "${env:KIT_OTEL_KEYS}/host-ca.crt"
+      min_version: '1.2'
+      reload_interval: 1m
+    timeout: 10s
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 1m
+      max_elapsed_time: 0s
+    sending_queue:
+      enabled: false
+  file/refused:
+    path: "${env:KIT_OTEL_DATA}/refused/host.json"
+    create_directory: true
+    flush_interval: 1s
+    rotation:
+      max_megabytes: 100
+      max_backups: 1
+connectors:
+  failover/host:
+    priority_levels:
+    - - logs/host-send
+    - - logs/host-refused
+    retry_interval: 1m
+    condition:
+      error:
+        contains:
+        - HTTP Status Code 400
+        - HTTP Status Code 401
+        - HTTP Status Code 403
+        - HTTP Status Code 404
+        - HTTP Status Code 405
+        - HTTP Status Code 413
+        - HTTP Status Code 415
+        - HTTP Status Code 500
+        - HTTP Status Code 501
+    sending_queue:
+      enabled: true
+      storage: file_storage/host
+      sizer: bytes
+      queue_size: 314572800
+      block_on_overflow: true
+      num_consumers: 2
+receivers:
+  otlp_json_file/replay:
+    include:
+    - "${env:KIT_OTEL_DATA}/refused/replay-*.json"
+    start_at: beginning
+    storage: file_storage/positions
+service:
+  pipelines:
+    logs/host-replay:
+      receivers:
+      - otlp_json_file/replay
+      processors:
+      - memory_limiter
+      exporters:
+      - failover/host
+    logs/host-send:
+      receivers:
+      - failover/host
+      exporters:
+      - otlp_http/host
+    logs/host-refused:
+      receivers:
+      - failover/host
+      exporters:
+      - file/refused

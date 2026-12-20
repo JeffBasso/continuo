@@ -1,0 +1,82 @@
+# Reading the Hyper-V host's activity: the JEA transcripts.
+# Generated from kit/collector/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+receivers:
+  file_log/host:
+    include:
+    - "${env:KIT_OTEL_HOST_FILES}/PowerShell_transcript.*.txt"
+    start_at: beginning
+    fingerprint_size: 500
+    include_file_name: true
+    include_file_record_offset: true
+    storage: file_storage/positions
+    max_log_size: 64KiB
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 0s
+    header:
+      pattern: '^\x{FEFF}?(\*{22}|Windows PowerShell transcript start|(Start time|Username|RunAs User|Configuration Name|Machine|Host Application|Process ID|PSVersion|PSEdition|PSCompatibleVersions|BuildVersion|CLRVersion|WSManStackVersion|PSRemotingProtocolVersion|SerializationVersion): .*)\s*$$'
+      metadata_operators:
+      - type: regex_parser
+        on_error: send_quiet
+        regex: '^Username: (?P<account>[A-Za-z0-9._-]{1,64}\\[A-Za-z0-9._-]{1,64})\s*$$'
+      - type: regex_parser
+        on_error: send_quiet
+        regex: '^RunAs User: (?P<run_as>WinRM Virtual Users\\[A-Za-z0-9 ._-]{1,128})\s*$$'
+      - type: regex_parser
+        on_error: send_quiet
+        regex: '^Configuration Name: (?P<door>kit\.hv\.install|kit\.hv\.read)\s*$$'
+    operators:
+    - type: regex_parser
+      parse_from: body
+      on_error: drop_quiet
+      regex: '^(PS>|>> )?(CommandInvocation\((?P<cmd>Get-VMIntegrationService|Remove-VMNetworkAdapter|Remove-VMHardDiskDrive|Add-VMNetworkAdapter|Get-VMNetworkAdapter|Add-VMHardDiskDrive|Get-VMHardDiskDrive|Remove-VMDvdDrive|Set-KitHvBootDisk|Set-VMProcessor|Add-VMDvdDrive|Exit-PSSession|Get-FormatData|Get-VMDvdDrive|Get-VMSnapshot|Measure-Object|Set-VMFirmware|Select-Object|Get-VMSwitch|New-VMSwitch|Set-VMMemory|Get-Command|Clear-Host|Get-VMHost|Measure-VM|Resize-VHD|Remove-VM|Rename-VM|Get-Help|Start-VM|Get-VHD|New-VHD|Stop-VM|Get-VM|New-VM|Set-VM)\): "|ParameterBinding\((?P<pcmd>Get-VMIntegrationService|Remove-VMNetworkAdapter|Remove-VMHardDiskDrive|Add-VMNetworkAdapter|Get-VMNetworkAdapter|Add-VMHardDiskDrive|Get-VMHardDiskDrive|Remove-VMDvdDrive|Set-KitHvBootDisk|Set-VMProcessor|Add-VMDvdDrive|Exit-PSSession|Get-FormatData|Get-VMDvdDrive|Get-VMSnapshot|Measure-Object|Set-VMFirmware|Select-Object|Get-VMSwitch|New-VMSwitch|Set-VMMemory|Get-Command|Clear-Host|Get-VMHost|Measure-VM|Resize-VHD|Remove-VM|Rename-VM|Get-Help|Start-VM|Get-VHD|New-VHD|Stop-VM|Get-VM|New-VM|Set-VM)\): name="(?P<param>AutomaticCheckpointsEnabled|AutomaticStartAction|DynamicMemoryEnabled|AutomaticStopAction|InformationVariable|ControllerLocation|MemoryStartupBytes|SecureBootTemplate|InformationAction|ControllerNumber|EnableSecureBoot|PipelineVariable|StaticMacAddress|WarningVariable|CheckpointType|ControllerType|ErrorVariable|WarningAction|ArgumentList|ComputerName|ListImported|StartupBytes|CommandType|ErrorAction|OutVariable|Generation|SwitchName|SwitchType|OutBuffer|SizeBytes|Property|TypeName|Confirm|Dynamic|NewName|TurnOff|Verbose|Module|VMName|WhatIf|Count|Debug|Force|NoVHD|Notes|Name|Path|All|Id)"; value=)'
+    - type: add
+      field: body
+      value: 'EXPR((attributes.param ?? "") == "" ? "!" : attributes.param)'
+    - type: filter
+      expr: attributes.door == nil
+    - type: regex_parser
+      parse_from: attributes["log.file.name"]
+      on_error: drop_quiet
+      regex: ^PowerShell_transcript\.[^.]{1,64}\.(?P<session>[A-Za-z0-9+_=%-]{1,40})\.(?P<y>\d{4})(?P<mo>\d\d)(?P<d>\d\d)(?P<h>\d\d)(?P<mi>\d\d)(?P<s>\d\d)\.txt$$
+    - type: add
+      field: attributes.action
+      value: 'EXPR((attributes.cmd ?? "") == "" ? attributes.pcmd : attributes.cmd)'
+    - type: add
+      field: attributes.ident
+      value: EXPR(attributes["log.file.name"])
+    - type: add
+      field: attributes.offset
+      value: EXPR(attributes["log.file.record_offset"])
+    - type: add
+      field: attributes.started
+      value: EXPR(attributes.y + "-" + attributes.mo + "-" + attributes.d + "T" + attributes.h + ":" + attributes.mi + ":" + attributes.s)
+    - type: add
+      field: attributes.key
+      value: EXPR(attributes.ident + "|" + attributes.action)
+    - type: recombine
+      combine_field: body
+      combine_with: ','
+      is_first_entry: body == "!"
+      source_identifier: attributes.key
+      overwrite_with: oldest
+      force_flush_period: 1s
+      max_log_size: 16KiB
+    - type: filter
+      expr: not (body startsWith "!")
+    - type: add
+      field: attributes.parameters
+      value: 'EXPR(len(body) > 2 ? body[2:] : "")'
+service:
+  pipelines:
+    logs/host:
+      receivers:
+      - file_log/host
+      processors:
+      - memory_limiter
+      - filter/host
+      - transform/host
+      exporters:
+      - failover/host
