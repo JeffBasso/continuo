@@ -1,0 +1,23 @@
+<clickhouse>
+  <!-- One node that can run ON CLUSTER statements, as SigNoz's migrator needs: its own keeper, and a cluster of one. -->
+  <listen_host>0.0.0.0</listen_host>
+  <keeper_server>
+    <tcp_port>9181</tcp_port>
+    <server_id>1</server_id>
+    <log_storage_path>/var/lib/clickhouse/coordination/log</log_storage_path>
+    <snapshot_storage_path>/var/lib/clickhouse/coordination/snapshots</snapshot_storage_path>
+    <raft_configuration>
+      <server><id>1</id><hostname>clickhouse</hostname><port>9234</port></server>
+    </raft_configuration>
+  </keeper_server>
+  <zookeeper><node><host>clickhouse</host><port>9181</port></node></zookeeper>
+  <remote_servers>
+    <cluster>
+      <shard>
+        <replica><host>clickhouse</host><port>9000</port><user>admin</user><password>admin</password></replica>
+      </shard>
+    </cluster>
+  </remote_servers>
+  <macros><shard>0</shard><replica>0</replica></macros>
+  <distributed_ddl><path>/clickhouse/task_queue/ddl</path></distributed_ddl>
+</clickhouse>

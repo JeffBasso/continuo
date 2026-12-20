@@ -1,0 +1,26 @@
+<clickhouse>
+  <!-- telemetry_reader with the limits and grants it has in infrastructure/observability. -->
+  <profiles>
+    <telemetry_reader>
+      <readonly>1</readonly>
+      <max_execution_time>10</max_execution_time>
+      <max_memory_usage>268435456</max_memory_usage>
+      <max_result_rows>1000</max_result_rows>
+      <max_concurrent_queries_for_user>2</max_concurrent_queries_for_user>
+    </telemetry_reader>
+  </profiles>
+  <users>
+    <telemetry_reader>
+      <password>reader</password>
+      <profile>telemetry_reader</profile>
+      <networks><ip>::/0</ip></networks>
+      <grants>
+        <query>GRANT SELECT ON signoz_logs.*</query>
+        <query>GRANT SELECT ON signoz_traces.*</query>
+        <query>GRANT SELECT ON signoz_metrics.*</query>
+        <query>GRANT SELECT ON system.disks</query>
+        <query>GRANT SELECT ON system.parts</query>
+      </grants>
+    </telemetry_reader>
+  </users>
+</clickhouse>

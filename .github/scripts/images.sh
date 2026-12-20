@@ -17,6 +17,7 @@ die() { echo "✖ $*" >&2; exit 1; }
 image() {
   case "$1" in
     hello)              folder=apps/hello/app; test=apps/hello/tests/image.sh ;;
+    telemetry-mcp)      folder=apps/telemetry-mcp/app; test=apps/telemetry-mcp/tests/image.sh ;;
     histogram-quantile) folder=infrastructure/observability/images/histogram-quantile
                         test=infrastructure/observability/tests/image.sh ;;
     *) die "no image '$1'" ;;
@@ -34,7 +35,7 @@ public() {
 
 cmd="${1:-}"
 case "$cmd" in
-  list) printf '%s\n' hello histogram-quantile ;;
+  list) printf '%s\n' hello telemetry-mcp histogram-quantile ;;
   build)
     image "${2:?name}"
     DOCKER_BUILDKIT=1 docker build --platform linux/amd64 -t "$2:local" "$folder" ;;

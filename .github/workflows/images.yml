@@ -8,6 +8,7 @@ on:
     branches: [main]
     paths:
       - 'apps/hello/app/**'
+      - 'apps/telemetry-mcp/app/**'
       - 'infrastructure/observability/images/**'
       - '.github/scripts/images.sh'
       - '.github/workflows/images.yml'
@@ -30,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        image: [hello, histogram-quantile]
+        image: [hello, telemetry-mcp, histogram-quantile]
     env:
       IMAGE: ${{ matrix.image }}
     steps:
