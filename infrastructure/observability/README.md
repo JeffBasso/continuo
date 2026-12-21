@@ -52,12 +52,17 @@ Variables: `OBS_HOST` (the cluster's LAN address; the certificate and SigNoz's o
 | The collector opens OTLP only (4317, 4318, and 4319 for the agents) | The other receivers aren't used |
 | A failed install or upgrade is neither retried nor rolled back | A half-done ClickHouse change is easier to read than undo |
 | pprof and the version banner off | Not needed, and the banner looks for new versions |
-| ClickHouse capped at 1.5 GiB, its caches cut, system logs kept 3 days, 1 GiB of disk kept free | It fits the budget, and a full disk stops inserts before it stops ClickHouse |
+| ClickHouse capped at 2 GiB, its caches cut, system logs kept 3 days, 1 GiB of disk kept free | It fits the budget, and a full disk stops inserts before it stops ClickHouse |
+| ClickHouse's `zookeeper_log`, `aggregated_zookeeper_log`, `trace_log` and `processors_profile_log` off, and its query profiler | The collector's many small inserts make them outgrow the telemetry on a 10 GiB volume |
+
+| ClickHouse merges two at a time, in small blocks | One merge of log lines takes up to 300 MiB; with 16 at once live inserts were refused |
+| `telemetry_reader` reads 1,024 rows at a time, on at most 4 threads | A week of log lines then fits its 256 MiB |
+| Keeper keeps at most 32 MiB of its logs in memory | The defaults allow 1.5 GiB; at its limit it refuses writes and telemetry stops |
 
 ## Memory budget (limits)
 | Part | Limit |
 |---|---|
-| ClickHouse | 1536 MiB |
+| ClickHouse | 2048 MiB |
 | Keeper | 192 MiB |
 | ClickHouse operator and its metrics | 128 MiB |
 | SigNoz | 384 MiB |
@@ -66,7 +71,39 @@ Variables: `OBS_HOST` (the cluster's LAN address; the certificate and SigNoz's o
 | Cluster collector | 96 MiB |
 | Short-lived Jobs (one at a time) | 128 MiB |
 | The telemetry MCP (on the PC's side of the budget) | 128 MiB |
-| **Total** | **3072 MiB** |
+| **Total** | **3584 MiB** |
+
+## The capacity test
+For a test cluster only: the copies it writes look like real telemetry. Run it after a change to a limit, a chart or what
+is collected, with the stack up for at least an hour.
+
+1. `python3 tests/load.py fill` prints SQL that copies the last ten minutes back over the last seven days. Pipe it to
+   `clickhouse-client` as `clickhouse-admin`.
+2. Send the instrumented app steady requests, and start `tests/measure-memory.sh 15`.
+3. While it measures, run `OPTIMIZE TABLE signoz_metrics.samples_v4 FINAL` (and the same for `signoz_logs.logs_v2` and
+   `signoz_traces.signoz_index_v3`), then `tests/load.py search --url <ClickHouse's HTTP port, forwarded>` with
+   `telemetry_reader`'s password in `TELEMETRY_READER_PASSWORD`. It runs the telemetry MCP's own queries: ten, over
+   1 hour and over 7 days.
+
+It passes when nothing restarts, ClickHouse peaks under 90% of its limit, every search ends within 10 seconds, and
+Postgres and Flux stay Ready.
+
+Measured 2026-12-21 on the 12 GiB test cluster, with nearly seven days stored at 2.5 times the log rate it settles at, in MiB:
+
+| Part | Mean | Peak | Limit |
+|---|---|---|---|
+| ClickHouse | 1264 | 1399 | 2048 |
+| Keeper | 85 | 85 | 192 |
+| Operator and its metrics | 30 | 30 | 128 |
+| SigNoz | 45 | 45 | 384 |
+| SigNoz's collector | 141 | 150 | 320 |
+| Node agent | 62 | 65 | 160 |
+| Cluster collector | 53 | 55 | 96 |
+
+All 20 searches passed, during the forced merge and after it. The slowest, every error of the week, took 9.3 s during the
+merge and 7.0 s after. One forced merge of spans met ClickHouse's own ceiling (1536 MiB) and was retried by itself. The
+node peaked at 7.3 of 12 GiB. On disk, telemetry takes about 75 MiB a day and ClickHouse's own logs about 0.5 GiB, kept
+3 days.
 
 ## Accounts
 - `signoz-admin`: SigNoz's sign-in, made by SigNoz at start from the Secret.

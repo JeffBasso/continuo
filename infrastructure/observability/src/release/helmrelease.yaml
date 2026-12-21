@@ -66,19 +66,37 @@ spec:
             seccompProfile: {type: RuntimeDefault}
       settings:
         logger/level: warning                       # the image logs every query at trace level
-        max_server_memory_usage: "1207959552"       # 1152 MiB of the 1536 MiB limit
+        max_server_memory_usage: "1610612736"       # 1536 MiB of the 2048 MiB limit
         mark_cache_size: "134217728"
         index_mark_cache_size: "67108864"
         uncompressed_cache_size: "0"
         mmap_cache_size: "256"
         max_concurrent_queries: "20"
+        # Merges: two at a time, in small blocks. One merge of log lines takes up to 300 MiB, and the default is 16 at once.
+        background_pool_size: "2"
+        background_merges_mutations_concurrency_ratio: "1"
+        merge_tree/merge_max_block_size: "1024"
+        merge_tree/min_bytes_for_wide_part: "1073741824"    # one file a part, not one a column: far fewer write buffers
+        merge_tree/number_of_free_entries_in_pool_to_lower_max_size_of_merge: "1"    # these three can't be over the pool
+        merge_tree/number_of_free_entries_in_pool_to_execute_mutation: "1"
+        merge_tree/number_of_free_entries_in_pool_to_execute_optimize_entire_partition: "1"
+        global_profiler_real_time_period_ns: "0"    # the profiler's samples went to trace_log, which is off
+        global_profiler_cpu_time_period_ns: "0"
       profiles:
         default/max_memory_usage: "536870912"       # one query at most 512 MiB
+        default/query_profiler_real_time_period_ns: "0"
+        default/query_profiler_cpu_time_period_ns: "0"
+        default/log_processors_profiles: "0"
         telemetry_reader/readonly: "1"
         telemetry_reader/max_execution_time: "10"
         telemetry_reader/max_memory_usage: "268435456"
         telemetry_reader/max_result_rows: "1000"
         telemetry_reader/max_concurrent_queries_for_user: "2"
+        # A week of log lines inside those 256 MiB: the default reads 65,000 wide rows at a time on each core.
+        telemetry_reader/max_threads: "4"
+        telemetry_reader/max_block_size: "1024"
+        telemetry_reader/max_read_buffer_size: "131072"
+        telemetry_reader/max_read_buffer_size_local_fs: "65536"
       files:
         config.d/storage.xml: |
           <clickhouse>
@@ -92,23 +110,25 @@ spec:
           </clickhouse>
         config.d/system_log.xml: |
           <clickhouse>
-            <!-- Every system log is kept 3 days. The chart (and, for the span log, the image) gives these an engine line, and
-                 ClickHouse won't start if a log has an engine and a ttl beside it: so each is replaced whole, its expiry in
-                 the engine line. -->
+            <!-- Off: the collector's many small inserts make these outgrow the telemetry. -->
+            <zookeeper_log remove="1"/>
+            <aggregated_zookeeper_log remove="1"/>
+            <trace_log remove="1"/>
+            <processors_profile_log remove="1"/>
+            <!-- Every other system log is kept 3 days. The chart (and, for the span log, the image) gives these an engine
+                 line, and ClickHouse won't start if a log has an engine and a ttl beside it: so each is replaced whole,
+                 its expiry in the engine line. -->
             <part_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></part_log>
-            <trace_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></trace_log>
             <query_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></query_log>
             <query_thread_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></query_thread_log>
             <query_views_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></query_views_log>
             <metric_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></metric_log>
             <asynchronous_metric_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></asynchronous_metric_log>
             <crash_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></crash_log>
-            <processors_profile_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></processors_profile_log>
             <asynchronous_insert_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></asynchronous_insert_log>
             <backup_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></backup_log>
             <blob_storage_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></blob_storage_log>
             <session_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></session_log>
-            <zookeeper_log replace="1"><engine>ENGINE = MergeTree PARTITION BY event_date ORDER BY event_time TTL event_date + INTERVAL 3 DAY</engine></zookeeper_log>
             <opentelemetry_span_log replace="1"><engine>ENGINE = MergeTree PARTITION BY finish_date ORDER BY (finish_date, finish_time_us) TTL finish_date + INTERVAL 3 DAY</engine></opentelemetry_span_log>
             <!-- No engine line anywhere for these: a plain ttl. -->
             <text_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></text_log>
@@ -119,12 +139,11 @@ spec:
             <instrumentation_trace_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></instrumentation_trace_log>
             <iceberg_metadata_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></iceberg_metadata_log>
             <delta_lake_metadata_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></delta_lake_metadata_log>
-            <aggregated_zookeeper_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></aggregated_zookeeper_log>
             <zookeeper_connection_log><ttl>event_date + INTERVAL 3 DAY DELETE</ttl></zookeeper_connection_log>
           </clickhouse>
       resources:
         requests: {cpu: 100m, memory: 512Mi}
-        limits: {memory: 1536Mi}
+        limits: {memory: 2048Mi}
       podSecurityContext:
         runAsUser: 101
         runAsGroup: 101
@@ -149,6 +168,12 @@ spec:
       resources:
         requests: {cpu: 20m, memory: 96Mi}
         limits: {memory: 192Mi}
+      settings:
+        # The defaults keep up to 1.5 GiB of its logs in memory. At the limit it refuses writes, and telemetry stops.
+        keeper_server/coordination_settings/latest_logs_cache_size_threshold: "16777216"
+        keeper_server/coordination_settings/commit_logs_cache_size_threshold: "16777216"
+        keeper_server/coordination_settings/snapshot_distance: "25000"
+        keeper_server/coordination_settings/reserved_log_items: "25000"
       podSecurityContext:
         runAsUser: 101
         runAsGroup: 101
