@@ -8,6 +8,9 @@
   private authority; the keys Job for a cluster with no private repo.
 - The "Agent sessions" dashboard: Claude Code's and Codex's sessions by repo, issue and machine, the tool calls that
   never finished, and the most expensive sessions.
+- The private authority is limited to the cluster's LAN address and to servers, so trusting it on a PC trusts nothing
+  else. It keeps its key, so the certificate in use stays valid. A PC that trusted the earlier one: remove that first.
+  A changed `OBS_HOST` reissues it, so trust it again. `/signoz` without the slash opens SigNoz.
 - ClickHouse's four biggest system logs and its query profiler off: they outgrew the telemetry on the volume.
 - ClickHouse at 2 GiB, merging two at a time in small blocks; Keeper's log caches cut to fit its limit; small read
   blocks for `telemetry_reader`.

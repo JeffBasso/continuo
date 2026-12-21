@@ -1,6 +1,8 @@
 # A private authority for the cluster's LAN address, which cert-manager runs and renews; its key never leaves the
 # cluster. Its certificate for ${OBS_HOST} is Traefik's default one, because clients that connect by IP address send no
 # server name. Clients verify it against the authority's public certificate (the Secret observability-ca, ca.crt).
+# A PC that trusts the authority trusts it for this one address and for servers only: it can't vouch for another
+# address, any DNS name, or signed code.
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -19,9 +21,19 @@ spec:
   commonName: continuo telemetry authority
   secretName: observability-ca
   duration: 87600h          # ten years; a rebuilt cluster gets a new one
+  usages: ["cert sign", "digital signature", "server auth"]
+  ipAddresses:              # a new address reissues this certificate; new nameConstraints alone don't
+    - "${OBS_HOST:=127.0.0.1}"
+  nameConstraints:
+    critical: true
+    permitted:
+      ipRanges: ["${OBS_HOST:=127.0.0.1}/32"]
+    excluded:
+      dnsDomains: [""]      # every DNS name
   privateKey:
     algorithm: ECDSA
     size: 256
+    rotationPolicy: Never   # observability-tls isn't reissued when this certificate is: the same key keeps it valid
   issuerRef:
     kind: Issuer
     name: observability-selfsigned

@@ -26,11 +26,11 @@ for i in $(seq 1 "$samples"); do
     kubectl top pod -n "$ns" --containers --no-headers 2>/dev/null | while read -r pod container _cpu mem; do
       printf '%s\t%s/%s\t%s\n' "$i" "$(short "$pod")" "$container" "$(mib "$mem")"
     done
-  done >> "$tmp/pods"
+  done >> "$tmp/pods" || true       # one failed answer loses a sample, not the run
   kubectl -n observability exec "$CH" -c clickhouse -- sh -c 'echo now $(cat /sys/fs/cgroup/memory.current); cat /sys/fs/cgroup/memory.stat' 2>/dev/null |
     awk '$1 == "now" { c = $2 } $1 == "inactive_file" { f = $2 } $1 == "anon" { a = $2 }
       END { if (c) printf "%d %d\n", (c - f) / 1048576, a / 1048576 }' >> "$tmp/ch" || true
-  kubectl top node --no-headers 2>/dev/null | awk '{ print $4 }' | while read -r m; do mib "$m"; done >> "$tmp/node"
+  kubectl top node --no-headers 2>/dev/null | awk '{ print $4 }' | while read -r m; do mib "$m"; done >> "$tmp/node" || true
   [ "$i" -lt "$samples" ] && sleep "$every"
 done
 [ -s "$tmp/pods" ] || { echo "✖ the metrics API returned nothing (is metrics-server running?)" >&2; exit 1; }
@@ -54,7 +54,7 @@ awk -F'\t' '
     for (s in tot) { t += tot[s]; k++; if (tot[s] > tp) tp = tot[s] }
     printf "%-74s %6.0f %6d\n", "TOTAL", t / k, tp
   }' "$tmp/limits" "$tmp/pods"
-awk '{ s += $1; if ($1 > p) p = $1 } END { printf "the node: mean %.0f, peak %d MiB in use\n", s / NR, p }' "$tmp/node"
+awk '{ s += $1; if ($1 > p) p = $1 } END { if (NR) printf "the node: mean %.0f, peak %d MiB in use\n", s / NR, p; else print "the node: no samples" }' "$tmp/node"
 
 failed=0
 limit="$(awk -F'\t' '$1 ~ /clickhouse-cluster.*\/clickhouse$/ { print $2; exit }' "$tmp/limits")"

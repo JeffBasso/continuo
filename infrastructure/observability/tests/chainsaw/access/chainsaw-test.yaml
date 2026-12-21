@@ -32,6 +32,14 @@ spec:
               done
               case "$code" in 200|301|302|307|308) ;; *) echo "✖ https://$OBS_HOST/signoz/ answered '$code'"; exit 1 ;; esac
               echo "✔ /signoz answers over TLS ($code), verified against the cluster's authority for $OBS_HOST"
+              bare="$(curl -s -o /dev/null -w '%{redirect_url}' --cacert /tmp/obs-ca.crt $to "https://$OBS_HOST/signoz" || true)"
+              [ "$bare" = "https://$OBS_HOST/signoz/" ] || { echo "✖ /signoz sent the browser to '$bare', want /signoz/"; exit 1; }
+              echo "✔ /signoz without the slash goes to /signoz/"
+              limits="$(openssl x509 -in /tmp/obs-ca.crt -noout -ext nameConstraints,extendedKeyUsage)"
+              for want in "Name Constraints: critical" "IP:$OBS_HOST/255.255.255.255" "Excluded:" "TLS Web Server Authentication"; do
+                case "$limits" in *"$want"*) ;; *) echo "✖ the authority isn't limited: no '$want' in: $limits"; exit 1 ;; esac
+              done
+              echo "✔ the authority is limited to $OBS_HOST, and to servers"
               plain="$(curl -s -o /dev/null -w '%{http_code}' "http://$ip/signoz/" || true)"
               [ "$plain" = 404 ] || { echo "✖ plain HTTP /signoz answered '$plain', want 404 (not routed)"; exit 1; }
               echo "✔ plain HTTP isn't routed (404)"

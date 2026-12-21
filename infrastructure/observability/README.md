@@ -96,7 +96,8 @@ is collected, with the stack up for at least an hour.
    `telemetry_reader`'s password in `TELEMETRY_READER_PASSWORD`. It runs the telemetry MCP's own queries: ten, over
    1 hour and over 7 days.
 
-It passes when nothing restarts, ClickHouse peaks under 90% of its limit, every search ends within 10 seconds, and
+It passes when nothing restarts, ClickHouse peaks under 90% of its limit, every search ends within 10 seconds
+and finds something (errors in flux-system may be none), and
 Postgres and Flux stay Ready.
 
 Measured 2026-12-21 on the 12 GiB test cluster, with nearly seven days stored at 2.5 times the log rate it settles at, in MiB:

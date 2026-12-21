@@ -8,7 +8,7 @@ fill copies the store's own last ten minutes back over the week, so the copies c
 its real mix. Pipe it to clickhouse-client as a user that can write. It goes one day at a time on one thread.
 
 search uses the telemetry MCP's own queries (apps/telemetry-mcp), as its account: the password is in the environment
-variable TELEMETRY_READER_PASSWORD. A search fails when it's refused or takes longer than the account's ten seconds.
+variable TELEMETRY_READER_PASSWORD. A search fails when it's refused, finds nothing, or takes longer than the account's ten seconds.
 Standard library only. The order of the whole test is in the component's README.
 """
 import argparse
@@ -104,6 +104,16 @@ SEARCHES = {
 }
 
 
+MAY_BE_EMPTY = {"errors in flux-system"}     # a healthy cluster has none
+
+
+def _empty(found) -> bool:
+    """A search that found nothing read nothing, so it can't pass."""
+    if isinstance(found, dict):
+        return not found["series"]
+    return not (any(found) if isinstance(found, tuple) else found)
+
+
 def search(store, now_ms: int, trace_of, clock=time.monotonic) -> list[Result]:
     """Each search over 1 hour, then over 7 days. trace_of(window) gives a trace ID from the window's start."""
     out = []
@@ -116,12 +126,14 @@ def search(store, now_ms: int, trace_of, clock=time.monotonic) -> list[Result]:
                 continue
             begin, note = clock(), ""
             try:
-                call(store, w, tid)
+                empty = _empty(call(store, w, tid)) and name not in MAY_BE_EMPTY
             except Refused as e:
-                note = str(e)
+                note, empty = str(e), False
             took = clock() - begin
             if not note and took > LIMIT_S:
                 note = f"over {LIMIT_S} s"
+            if not note and empty:
+                note = "found nothing"
             out.append(Result(name, label, took, not note, note))
     return out
 
