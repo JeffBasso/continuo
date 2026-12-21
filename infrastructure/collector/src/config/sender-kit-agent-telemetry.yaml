@@ -1,0 +1,69 @@
+# One sender's pipelines.
+# Generated from kit/telemetry/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+processors:
+  groupbyattrs/plain: {}
+  filter/kit-agent-telemetry-logs:
+    error_mode: propagate
+    logs:
+      log_record:
+      - resource.attributes["service.name"] != "kit-agent-telemetry"
+  transform/kit-agent-telemetry-logs:
+    error_mode: propagate
+    log_statements:
+    - context: resource
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["service.name", "service.version", "kit.machine.role"])
+      - set(attributes["service.name"], "true") where attributes["service.name"] == true
+      - set(attributes["service.name"], "false") where attributes["service.name"] == false
+      - delete_key(attributes, "service.name") where attributes["service.name"] != nil and (not (attributes["service.name"] == "claude-code" or attributes["service.name"] == "codex_exec" or attributes["service.name"] == "kit-agent-telemetry"))
+      - delete_key(attributes, "service.version") where attributes["service.version"] != nil and not (IsString(attributes["service.version"]) and IsMatch(attributes["service.version"], "^(?:[A-Za-z0-9._+-]{1,64})$$"))
+      - delete_key(attributes, "kit.machine.role") where attributes["kit.machine.role"] != nil and not (IsString(attributes["kit.machine.role"]) and IsMatch(attributes["kit.machine.role"], "^(?:[a-z0-9-]{1,32})$$"))
+      - "set(attributes[\"kit.machine.role\"], \"${env:KIT_OTEL_MACHINE_ROLE:-desk}\")"
+    - context: scope
+      statements:
+      - set(name, "")
+      - set(version, "")
+      - keep_keys(attributes, [])
+    - context: log
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - set(body, "")
+      - set(body, attributes["event.name"]) where attributes["event.name"] == "kit.agent.session"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "kit.agent.client", "kit.repo", "kit.issue", "kit.agent.kind"]) where body == "kit.agent.session"
+      - keep_keys(attributes, []) where body == ""
+      - set(attributes["kit.agent.client"], "true") where attributes["kit.agent.client"] == true
+      - set(attributes["kit.agent.client"], "false") where attributes["kit.agent.client"] == false
+      - set(attributes["kit.issue"], Int(attributes["kit.issue"])) where IsString(attributes["kit.issue"]) and IsMatch(attributes["kit.issue"], "^[0-9]{1,15}$$")
+      - set(attributes["kit.issue"], Int(attributes["kit.issue"])) where IsDouble(attributes["kit.issue"])
+      - set(attributes["kit.agent.kind"], "true") where attributes["kit.agent.kind"] == true
+      - set(attributes["kit.agent.kind"], "false") where attributes["kit.agent.kind"] == false
+      - delete_key(attributes, "event.name") where attributes["event.name"] != nil and not (IsString(attributes["event.name"]) and IsMatch(attributes["event.name"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "kit.agent.session_id") where attributes["kit.agent.session_id"] != nil and not (IsString(attributes["kit.agent.session_id"]) and IsMatch(attributes["kit.agent.session_id"], "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$$"))
+      - delete_key(attributes, "kit.agent.client") where attributes["kit.agent.client"] != nil and (not (attributes["kit.agent.client"] == "claude-code" or attributes["kit.agent.client"] == "codex"))
+      - delete_key(attributes, "kit.repo") where attributes["kit.repo"] != nil and not (IsString(attributes["kit.repo"]) and IsMatch(attributes["kit.repo"], "^(?:[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100})$$"))
+      - delete_key(attributes, "kit.issue") where attributes["kit.issue"] != nil and not (IsInt(attributes["kit.issue"]) and attributes["kit.issue"] >= 1 and attributes["kit.issue"] <= 1000000000)
+      - delete_key(attributes, "kit.agent.kind") where attributes["kit.agent.kind"] != nil and (not (attributes["kit.agent.kind"] == "build" or attributes["kit.agent.kind"] == "sweep" or attributes["kit.agent.kind"] == "spec" or attributes["kit.agent.kind"] == "gate" or attributes["kit.agent.kind"] == "pr" or attributes["kit.agent.kind"] == "review" or attributes["kit.agent.kind"] == "check"))
+      - set(time, observed_time) where time_unix_nano == 0
+      - set(severity_text, "") where not IsMatch(severity_text, "^[A-Za-z0-9]{0,16}$$")
+      - set(event_name, "")
+  filter/kit-agent-telemetry-logs-kept:
+    error_mode: propagate
+    logs:
+      log_record:
+      - body == ""
+service:
+  pipelines:
+    logs/kit-agent-telemetry:
+      receivers:
+      - otlp
+      exporters:
+      - otlp_http/desktop
+      processors:
+      - memory_limiter
+      - filter/kit-agent-telemetry-logs
+      - transform/kit-agent-telemetry-logs
+      - filter/kit-agent-telemetry-logs-kept
+      - groupbyattrs/plain

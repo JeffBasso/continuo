@@ -1,0 +1,15 @@
+# What the "Agent sessions" dashboard is for, so a tool can pick it and fill in its variables.
+name: agent-sessions
+title: Agent sessions
+fits:
+  services: [claude-code, codex_exec, kit-agent-telemetry]
+  namespaces: ["*"]
+  error_types: [agent_error, agent_stuck, agent_expensive]
+  signals: [logs]
+use_when: A Claude Code or Codex session looks stuck, failed or expensive, or you want an issue's sessions and what they used.
+not_for: An error in an app or in the cluster itself, which no agent session sent.
+variables:
+  repo: {required: false, default: all}     # owner/name
+  issue: {required: false, default: all}    # an issue or PR number
+  role: {required: false, default: all}     # the machine it ran on
+window: {before: 24h, after: 10m}

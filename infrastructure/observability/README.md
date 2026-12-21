@@ -29,6 +29,17 @@ apps, the text of the listed platform containers with secret-shaped strings repl
 else, and only the listed metric names and labels. A record that doesn't fit is reduced, not stored as it came. The
 scrapes are a fixed list too, never "everything with an annotation".
 
+## The "Agent sessions" dashboard
+What Claude Code and Codex sessions did, from the records the kit's PCs send. Its variables `repo` (`owner/name`),
+`issue` and `role` (the machine) each start as `all`. Type `all` again to clear one; an empty box matches nothing.
+
+- **The issue's sessions:** each session linked to the repo and issue, with cost, tokens, tool calls and errors.
+- **Tool calls that never finished:** allowed to run, with no result yet.
+- **The most expensive sessions:** the 20 highest in the window, with or without an issue.
+
+Costs are estimates at API prices, to compare sessions with each other. They aren't a bill.
+`src/setup/dashboard-agent-sessions.manifest.yaml` says when the dashboard fits, for a tool that picks one.
+
 ## Folders
 | Folder | Flux Kustomization | What |
 |---|---|---|
@@ -36,7 +47,7 @@ scrapes are a fixed list too, never "everything with an annotation".
 | `src/release` | `observability` (never pruned) | SigNoz's chart 1.0.2, the generated collector values, the cluster collector, the network policies |
 | `src/agent` | `observability-agent` | The node agent |
 | `src/route` | `observability-route` | A private certificate authority, Traefik's default certificate for the cluster's LAN address, and `/signoz` |
-| `src/setup` | `observability-setup` | The setup Job: retention, the Editor account an MCP uses and its key, the Flux dashboard, the `Claude views` list. A rerun changes nothing and ends `0 changes, 0 drift` |
+| `src/setup` | `observability-setup` | The setup Job: retention, the Editor account an MCP uses and its key, the Flux and Agent sessions dashboards, the `Claude views` list. A rerun changes nothing and ends `0 changes, 0 drift` |
 
 Variables: `OBS_HOST` (the cluster's LAN address; the certificate and SigNoz's own links use it),
 `CLICKHOUSE_VOLUME_SIZE` (default 10Gi), `CLUSTER_NAME` (default continuo), `OBS_RETENTION_TRACES_DAYS` and

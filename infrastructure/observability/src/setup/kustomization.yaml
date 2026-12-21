@@ -1,6 +1,6 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# The setup Job: retention, the Editor account and key, the Flux dashboard and the "Claude views" list. The script,
+# The setup Job: retention, the Editor account and key, the dashboards and the "Claude views" list. The script,
 # plan and dashboards are a ConfigMap whose name carries their hash, so a change to any changes the Job; the Flux
 # Kustomization applying this has force: true and recreates it. The ConfigMap is never substituted (Flux leaves ${...}
 # in the script and dashboards alone).
@@ -14,6 +14,7 @@ configMapGenerator:
       - signoz_setup.py
       - plan.json
       - dashboard-flux.json
+      - dashboard-agent-sessions.json
     options:
       annotations:
         kustomize.toolkit.fluxcd.io/substitute: disabled

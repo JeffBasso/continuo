@@ -6,6 +6,8 @@
   the node agent and the cluster collector (k8s-infra 0.18.0); a fixed list of scrapes; `kit.flux.ready` for each
   Kustomization and HelmRelease; Cilium policies, deny by default both ways, no egress; `/signoz` over TLS with a
   private authority; the keys Job for a cluster with no private repo.
+- The "Agent sessions" dashboard: Claude Code's and Codex's sessions by repo, issue and machine, the tool calls that
+  never finished, and the most expensive sessions.
 - ClickHouse's four biggest system logs and its query profiler off: they outgrew the telemetry on the volume.
 - ClickHouse at 2 GiB, merging two at a time in small blocks; Keeper's log caches cut to fit its limit; small read
   blocks for `telemetry_reader`.

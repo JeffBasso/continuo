@@ -1,0 +1,71 @@
+{
+  "schemaVersion": "v6",
+  "name": "agent-sessions",
+  "tags": [{"key": "made-by", "value": "continuo"}],
+  "spec": {
+    "display": {
+      "name": "Agent sessions",
+      "description": "Claude Code's and Codex's sessions by repo and issue: cost, tokens, tool calls and errors, the tool calls that never finished, and the most expensive sessions. Costs are estimates at API prices, not a bill."
+    },
+    "variables": [
+      {"kind": "TextVariable", "spec": {"name": "repo", "display": {"name": "repo", "description": "owner/name, or all"}, "value": "all"}},
+      {"kind": "TextVariable", "spec": {"name": "issue", "display": {"name": "issue", "description": "An issue or PR number, or all"}, "value": "all"}},
+      {"kind": "TextVariable", "spec": {"name": "role", "display": {"name": "role", "description": "The machine it ran on, such as desk, or all"}, "value": "all"}}
+    ],
+    "panels": {
+      "sessions": {
+        "kind": "Panel",
+        "spec": {
+          "display": {"name": "The issue's sessions", "description": "Sessions linked to the repo and issue, the last active first (at most 200). Input tokens include cached ones; a refused tool call counts as a call."},
+          "links": [],
+          "plugin": {"kind": "signoz/TablePanel", "spec": {"formatting": {"decimalPrecision": "2"}}},
+          "queries": [{
+            "kind": "scalar",
+            "spec": {"name": "A", "plugin": {"kind": "signoz/ClickHouseSQL", "spec": {
+              "name": "A",
+              "query": "SELECT\n    e.event_role AS role,\n    e.event_client AS client,\n    l.link_kind AS kind,\n    l.link_repo AS repo,\n    l.link_issue AS issue,\n    e.event_session AS session,\n    toDateTime(intDiv(e.first_ns, 1000000000), 'UTC') AS first_event,\n    toDateTime(intDiv(e.last_ns, 1000000000), 'UTC') AS last_event,\n    round(e.cost, 4) AS cost_usd,\n    toUInt64(e.tokens_in) AS input_tokens,\n    toUInt64(e.tokens_out) AS output_tokens,\n    e.calls AS tool_calls,\n    e.failures AS errors\nFROM\n(\n    SELECT\n        resources_string['kit.machine.role'] AS event_role,\n        attributes_string['kit.agent.session_id'] AS event_session,\n        if(any(resources_string['service.name']) = 'codex_exec', 'codex', 'claude-code') AS event_client,\n        min(timestamp) AS first_ns,\n        max(timestamp) AS last_ns,\n        sum(attributes_number['cost_usd'] + attributes_number['usage.estimated_usd']) AS cost,\n        sum(attributes_number['input_tokens'] + attributes_number['cache_read_tokens']\n            + attributes_number['cache_creation_tokens'] + attributes_number['input_token_count']) AS tokens_in,\n        sum(attributes_number['output_tokens'] + attributes_number['output_token_count']) AS tokens_out,\n        uniqExactIf(concat(attributes_string['tool_use_id'], attributes_string['call_id']),\n            body IN ('tool_decision', 'tool_result', 'codex.tool_decision', 'codex.tool_result')) AS calls,\n        countIf(body IN ('api_error', 'api_retries_exhausted', 'internal_error')\n            OR attributes_string['success'] = 'false') AS failures\n    FROM signoz_logs.distributed_logs_v2\n    WHERE ts_bucket_start >= {{.start_timestamp}} - 1800 AND ts_bucket_start <= {{.end_timestamp}}\n      AND timestamp >= {{.start_timestamp_nano}} AND timestamp <= {{.end_timestamp_nano}}\n      AND resources_string['service.name'] IN ('claude-code', 'codex_exec')\n      AND attributes_string['kit.agent.session_id'] != ''\n      AND ({{.role}} = 'all' OR resources_string['kit.machine.role'] = {{.role}})\n    GROUP BY event_role, event_session\n) AS e\nINNER JOIN\n(\n    SELECT\n        resources_string['kit.machine.role'] AS link_role,\n        attributes_string['kit.agent.session_id'] AS link_session,\n        argMax(attributes_string['kit.agent.kind'], timestamp) AS link_kind,\n        argMax(attributes_string['kit.repo'], timestamp) AS link_repo,\n        argMax(toString(toUInt64(attributes_number['kit.issue'])), timestamp) AS link_issue\n    FROM signoz_logs.distributed_logs_v2\n    WHERE ts_bucket_start >= {{.start_timestamp}} - 606600\n      AND timestamp >= {{.start_timestamp_nano}} - 604800000000000\n      AND resources_string['service.name'] = 'kit-agent-telemetry'\n      AND body = 'kit.agent.session'\n      AND ({{.role}} = 'all' OR resources_string['kit.machine.role'] = {{.role}})\n      AND ({{.repo}} = 'all' OR attributes_string['kit.repo'] = {{.repo}})\n      AND (toString({{.issue}}) = 'all' OR toString(toUInt64(attributes_number['kit.issue'])) = toString({{.issue}}))\n    GROUP BY link_role, link_session\n) AS l ON l.link_role = e.event_role AND l.link_session = e.event_session\nORDER BY last_event DESC, session, role\nLIMIT 200"
+            }}}
+          }]
+        }
+      },
+      "unfinished": {
+        "kind": "Panel",
+        "spec": {
+          "display": {"name": "Tool calls that never finished", "description": "Calls that were allowed to run and have no result yet, the oldest first (at most 200)."},
+          "links": [],
+          "plugin": {"kind": "signoz/TablePanel", "spec": {"formatting": {"decimalPrecision": "2"}}},
+          "queries": [{
+            "kind": "scalar",
+            "spec": {"name": "A", "plugin": {"kind": "signoz/ClickHouseSQL", "spec": {
+              "name": "A",
+              "query": "SELECT\n    c.event_role AS role,\n    c.event_session AS session,\n    l.link_issue AS issue,\n    c.tool_name AS tool,\n    toDateTime(intDiv(c.decided_ns, 1000000000), 'UTC') AS started\nFROM\n(\n    SELECT\n        resources_string['kit.machine.role'] AS event_role,\n        attributes_string['kit.agent.session_id'] AS event_session,\n        concat(attributes_string['tool_use_id'], attributes_string['call_id']) AS call,\n        any(attributes_string['tool_name']) AS tool_name,\n        minIf(timestamp, body IN ('tool_decision', 'codex.tool_decision')) AS decided_ns\n    FROM signoz_logs.distributed_logs_v2\n    WHERE ts_bucket_start >= {{.start_timestamp}} - 1800\n      AND timestamp >= {{.start_timestamp_nano}}\n      AND resources_string['service.name'] IN ('claude-code', 'codex_exec')\n      AND body IN ('tool_decision', 'tool_result', 'codex.tool_decision', 'codex.tool_result')\n      AND ({{.role}} = 'all' OR resources_string['kit.machine.role'] = {{.role}})\n    GROUP BY event_role, event_session, call\n    HAVING call != ''\n       AND countIf(body IN ('tool_decision', 'codex.tool_decision') AND timestamp <= {{.end_timestamp_nano}}\n           AND (attributes_string['decision'] = 'accept' OR startsWith(attributes_string['decision'], 'approved'))) > 0\n       AND countIf(body IN ('tool_result', 'codex.tool_result')) = 0\n) AS c\nLEFT JOIN\n(\n    SELECT\n        resources_string['kit.machine.role'] AS link_role,\n        attributes_string['kit.agent.session_id'] AS link_session,\n        argMax(attributes_string['kit.agent.kind'], timestamp) AS link_kind,\n        argMax(attributes_string['kit.repo'], timestamp) AS link_repo,\n        argMax(toString(toUInt64(attributes_number['kit.issue'])), timestamp) AS link_issue\n    FROM signoz_logs.distributed_logs_v2\n    WHERE ts_bucket_start >= {{.start_timestamp}} - 606600\n      AND timestamp >= {{.start_timestamp_nano}} - 604800000000000\n      AND resources_string['service.name'] = 'kit-agent-telemetry'\n      AND body = 'kit.agent.session'\n      AND ({{.role}} = 'all' OR resources_string['kit.machine.role'] = {{.role}})\n      AND ({{.repo}} = 'all' OR attributes_string['kit.repo'] = {{.repo}})\n      AND (toString({{.issue}}) = 'all' OR toString(toUInt64(attributes_number['kit.issue'])) = toString({{.issue}}))\n    GROUP BY link_role, link_session\n) AS l ON l.link_role = c.event_role AND l.link_session = c.event_session\nWHERE l.link_session != '' OR ({{.repo}} = 'all' AND toString({{.issue}}) = 'all')\nORDER BY started, session, tool\nLIMIT 200"
+            }}}
+          }]
+        }
+      },
+      "expensive": {
+        "kind": "Panel",
+        "spec": {
+          "display": {"name": "The most expensive sessions", "description": "The 20 sessions with the highest cost in the window, with or without an issue. Only the role variable applies here."},
+          "links": [],
+          "plugin": {"kind": "signoz/TablePanel", "spec": {"formatting": {"decimalPrecision": "2"}}},
+          "queries": [{
+            "kind": "scalar",
+            "spec": {"name": "A", "plugin": {"kind": "signoz/ClickHouseSQL", "spec": {
+              "name": "A",
+              "query": "SELECT\n    e.event_role AS role,\n    e.event_client AS client,\n    l.link_kind AS kind,\n    l.link_repo AS repo,\n    l.link_issue AS issue,\n    e.event_session AS session,\n    toDateTime(intDiv(e.first_ns, 1000000000), 'UTC') AS first_event,\n    toDateTime(intDiv(e.last_ns, 1000000000), 'UTC') AS last_event,\n    round(e.cost, 4) AS cost_usd,\n    toUInt64(e.tokens_in) AS input_tokens,\n    toUInt64(e.tokens_out) AS output_tokens,\n    e.calls AS tool_calls,\n    e.failures AS errors\nFROM\n(\n    SELECT\n        resources_string['kit.machine.role'] AS event_role,\n        attributes_string['kit.agent.session_id'] AS event_session,\n        if(any(resources_string['service.name']) = 'codex_exec', 'codex', 'claude-code') AS event_client,\n        min(timestamp) AS first_ns,\n        max(timestamp) AS last_ns,\n        sum(attributes_number['cost_usd'] + attributes_number['usage.estimated_usd']) AS cost,\n        sum(attributes_number['input_tokens'] + attributes_number['cache_read_tokens']\n            + attributes_number['cache_creation_tokens'] + attributes_number['input_token_count']) AS tokens_in,\n        sum(attributes_number['output_tokens'] + attributes_number['output_token_count']) AS tokens_out,\n        uniqExactIf(concat(attributes_string['tool_use_id'], attributes_string['call_id']),\n            body IN ('tool_decision', 'tool_result', 'codex.tool_decision', 'codex.tool_result')) AS calls,\n        countIf(body IN ('api_error', 'api_retries_exhausted', 'internal_error')\n            OR attributes_string['success'] = 'false') AS failures\n    FROM signoz_logs.distributed_logs_v2\n    WHERE ts_bucket_start >= {{.start_timestamp}} - 1800 AND ts_bucket_start <= {{.end_timestamp}}\n      AND timestamp >= {{.start_timestamp_nano}} AND timestamp <= {{.end_timestamp_nano}}\n      AND resources_string['service.name'] IN ('claude-code', 'codex_exec')\n      AND attributes_string['kit.agent.session_id'] != ''\n      AND ({{.role}} = 'all' OR resources_string['kit.machine.role'] = {{.role}})\n    GROUP BY event_role, event_session\n    HAVING cost > 0\n    ORDER BY cost DESC\n    LIMIT 20\n) AS e\nLEFT JOIN\n(\n    SELECT\n        resources_string['kit.machine.role'] AS link_role,\n        attributes_string['kit.agent.session_id'] AS link_session,\n        argMax(attributes_string['kit.agent.kind'], timestamp) AS link_kind,\n        argMax(attributes_string['kit.repo'], timestamp) AS link_repo,\n        argMax(toString(toUInt64(attributes_number['kit.issue'])), timestamp) AS link_issue\n    FROM signoz_logs.distributed_logs_v2\n    WHERE ts_bucket_start >= {{.start_timestamp}} - 606600\n      AND timestamp >= {{.start_timestamp_nano}} - 604800000000000\n      AND resources_string['service.name'] = 'kit-agent-telemetry'\n      AND body = 'kit.agent.session'\n      AND ({{.role}} = 'all' OR resources_string['kit.machine.role'] = {{.role}})\n    GROUP BY link_role, link_session\n) AS l ON l.link_role = e.event_role AND l.link_session = e.event_session\nORDER BY e.cost DESC, session, role"
+            }}}
+          }]
+        }
+      }
+    },
+    "layouts": [{"kind": "Grid", "spec": {"items": [
+      {"x": 0, "y": 0, "width": 12, "height": 8, "content": {"$ref": "#/spec/panels/sessions"}},
+      {"x": 0, "y": 8, "width": 12, "height": 6, "content": {"$ref": "#/spec/panels/unfinished"}},
+      {"x": 0, "y": 14, "width": 12, "height": 8, "content": {"$ref": "#/spec/panels/expensive"}}
+    ]}}],
+    "duration": "24h",
+    "refreshInterval": "1m",
+    "links": []
+  }
+}

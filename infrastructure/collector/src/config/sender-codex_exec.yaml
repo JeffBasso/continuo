@@ -1,0 +1,190 @@
+# One sender's pipelines.
+# Generated from kit/telemetry/allowlist.yaml by `uv run kit docs`; don't edit it by hand.
+processors:
+  groupbyattrs/plain: {}
+  filter/codex_exec-logs:
+    error_mode: propagate
+    logs:
+      log_record:
+      - resource.attributes["service.name"] != "codex_exec"
+  transform/codex_exec-logs:
+    error_mode: propagate
+    log_statements:
+    - context: resource
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["service.name", "service.version", "kit.machine.role"])
+      - set(attributes["service.name"], "true") where attributes["service.name"] == true
+      - set(attributes["service.name"], "false") where attributes["service.name"] == false
+      - delete_key(attributes, "service.name") where attributes["service.name"] != nil and (not (attributes["service.name"] == "claude-code" or attributes["service.name"] == "codex_exec" or attributes["service.name"] == "kit-agent-telemetry"))
+      - delete_key(attributes, "service.version") where attributes["service.version"] != nil and not (IsString(attributes["service.version"]) and IsMatch(attributes["service.version"], "^(?:[A-Za-z0-9._+-]{1,64})$$"))
+      - delete_key(attributes, "kit.machine.role") where attributes["kit.machine.role"] != nil and not (IsString(attributes["kit.machine.role"]) and IsMatch(attributes["kit.machine.role"], "^(?:[a-z0-9-]{1,32})$$"))
+      - "set(attributes[\"kit.machine.role\"], \"${env:KIT_OTEL_MACHINE_ROLE:-desk}\")"
+    - context: scope
+      statements:
+      - set(name, "")
+      - set(version, "")
+      - keep_keys(attributes, [])
+    - context: log
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - set(body, "")
+      - set(body, attributes["event.name"]) where attributes["event.name"] == "codex.conversation_starts" or attributes["event.name"] == "codex.user_prompt" or attributes["event.name"] == "codex.api_request" or attributes["event.name"] == "codex.websocket_connect" or attributes["event.name"] == "codex.websocket_request" or attributes["event.name"] == "codex.sse_event" or attributes["event.name"] == "codex.tool_decision" or attributes["event.name"] == "codex.tool_result" or attributes["event.name"] == "codex.turn_cost" or attributes["event.name"] == "codex.turn_ttft"
+      - set(attributes["success"], "false") where attributes["error.message"] != nil
+      - set(body, "") where body == "codex.sse_event" and (not (attributes["input_token_count"] != nil or attributes["success"] == "false" or attributes["success"] == false))
+      - delete_key(attributes, "kit.agent.session_id")
+      - set(attributes["kit.agent.session_id"], attributes["conversation.id"]) where attributes["conversation.id"] != nil
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "provider_name", "approval_policy"]) where body == "codex.conversation_starts"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "prompt_length"]) where body == "codex.user_prompt"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "http.response.status_code", "attempt", "success", "duration_ms"]) where body == "codex.api_request"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "http.response.status_code", "attempt", "success", "duration_ms"]) where body == "codex.websocket_connect"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "http.response.status_code", "attempt", "success", "duration_ms"]) where body == "codex.websocket_request"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "event.kind", "success", "duration_ms", "input_token_count", "output_token_count", "cached_token_count", "cache_write_token_count", "reasoning_token_count", "tool_token_count"]) where body == "codex.sse_event"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "tool_name", "call_id", "decision", "source"]) where body == "codex.tool_decision"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "tool_name", "call_id", "success", "duration_ms", "output_truncated"]) where body == "codex.tool_result"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "usage.estimated_usd", "turn.interrupted"]) where body == "codex.turn_cost"
+      - keep_keys(attributes, ["event.name", "kit.agent.session_id", "conversation.id", "model", "reasoning_effort", "speed", "duration_ms"]) where body == "codex.turn_ttft"
+      - keep_keys(attributes, []) where body == ""
+      - set(attributes["prompt_length"], Int(attributes["prompt_length"])) where IsString(attributes["prompt_length"]) and IsMatch(attributes["prompt_length"], "^[0-9]{1,15}$$")
+      - set(attributes["prompt_length"], Int(attributes["prompt_length"])) where IsDouble(attributes["prompt_length"])
+      - set(attributes["http.response.status_code"], Int(attributes["http.response.status_code"])) where IsString(attributes["http.response.status_code"]) and IsMatch(attributes["http.response.status_code"], "^[0-9]{1,15}$$")
+      - set(attributes["http.response.status_code"], Int(attributes["http.response.status_code"])) where IsDouble(attributes["http.response.status_code"])
+      - set(attributes["attempt"], Int(attributes["attempt"])) where IsString(attributes["attempt"]) and IsMatch(attributes["attempt"], "^[0-9]{1,15}$$")
+      - set(attributes["attempt"], Int(attributes["attempt"])) where IsDouble(attributes["attempt"])
+      - set(attributes["success"], "true") where attributes["success"] == true
+      - set(attributes["success"], "false") where attributes["success"] == false
+      - set(attributes["duration_ms"], Int(attributes["duration_ms"])) where IsString(attributes["duration_ms"]) and IsMatch(attributes["duration_ms"], "^[0-9]{1,15}$$")
+      - set(attributes["duration_ms"], Int(attributes["duration_ms"])) where IsDouble(attributes["duration_ms"])
+      - set(attributes["input_token_count"], Int(attributes["input_token_count"])) where IsString(attributes["input_token_count"]) and IsMatch(attributes["input_token_count"], "^[0-9]{1,15}$$")
+      - set(attributes["input_token_count"], Int(attributes["input_token_count"])) where IsDouble(attributes["input_token_count"])
+      - set(attributes["output_token_count"], Int(attributes["output_token_count"])) where IsString(attributes["output_token_count"]) and IsMatch(attributes["output_token_count"], "^[0-9]{1,15}$$")
+      - set(attributes["output_token_count"], Int(attributes["output_token_count"])) where IsDouble(attributes["output_token_count"])
+      - set(attributes["cached_token_count"], Int(attributes["cached_token_count"])) where IsString(attributes["cached_token_count"]) and IsMatch(attributes["cached_token_count"], "^[0-9]{1,15}$$")
+      - set(attributes["cached_token_count"], Int(attributes["cached_token_count"])) where IsDouble(attributes["cached_token_count"])
+      - set(attributes["cache_write_token_count"], Int(attributes["cache_write_token_count"])) where IsString(attributes["cache_write_token_count"]) and IsMatch(attributes["cache_write_token_count"], "^[0-9]{1,15}$$")
+      - set(attributes["cache_write_token_count"], Int(attributes["cache_write_token_count"])) where IsDouble(attributes["cache_write_token_count"])
+      - set(attributes["reasoning_token_count"], Int(attributes["reasoning_token_count"])) where IsString(attributes["reasoning_token_count"]) and IsMatch(attributes["reasoning_token_count"], "^[0-9]{1,15}$$")
+      - set(attributes["reasoning_token_count"], Int(attributes["reasoning_token_count"])) where IsDouble(attributes["reasoning_token_count"])
+      - set(attributes["tool_token_count"], Int(attributes["tool_token_count"])) where IsString(attributes["tool_token_count"]) and IsMatch(attributes["tool_token_count"], "^[0-9]{1,15}$$")
+      - set(attributes["tool_token_count"], Int(attributes["tool_token_count"])) where IsDouble(attributes["tool_token_count"])
+      - set(attributes["output_truncated"], "true") where attributes["output_truncated"] == true
+      - set(attributes["output_truncated"], "false") where attributes["output_truncated"] == false
+      - set(attributes["usage.estimated_usd"], Double(attributes["usage.estimated_usd"])) where IsString(attributes["usage.estimated_usd"]) and IsMatch(attributes["usage.estimated_usd"], "^[0-9]{1,15}([.][0-9]{1,20})?$$")
+      - set(attributes["turn.interrupted"], "true") where attributes["turn.interrupted"] == true
+      - set(attributes["turn.interrupted"], "false") where attributes["turn.interrupted"] == false
+      - delete_key(attributes, "event.name") where attributes["event.name"] != nil and not (IsString(attributes["event.name"]) and IsMatch(attributes["event.name"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "kit.agent.session_id") where attributes["kit.agent.session_id"] != nil and not (IsString(attributes["kit.agent.session_id"]) and IsMatch(attributes["kit.agent.session_id"], "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$$"))
+      - delete_key(attributes, "conversation.id") where attributes["conversation.id"] != nil and not (IsString(attributes["conversation.id"]) and IsMatch(attributes["conversation.id"], "^(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$$"))
+      - delete_key(attributes, "model") where attributes["model"] != nil and not (IsString(attributes["model"]) and IsMatch(attributes["model"], "^(?:[A-Za-z0-9_.:-]{1,128}(\\[[0-9a-z]{1,8}\\])?)$$"))
+      - delete_key(attributes, "reasoning_effort") where attributes["reasoning_effort"] != nil and not (IsString(attributes["reasoning_effort"]) and IsMatch(attributes["reasoning_effort"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "speed") where attributes["speed"] != nil and not (IsString(attributes["speed"]) and IsMatch(attributes["speed"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "provider_name") where attributes["provider_name"] != nil and not (IsString(attributes["provider_name"]) and IsMatch(attributes["provider_name"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "approval_policy") where attributes["approval_policy"] != nil and not (IsString(attributes["approval_policy"]) and IsMatch(attributes["approval_policy"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "prompt_length") where attributes["prompt_length"] != nil and not (IsInt(attributes["prompt_length"]) and attributes["prompt_length"] >= 0 and attributes["prompt_length"] <= 1000000000000)
+      - delete_key(attributes, "http.response.status_code") where attributes["http.response.status_code"] != nil and not (IsInt(attributes["http.response.status_code"]) and attributes["http.response.status_code"] >= 0 and attributes["http.response.status_code"] <= 999)
+      - delete_key(attributes, "attempt") where attributes["attempt"] != nil and not (IsInt(attributes["attempt"]) and attributes["attempt"] >= 0 and attributes["attempt"] <= 1000000000000)
+      - delete_key(attributes, "success") where attributes["success"] != nil and (not (attributes["success"] == "true" or attributes["success"] == "false"))
+      - delete_key(attributes, "duration_ms") where attributes["duration_ms"] != nil and not (IsInt(attributes["duration_ms"]) and attributes["duration_ms"] >= 0 and attributes["duration_ms"] <= 1000000000000)
+      - delete_key(attributes, "event.kind") where attributes["event.kind"] != nil and not (IsString(attributes["event.kind"]) and IsMatch(attributes["event.kind"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "input_token_count") where attributes["input_token_count"] != nil and not (IsInt(attributes["input_token_count"]) and attributes["input_token_count"] >= 0 and attributes["input_token_count"] <= 1000000000000)
+      - delete_key(attributes, "output_token_count") where attributes["output_token_count"] != nil and not (IsInt(attributes["output_token_count"]) and attributes["output_token_count"] >= 0 and attributes["output_token_count"] <= 1000000000000)
+      - delete_key(attributes, "cached_token_count") where attributes["cached_token_count"] != nil and not (IsInt(attributes["cached_token_count"]) and attributes["cached_token_count"] >= 0 and attributes["cached_token_count"] <= 1000000000000)
+      - delete_key(attributes, "cache_write_token_count") where attributes["cache_write_token_count"] != nil and not (IsInt(attributes["cache_write_token_count"]) and attributes["cache_write_token_count"] >= 0 and attributes["cache_write_token_count"] <= 1000000000000)
+      - delete_key(attributes, "reasoning_token_count") where attributes["reasoning_token_count"] != nil and not (IsInt(attributes["reasoning_token_count"]) and attributes["reasoning_token_count"] >= 0 and attributes["reasoning_token_count"] <= 1000000000000)
+      - delete_key(attributes, "tool_token_count") where attributes["tool_token_count"] != nil and not (IsInt(attributes["tool_token_count"]) and attributes["tool_token_count"] >= 0 and attributes["tool_token_count"] <= 1000000000000)
+      - delete_key(attributes, "tool_name") where attributes["tool_name"] != nil and not (IsString(attributes["tool_name"]) and IsMatch(attributes["tool_name"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "call_id") where attributes["call_id"] != nil and not (IsString(attributes["call_id"]) and IsMatch(attributes["call_id"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "decision") where attributes["decision"] != nil and not (IsString(attributes["decision"]) and IsMatch(attributes["decision"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "source") where attributes["source"] != nil and not (IsString(attributes["source"]) and IsMatch(attributes["source"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "output_truncated") where attributes["output_truncated"] != nil and (not (attributes["output_truncated"] == "true" or attributes["output_truncated"] == "false"))
+      - delete_key(attributes, "usage.estimated_usd") where attributes["usage.estimated_usd"] != nil and (not ((IsInt(attributes["usage.estimated_usd"]) or IsDouble(attributes["usage.estimated_usd"])) and attributes["usage.estimated_usd"] >= 0 and attributes["usage.estimated_usd"] <= 1000000))
+      - delete_key(attributes, "turn.interrupted") where attributes["turn.interrupted"] != nil and (not (attributes["turn.interrupted"] == "true" or attributes["turn.interrupted"] == "false"))
+      - set(time, observed_time) where time_unix_nano == 0
+      - set(severity_text, "") where not IsMatch(severity_text, "^[A-Za-z0-9]{0,16}$$")
+      - set(event_name, "")
+  filter/codex_exec-logs-kept:
+    error_mode: propagate
+    logs:
+      log_record:
+      - body == ""
+  filter/codex_exec-metrics:
+    error_mode: propagate
+    metrics:
+      metric:
+      - resource.attributes["service.name"] != "codex_exec" or not (name == "codex.turn.token_usage" or name == "codex.turn.cost_microusd" or name == "codex.turn.e2e_duration_ms" or name == "codex.turn.ttft.duration_ms" or name == "codex.tool.call" or name == "codex.tool.call.duration_ms" or name == "codex.api_request" or name == "codex.api_request.duration_ms")
+  transform/codex_exec-metrics:
+    error_mode: propagate
+    metric_statements:
+    - context: resource
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["service.name", "service.version", "kit.machine.role"])
+      - set(attributes["service.name"], "true") where attributes["service.name"] == true
+      - set(attributes["service.name"], "false") where attributes["service.name"] == false
+      - delete_key(attributes, "service.name") where attributes["service.name"] != nil and (not (attributes["service.name"] == "claude-code" or attributes["service.name"] == "codex_exec" or attributes["service.name"] == "kit-agent-telemetry"))
+      - delete_key(attributes, "service.version") where attributes["service.version"] != nil and not (IsString(attributes["service.version"]) and IsMatch(attributes["service.version"], "^(?:[A-Za-z0-9._+-]{1,64})$$"))
+      - delete_key(attributes, "kit.machine.role") where attributes["kit.machine.role"] != nil and not (IsString(attributes["kit.machine.role"]) and IsMatch(attributes["kit.machine.role"], "^(?:[a-z0-9-]{1,32})$$"))
+      - "set(attributes[\"kit.machine.role\"], \"${env:KIT_OTEL_MACHINE_ROLE:-desk}\")"
+    - context: scope
+      statements:
+      - set(name, "")
+      - set(version, "")
+      - keep_keys(attributes, [])
+    - context: metric
+      statements:
+      - set(description, "")
+      - set(unit, "")
+      - clear(metadata)
+    - context: datapoint
+      statements:
+      - merge_maps(cache, attributes, "upsert")
+      - set(attributes, cache)
+      - keep_keys(attributes, ["model", "token_type"]) where metric.name == "codex.turn.token_usage"
+      - keep_keys(attributes, ["model", "turn.interrupted", "speed", "reasoning_effort"]) where metric.name == "codex.turn.cost_microusd"
+      - keep_keys(attributes, ["model"]) where metric.name == "codex.turn.e2e_duration_ms"
+      - keep_keys(attributes, ["model"]) where metric.name == "codex.turn.ttft.duration_ms"
+      - keep_keys(attributes, ["model", "tool", "success"]) where metric.name == "codex.tool.call"
+      - keep_keys(attributes, ["model", "tool", "success"]) where metric.name == "codex.tool.call.duration_ms"
+      - keep_keys(attributes, ["model", "status", "success"]) where metric.name == "codex.api_request"
+      - keep_keys(attributes, ["model", "status", "success"]) where metric.name == "codex.api_request.duration_ms"
+      - set(attributes["success"], "true") where attributes["success"] == true
+      - set(attributes["success"], "false") where attributes["success"] == false
+      - set(attributes["turn.interrupted"], "true") where attributes["turn.interrupted"] == true
+      - set(attributes["turn.interrupted"], "false") where attributes["turn.interrupted"] == false
+      - delete_key(attributes, "model") where attributes["model"] != nil and not (IsString(attributes["model"]) and IsMatch(attributes["model"], "^(?:[A-Za-z0-9_.:-]{1,128}(\\[[0-9a-z]{1,8}\\])?)$$"))
+      - delete_key(attributes, "reasoning_effort") where attributes["reasoning_effort"] != nil and not (IsString(attributes["reasoning_effort"]) and IsMatch(attributes["reasoning_effort"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "speed") where attributes["speed"] != nil and not (IsString(attributes["speed"]) and IsMatch(attributes["speed"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "success") where attributes["success"] != nil and (not (attributes["success"] == "true" or attributes["success"] == "false"))
+      - delete_key(attributes, "turn.interrupted") where attributes["turn.interrupted"] != nil and (not (attributes["turn.interrupted"] == "true" or attributes["turn.interrupted"] == "false"))
+      - delete_key(attributes, "token_type") where attributes["token_type"] != nil and not (IsString(attributes["token_type"]) and IsMatch(attributes["token_type"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "tool") where attributes["tool"] != nil and not (IsString(attributes["tool"]) and IsMatch(attributes["tool"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+      - delete_key(attributes, "status") where attributes["status"] != nil and not (IsString(attributes["status"]) and IsMatch(attributes["status"], "^(?:[A-Za-z0-9_.:-]{1,128})$$"))
+    - context: exemplar
+      statements:
+      - keep_keys(filtered_attributes, [])
+service:
+  pipelines:
+    logs/codex_exec:
+      receivers:
+      - otlp
+      exporters:
+      - otlp_http/desktop
+      processors:
+      - memory_limiter
+      - filter/codex_exec-logs
+      - transform/codex_exec-logs
+      - filter/codex_exec-logs-kept
+      - groupbyattrs/plain
+    metrics/codex_exec:
+      receivers:
+      - otlp
+      exporters:
+      - otlp_http/desktop
+      processors:
+      - memory_limiter
+      - filter/codex_exec-metrics
+      - transform/codex_exec-metrics
+      - groupbyattrs/plain

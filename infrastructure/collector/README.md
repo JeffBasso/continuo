@@ -29,6 +29,12 @@ The first step of reading keeps only names on `kit/collector/allowlist.yaml`'s l
 an API path. A value, an output, an error text, a VM's name or a path never reaches the queue, the collector's log or
 the cluster. A line in a form it doesn't know is dropped. The desktop stream is cut to each sender's own list.
 
+The coding agents, Claude Code (`claude-code`) and Codex (`codex_exec`), and the record that ties a session to its issue
+(`kit-agent-telemetry`) have their list in `kit/telemetry/allowlist.yaml`, which the cluster's filter is made from too.
+Kept: event names, counts, durations, costs, tool and model names, and session ids. Dropped: prompts, replies, commands, paths,
+arguments, output, error text, accounts and the PC's name. Each of their records carries `kit.machine.role`, which the
+collector sets from `KIT_OTEL_MACHINE_ROLE`, over anything a client sent.
+
 One thing to know: to recognize a file after it's renamed, the collector's positions file keeps the first bytes of
 each file it reads. For a transcript that is part of the header (500 bytes: the PC's and the account's name). For the
 Proxmox access log it is the first 72 bytes of the first line, and for the task index the first 64. Those are an address,
@@ -55,6 +61,7 @@ again after the next install or update. That file is held to 200 MB.
 | `KIT_OTEL_HOST_ENDPOINT`, `KIT_OTEL_DESKTOP_ENDPOINT` | where each stream goes, `https://<address>/otlp` |
 | `KIT_OTEL_GRPC_PORT`, `KIT_OTEL_HTTP_PORT` | the intake's ports on 127.0.0.1 |
 | `KIT_OTEL_METRICS_PORT` | the collector's own numbers, on 127.0.0.1 |
+| `KIT_OTEL_MACHINE_ROLE` | which machine the coding agents ran on (`desk` when it isn't set); never its name |
 
 The program needs `--feature-gates=stanza.synchronousLogEmitter`: a position is then saved only once its record is in
 the queue.
