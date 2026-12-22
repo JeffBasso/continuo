@@ -1,0 +1,74 @@
+# kit-connector-reader: the account the build kit reads the cluster with. It reads nodes, pods, namespaces and Flux's
+# objects, and gets the two permission ConfigMaps by name. No Secrets, no other ConfigMaps, no logs, no exec, no writes.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kit-connector-reader
+  namespace: kit-connector
+automountServiceAccountToken: false
+---
+# The account's long-lived token. The kit's setup reads it once, with the admin sign-in, and keeps it on the PC.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kit-connector-reader-token
+  namespace: kit-connector
+  annotations:
+    kubernetes.io/service-account.name: kit-connector-reader
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kit-connector-reader
+rules:
+  - apiGroups: [""]
+    resources: [nodes, pods, namespaces]
+    verbs: [get, list, watch]
+  - apiGroups: [source.toolkit.fluxcd.io]
+    resources: [gitrepositories]
+    verbs: [get, list, watch]
+  - apiGroups: [kustomize.toolkit.fluxcd.io]
+    resources: [kustomizations]
+    verbs: [get, list, watch]
+  - apiGroups: [helm.toolkit.fluxcd.io]
+    resources: [helmreleases]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kit-connector-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kit-connector-reader
+subjects:
+  - kind: ServiceAccount
+    name: kit-connector-reader
+    namespace: kit-connector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kit-connector-permissions
+  namespace: kit-connector
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [connector-permissions, connector-permissions-default]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kit-connector-permissions
+  namespace: kit-connector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kit-connector-permissions
+subjects:
+  - kind: ServiceAccount
+    name: kit-connector-reader
+    namespace: kit-connector

@@ -1,0 +1,64 @@
+# The connector's account reads and changes nothing. Applies the component, then asks the API server
+# what kit-connector-reader may do. Needs a cluster with Flux's CRDs (continuo's throwaway cluster has them).
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: read-only
+spec:
+  description: kit-connector-reader can list nodes, pods and Flux's objects and get the two permission ConfigMaps, and nothing more.
+  timeouts:
+    exec: 1m
+  steps:
+    - name: apply the component
+      try:
+        - script:
+            content: kubectl apply -k ../../../src
+        - assert:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: connector-permissions-default
+                namespace: kit-connector
+      cleanup:
+        - script:
+            content: kubectl delete -k ../../../src --ignore-not-found --wait=false
+    - name: what it can do
+      try:
+        - script:
+            env:
+              - name: AS
+                value: system:serviceaccount:kit-connector:kit-connector-reader
+            content: |
+              set -e
+              kubectl auth can-i list nodes --as="$AS"
+              kubectl auth can-i list pods -A --as="$AS"
+              kubectl auth can-i list namespaces --as="$AS"
+              kubectl auth can-i list kustomizations.kustomize.toolkit.fluxcd.io -A --as="$AS"
+              kubectl auth can-i list gitrepositories.source.toolkit.fluxcd.io -A --as="$AS"
+              kubectl auth can-i list helmreleases.helm.toolkit.fluxcd.io -A --as="$AS"
+              kubectl auth can-i get configmap/connector-permissions -n kit-connector --as="$AS"
+              kubectl auth can-i get configmap/connector-permissions-default -n kit-connector --as="$AS"
+    - name: what it can't do
+      try:
+        - script:
+            env:
+              - name: AS
+                value: system:serviceaccount:kit-connector:kit-connector-reader
+            content: |
+              # can-i exits 1 for "no": every line must say no. A subresource needs --subresource: pods/log would ask
+              # about a pod named log.
+              fail=0
+              no() { if kubectl auth can-i "$@" --as="$AS"; then echo "allowed but must not be: $*"; fail=1; fi; }
+              no get secrets -A
+              no get secrets -n kit-connector
+              no get pods --subresource=log -A
+              no create pods --subresource=exec -A
+              no list configmaps -A
+              no list configmaps -n kit-connector
+              no get configmap/other -n kit-connector
+              no delete pods -A
+              no patch kustomizations.kustomize.toolkit.fluxcd.io -A
+              no update configmap/connector-permissions -n kit-connector
+              no create serviceaccounts --subresource=token -n kit-connector
+              exit $fail

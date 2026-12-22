@@ -65,7 +65,6 @@ Variables: `OBS_HOST` (the cluster's LAN address; the certificate and SigNoz's o
 | pprof and the version banner off | Not needed, and the banner looks for new versions |
 | ClickHouse capped at 2 GiB, its caches cut, system logs kept 3 days, 1 GiB of disk kept free | It fits the budget, and a full disk stops inserts before it stops ClickHouse |
 | ClickHouse's `zookeeper_log`, `aggregated_zookeeper_log`, `trace_log` and `processors_profile_log` off, and its query profiler | The collector's many small inserts make them outgrow the telemetry on a 10 GiB volume |
-
 | ClickHouse merges two at a time, in small blocks | One merge of log lines takes up to 300 MiB; with 16 at once live inserts were refused |
 | `telemetry_reader` reads 1,024 rows at a time, on at most 4 threads | A week of log lines then fits its 256 MiB |
 | Keeper keeps at most 32 MiB of its logs in memory | The defaults allow 1.5 GiB; at its limit it refuses writes and telemetry stops |
@@ -116,6 +115,23 @@ All 20 searches passed, during the forced merge and after it. The slowest, every
 merge and 7.0 s after. One forced merge of spans met ClickHouse's own ceiling (1536 MiB) and was retried by itself. The
 node peaked at 7.3 of 12 GiB. On disk, telemetry takes about 75 MiB a day and ClickHouse's own logs about 0.5 GiB, kept
 3 days.
+
+### A production cluster's first hours
+For comparison, a 24 GiB cluster with real telemetry only, over its first 11 hours (2026-12-21), sampled every 30 seconds
+by the stack itself, in MiB:
+
+| Part | Mean | Peak | Limit |
+|---|---|---|---|
+| ClickHouse | 1056 | 1259 | 2048 |
+| Keeper | 81 | 89 | 192 |
+| Operator and its metrics | 29 | 32 | 128 |
+| SigNoz | 43 | 54 | 384 |
+| SigNoz's collector | 143 | 171 | 320 |
+| Node agent | 56 | 60 | 160 |
+| Cluster collector | 51 | 55 | 96 |
+
+Nothing restarted by itself. The telemetry took 27 MiB of disk and ClickHouse's own logs 225 MiB. The operator's peak adds
+its two containers' own peaks.
 
 ## Accounts
 - `signoz-admin`: SigNoz's sign-in, made by SigNoz at start from the Secret.

@@ -1,0 +1,37 @@
+# The public template. Its permissions.yaml is kit/connector/default-permissions.yaml in the build kit, byte for byte.
+# A private ConfigMap connector-permissions, when there is one, replaces it whole.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: connector-permissions-default
+  namespace: kit-connector
+data:
+  permissions.yaml: |
+    # The public template: used only on an install that never had a private file.
+    # Every group is read, and nothing writes.
+    version: 1
+    groups:
+      hypervisor:  read
+      cluster:     read
+      repos:       read
+      work:        read
+      discussions: read
+    clients:
+      claude:
+        hypervisor:  read
+        cluster:     read
+        repos:       read
+        work:        read
+        discussions: read
+      chatgpt:
+        hypervisor:  read
+        cluster:     read
+        repos:       read
+        work:        read
+        discussions: read
+      gemini:
+        hypervisor:  read
+        cluster:     read
+        repos:       read
+        work:        read
+        discussions: read
