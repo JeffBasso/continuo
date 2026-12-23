@@ -471,7 +471,7 @@ f5232e34fa6f1aae13eb58ac8344eb0740b9c197650066078e1ea8bf3240324d  config/sender-
 5a900eaad812a17da3ff673d724727a0c08955503d19766a91d3aed61876ad05  config/with-both.yaml
 7a82d2f8ec4d09914161b214a2ca6d135ea7c531aa2aa0956486b72d3acd5208  config/with-desktop.yaml
 4bd14f44f2e10bf054cb8896c3ff3c28d36813d5d0e52655b85f5d8a30f533c2  config/with-host.yaml
-04170a86e1366fa551184d733bff6fad03344fe783adc9247aba508b4b1a8f54  install-linux.sh
+049ee1436d8bb20809c6468b9f45fe659a699578f4ea078d5f67f467fe10e173  install-linux.sh
 1483fec0ab7884e3e2806707bc6b1917cc4157788a4a90917668251aea024c11  kit-otelcol.service
 3874caf6800a58555af1f98bd8835b26b488d0348cae5453c98e5bf1dd85ba6b  pins.json
 '@
@@ -1618,13 +1618,31 @@ replay() {
   done
 }
 
-# One record of the kit's own, straight to the cluster: the certificate, the token and the address all work from here.
-test_record() {
+# send_record <folder> <endpoint>: one record of the kit's own, straight to the cluster, with the folder's token and
+# certificate. Sets id and code (the HTTP status it answered).
+send_record() {
   id=$(cat /proc/sys/kernel/random/uuid)
   printf 'Authorization: Bearer %s\n' "$(cat "$1/host.token")" > "$1/header"
   printf '%s' '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"kit-collector-test"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"'"$(date +%s)"'000000000","body":{"stringValue":"collector.test"},"attributes":[{"key":"kit.test.run","value":{"stringValue":"'"$id"'"}},{"key":"kit.test.kind","value":{"stringValue":"install"}}]}]}]}]}' > "$1/record"
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --cacert "$1/host-ca.crt" -H "@$1/header" \
     -H 'Content-Type: application/json' --data-binary "@$1/record" "$2/v1/logs" || true)
+}
+
+# The cluster's collector has a new token a minute or two after its Secret, and answers 401 until then. This runs before
+# anything here changes, so the collector that runs keeps the token that works. Any other answer is for test_record.
+wait_token() {
+  i=0
+  while send_record "$1" "$2"; [ "$code" = 401 ]; do
+    [ "$i" -lt 24 ] || die "the cluster refuses this host's token, also after four minutes ($2 answered 401). Nothing was changed"
+    [ "$i" -gt 0 ] || echo "the cluster doesn't know the token yet; asking again for up to four minutes"
+    i=$((i + 1))
+    sleep 10
+  done
+}
+
+# The certificate, the token and the address all work from here.
+test_record() {
+  send_record "$1" "$2"
   [ "$code" = 200 ] || die "the collector runs, but the cluster didn't take its test record from this host ($2 answered $code)"
   echo "the cluster took the test record $id"
 }
@@ -1672,6 +1690,7 @@ install_it() {
   [ -s "$d/host.token" ] && [ -s "$d/host-ca.crt" ] || die "no token or certificate was sent"
   command -v curl >/dev/null || die "curl isn't on this host"
   [ "$(uname -m)" = x86_64 ] || die "the collector's download is for x86_64, and this host is $(uname -m)"
+  wait_token "$d" "$endpoint"
 
   mkdir -p "$opt" "$etc/config" "$etc/keys"
   chmod 0755 /opt/kit "$opt" /etc/kit "$etc" "$etc/config"
@@ -7725,16 +7744,20 @@ function Get-KbOtLastError([DateTime]$Since) {
     if ($t.Length -gt 400) { $t = $t.Substring(0, 400) }
     return (Hide-KbSecret $t)
 }
-# The same straight to a cluster, with a stream's own token and authority. Returns the HTTP status it answered.
-function Send-KbOtDirect([string]$Stream, [string]$Endpoint, [string]$Json) {
+# The same straight to a cluster, with a stream's own token and authority: the installed ones, or $New (@{ Token; Ca }) before
+# they are installed. Returns the HTTP status it answered.
+function Send-KbOtDirect([string]$Stream, [string]$Endpoint, [string]$Json, [hashtable]$New) {
     $keys = (Get-KbOtPaths).Keys
     $d = New-KbOtPrivateDir
     try {
-        [IO.File]::WriteAllText((Join-Path $d 'header'), "Authorization: Bearer $([IO.File]::ReadAllText((Join-Path $keys "$Stream.token")).Trim())`n")
+        $ca = Join-Path $keys "$Stream-ca.crt"
+        if ($New) { $ca = Join-Path $d 'ca.crt'; [IO.File]::WriteAllText($ca, $New.Ca) }
+        $token = if ($New) { [string]$New.Token } else { [IO.File]::ReadAllText((Join-Path $keys "$Stream.token")) }
+        [IO.File]::WriteAllText((Join-Path $d 'header'), "Authorization: Bearer $($token.Trim())`n")
         [IO.File]::WriteAllText((Join-Path $d 'record'), $Json)
         # -q: no settings file of the person's. A private authority has no list of withdrawn certificates to ask for.
         $r = Invoke-KbProcess -FilePath ([Environment]::SystemDirectory + '\curl.exe') -TimeoutSec 40 -ArgumentList @('-q', '-s', '-S', '-o', 'NUL', '-w', '%{http_code}', '--noproxy', '*', '--max-time', '20', '--ssl-no-revoke'
-            '--cacert', (Join-Path $keys "$Stream-ca.crt"), '-H', "@$(Join-Path $d 'header')", '-H', 'Content-Type: application/json', '--data-binary', "@$(Join-Path $d 'record')", "$Endpoint/v1/logs")
+            '--cacert', $ca, '-H', "@$(Join-Path $d 'header')", '-H', 'Content-Type: application/json', '--data-binary', "@$(Join-Path $d 'record')", "$Endpoint/v1/logs")
         return (([string]$r.Out).Trim() + $(if (([string]$r.Err).Trim()) { " ($(([string]$r.Err).Trim()))" }))
     } finally { Remove-Item -LiteralPath $d -Recurse -Force -ErrorAction SilentlyContinue }
 }
@@ -7927,6 +7950,7 @@ function Update-KbOtAfterRemove([string]$Cluster, [int]$Exit) {
 function Install-KbOtPc([hashtable]$Wanted) {
     $p = Get-KbOtPaths
     if (-not $Wanted.Streams.Count) { Uninstall-KbOtPc; return }
+    Wait-KbOtTokens $Wanted
     $have = Get-KbOtInstalled
     Add-KbDeskHelper   # later versions come through the desktop icon (45-DeskUpdate.ps1)
     Save-KbOtProgram $Wanted
@@ -8141,6 +8165,23 @@ function New-KbOtTestRecord([string]$Run) {
     return ('{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"kit-collector-test"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"' + $ns +
         '","body":{"stringValue":"collector.test"},"attributes":[{"key":"kit.test.run","value":{"stringValue":"' + $Run + '"}},{"key":"kit.test.kind","value":{"stringValue":"install"}}]}]}]}]}')
 }
+# The cluster's collector has a new token a minute or two after its Secret, and answers 401 until then. So before anything here
+# changes, a test record goes to each cluster with its new token, and a 401 is asked again for about four minutes: the
+# collector that runs keeps the token that works, and none of its records are refused. Any other answer is for the install's own test.
+function Wait-KbOtTokens([hashtable]$Wanted) {
+    $tries = 24
+    foreach ($k in 'host', 'desktop') {
+        $s = $Wanted.Streams[$k]
+        if (-not $s -or $s.Keep) { continue }
+        $told = $false
+        while ((Send-KbOtDirect $k $s.Endpoint (New-KbOtTestRecord ([guid]::NewGuid().ToString())) @{ Token = $s.Token; Ca = $s.Ca }) -eq '401') {
+            if ($tries -le 0) { throw "the $($s.Cluster) cluster refuses the token for the $k stream, also after four minutes ($($s.Endpoint) answered 401). Nothing was changed" }
+            if (-not $told) { Write-KbLine info "the $($s.Cluster) cluster doesn't know the token for the $k stream yet; asking again for up to four minutes"; $told = $true }
+            $tries--
+            Wait-KbSleep 10
+        }
+    }
+}
 # The host stream's way: its address, certificate and token work from here. The collector reads that stream from files,
 # so this record goes straight to the cluster.
 function Test-KbOtHostArrives([hashtable]$Wanted) {
@@ -8272,7 +8313,7 @@ function Set-KbOtPx {
             'host.token' = $w.Stream.Token; 'host-ca.crt' = $w.Stream.Ca; 'kit-otelcol.service' = (Get-KbOtPxText 'kit-otelcol.service')
         }
         foreach ($n in $names) { $files["config/$n"] = $w.Files[$n] }
-        $r = Invoke-KbOtPxScript 'install' $files -TimeoutSec 1200
+        $r = Invoke-KbOtPxScript 'install' $files -TimeoutSec 1800   # its download may take 15 minutes, and its wait for a new token 5
         $script:KbOt.PxReplayed = $true
         foreach ($l in (([string]$r.Out) -split "`r?`n")) { if ($l.Trim()) { Write-KbLine info $l.Trim() } }
         $have = @{ version = $w.Version; config = $w.Config }

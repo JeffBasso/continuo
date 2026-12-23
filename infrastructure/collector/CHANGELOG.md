@@ -10,3 +10,4 @@ Releases are tagged `collector-v<n>`.
   the read endpoint's three new reads.
 - The coding agents' telemetry (Claude Code and Codex): events and metrics cut to names and numbers, each with the
   machine's role.
+- The Linux installer waits about four minutes for a cluster that doesn't know the token yet.

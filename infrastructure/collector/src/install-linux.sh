@@ -77,13 +77,31 @@ replay() {
   done
 }
 
-# One record of the kit's own, straight to the cluster: the certificate, the token and the address all work from here.
-test_record() {
+# send_record <folder> <endpoint>: one record of the kit's own, straight to the cluster, with the folder's token and
+# certificate. Sets id and code (the HTTP status it answered).
+send_record() {
   id=$(cat /proc/sys/kernel/random/uuid)
   printf 'Authorization: Bearer %s\n' "$(cat "$1/host.token")" > "$1/header"
   printf '%s' '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"kit-collector-test"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"'"$(date +%s)"'000000000","body":{"stringValue":"collector.test"},"attributes":[{"key":"kit.test.run","value":{"stringValue":"'"$id"'"}},{"key":"kit.test.kind","value":{"stringValue":"install"}}]}]}]}]}' > "$1/record"
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 --cacert "$1/host-ca.crt" -H "@$1/header" \
     -H 'Content-Type: application/json' --data-binary "@$1/record" "$2/v1/logs" || true)
+}
+
+# The cluster's collector has a new token a minute or two after its Secret, and answers 401 until then. This runs before
+# anything here changes, so the collector that runs keeps the token that works. Any other answer is for test_record.
+wait_token() {
+  i=0
+  while send_record "$1" "$2"; [ "$code" = 401 ]; do
+    [ "$i" -lt 24 ] || die "the cluster refuses this host's token, also after four minutes ($2 answered 401). Nothing was changed"
+    [ "$i" -gt 0 ] || echo "the cluster doesn't know the token yet; asking again for up to four minutes"
+    i=$((i + 1))
+    sleep 10
+  done
+}
+
+# The certificate, the token and the address all work from here.
+test_record() {
+  send_record "$1" "$2"
   [ "$code" = 200 ] || die "the collector runs, but the cluster didn't take its test record from this host ($2 answered $code)"
   echo "the cluster took the test record $id"
 }
@@ -131,6 +149,7 @@ install_it() {
   [ -s "$d/host.token" ] && [ -s "$d/host-ca.crt" ] || die "no token or certificate was sent"
   command -v curl >/dev/null || die "curl isn't on this host"
   [ "$(uname -m)" = x86_64 ] || die "the collector's download is for x86_64, and this host is $(uname -m)"
+  wait_token "$d" "$endpoint"
 
   mkdir -p "$opt" "$etc/config" "$etc/keys"
   chmod 0755 /opt/kit "$opt" /etc/kit "$etc" "$etc/config"
