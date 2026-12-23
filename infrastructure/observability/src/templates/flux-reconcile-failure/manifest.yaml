@@ -1,0 +1,14 @@
+name: flux-reconcile-failure
+title: Flux reconcile failures
+fits:
+  services: ["*"]
+  namespaces: [flux-system]
+  error_types: [reconcile_failed, health_check_failed, source_not_ready, helm_upgrade_failed]
+  signals: [logs, metrics]
+use_when: A Kustomization or HelmRelease isn't Ready, or a change merged and didn't arrive.
+not_for: A pod that restarts after Flux applied it (pod-crash-oom).
+variables:
+  kind: {required: true}       # Kustomization or HelmRelease
+  name: {required: true}
+  namespace: {required: true}  # the object's own, mostly flux-system
+window: {before: 60m, after: 10m}

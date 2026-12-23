@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The troubleshooting dashboards. Each folder holds one: dashboard.json, and manifest.yaml, which says when it fits and
+# what its variables are. Two parts use this folder, and each deletes the ConfigMap it doesn't need: the setup Job
+# (../setup) publishes signoz-templates in SigNoz, and the telemetry MCP (apps/telemetry-mcp) picks by telemetry-templates.
+# The names carry a hash, so a changed template reruns the Job and restarts the MCP.
+namespace: observability
+generatorOptions:
+  annotations:
+    kustomize.toolkit.fluxcd.io/substitute: disabled
+configMapGenerator:
+  - name: signoz-templates
+    files:
+      - agent-sessions.json=agent-sessions/dashboard.json
+      - backup-restore-failure.json=backup-restore-failure/dashboard.json
+      - flux-reconcile-failure.json=flux-reconcile-failure/dashboard.json
+      - pod-crash-oom.json=pod-crash-oom/dashboard.json
+      - slow-or-failing-requests.json=slow-or-failing-requests/dashboard.json
+      - trace-view.json=trace-view/dashboard.json
+  - name: telemetry-templates
+    files:
+      - agent-sessions.yaml=agent-sessions/manifest.yaml
+      - backup-restore-failure.yaml=backup-restore-failure/manifest.yaml
+      - flux-reconcile-failure.yaml=flux-reconcile-failure/manifest.yaml
+      - pod-crash-oom.yaml=pod-crash-oom/manifest.yaml
+      - slow-or-failing-requests.yaml=slow-or-failing-requests/manifest.yaml
+      - trace-view.yaml=trace-view/manifest.yaml

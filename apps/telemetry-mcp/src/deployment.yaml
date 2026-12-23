@@ -1,0 +1,95 @@
+# The telemetry MCP: short answers about the logs, traces and metrics in ClickHouse, and links to the SigNoz dashboard that
+# fits an error (app/ is its source). It runs beside the stack in observability; policy.yaml says who may talk to it.
+# Values from the Flux Kustomization that applies it: OBS_HOST (the cluster's LAN address, for the links),
+# TELEMETRY_VIEW_DAYS_AFTER_ISSUE and TELEMETRY_VIEW_DAYS (how old a one-off dashboard must be before it can be deleted).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telemetry-mcp
+  namespace: observability
+  labels:
+    app.kubernetes.io/name: telemetry-mcp
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: telemetry-mcp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: telemetry-mcp
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: telemetry-mcp
+          image: ghcr.io/jeffbasso/continuo/telemetry-mcp@sha256:d22c70441657f2050ce48178d147bd47c442a906dac3845c270cd3ca15a059c8
+          env:
+            - name: CLICKHOUSE_URL
+              value: http://signoz-clickhouse.observability.svc:8123
+            - name: SIGNOZ_URL
+              value: http://signoz.observability.svc:8080/signoz
+            - name: PUBLIC_URL
+              value: https://${OBS_HOST:=127.0.0.1}/signoz
+            - name: TEMPLATES_DIR
+              value: /etc/telemetry-templates
+            - name: SECRETS_DIR
+              value: /etc/telemetry-secrets
+            # The space at the end keeps each a text after Flux fills it in; a bare number would be refused here.
+            - name: VIEW_DAYS_AFTER_ISSUE
+              value: "${TELEMETRY_VIEW_DAYS_AFTER_ISSUE:=7} "
+            - name: VIEW_DAYS
+              value: "${TELEMETRY_VIEW_DAYS:=14} "
+            - name: OTEL_SERVICE_NAME
+              value: telemetry-mcp
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://signoz-otel-collector.observability.svc:4318
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: templates
+              mountPath: /etc/telemetry-templates
+              readOnly: true
+            - name: secrets
+              mountPath: /etc/telemetry-secrets
+              readOnly: true
+      volumes:
+        - name: templates
+          configMap:
+            name: telemetry-templates
+        - name: secrets       # files, read on each use: a new value needs no restart
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:       # what a caller must send
+                  name: telemetry-mcp
+                  items: [{key: token, path: token}]
+              - secret:       # telemetry_reader's
+                  name: clickhouse-reader
+                  items: [{key: password, path: clickhouse-password}]
+              - secret:       # SigNoz's Editor key, made by signoz-setup; without it only the dashboard tools fail
+                  name: signoz-editor-key
+                  optional: true
+                  items: [{key: key, path: signoz-key}]

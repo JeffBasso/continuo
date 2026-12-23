@@ -1,0 +1,83 @@
+# The telemetry MCP answers only through Traefik and only with its token: without one, or with a wrong one, it says 401;
+# another namespace, and a pod beside it in observability, can't reach it at all. The calls run from the node (the
+# runner), to Traefik's Service address. Values: OBS_HOST, when the standalone entry sets it.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: auth
+spec:
+  description: No token, a wrong token and a call that doesn't come through Traefik are refused.
+  timeouts:
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: only the token opens it, and only over TLS
+      try:
+        - script:
+            env:
+              - name: OBS_HOST
+                value: ($values.OBS_HOST || '127.0.0.1')
+            content: |
+              set -eu
+              kubectl -n flux-system wait --for=condition=Ready kustomization/telemetry-mcp --timeout=300s >/dev/null
+              work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT; umask 077
+              kubectl -n kube-system get secret observability-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > "$work/ca.crt"
+              ip="$(kubectl -n kube-system get svc traefik -o jsonpath='{.spec.clusterIP}')"
+              printf 'Authorization: Bearer %s\n' "$(kubectl -n observability get secret telemetry-mcp -o jsonpath='{.data.token}' | base64 -d)" > "$work/right"
+              printf 'Authorization: Bearer %s\n' "not-the-token" > "$work/wrong"
+              : > "$work/none"
+              ask() { # ask <header file>: the HTTP status
+                curl -s -o "$work/reply" -w '%{http_code}' -m 30 --cacert "$work/ca.crt" --connect-to "$OBS_HOST:443:$ip:443" \
+                  -H "@$work/$1" -H 'Content-Type: application/json' \
+                  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' "https://$OBS_HOST/telemetry" || true
+              }
+              code=""
+              for _ in $(seq 1 30); do code="$(ask right)"; [ "$code" = 200 ] && break; sleep 5; done
+              [ "$code" = 200 ] || { echo "✖ with the token it answered '$code', want 200"; exit 1; }
+              tools="$(jq -r '.result.tools | length' "$work/reply")"
+              [ "$tools" -ge 12 ] || { echo "✖ it lists $tools tools, want 12"; exit 1; }
+              echo "✔ with its token it lists $tools tools"
+              for h in none wrong; do
+                code="$(ask "$h")"
+                [ "$code" = 401 ] && [ ! -s "$work/reply" ] || { echo "✖ with $h it answered '$code', want an empty 401"; exit 1; }
+              done
+              echo "✔ no token and a wrong one get an empty 401"
+              plain="$(curl -s -o /dev/null -w '%{http_code}' -m 30 -X POST "http://$ip/telemetry" || true)"
+              [ "$plain" = 404 ] || { echo "✖ plain HTTP answered '$plain', want 404 (not routed)"; exit 1; }
+              echo "✔ plain HTTP isn't routed (404)"
+    - name: only Traefik reaches the pod
+      try:
+        - script:
+            content: |
+              set -eu
+              # probe <namespace> <name> <host> <port>: a short restricted pod; prints its phase
+              probe() {
+                kubectl -n "$1" apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: $2}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: probe
+                    image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+                    command: ["sh", "-c", "nc -z -w 5 $3 $4"]
+                    resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+              EOF
+                for _ in $(seq 1 60); do
+                  phase="$(kubectl -n "$1" get pod "$2" -o jsonpath='{.status.phase}')"
+                  [ "$phase" = Succeeded ] || [ "$phase" = Failed ] && break
+                  sleep 2
+                done
+                kubectl -n "$1" delete pod "$2" --wait=false >/dev/null 2>&1 || true
+                echo "$phase"
+              }
+              me=telemetry-mcp.observability.svc
+              [ "$(probe hello chainsaw-mcp-hello $me 8080)" = Failed ] || { echo "✖ hello reached the telemetry MCP"; exit 1; }
+              [ "$(probe observability chainsaw-mcp-near $me 8080)" = Failed ] || { echo "✖ a pod beside it reached the telemetry MCP"; exit 1; }
+              [ "$(probe observability chainsaw-mcp-same signoz.observability.svc 8080)" = Succeeded ] ||
+                { echo "✖ that pod can't reach SigNoz either, so the refusal above proves nothing"; exit 1; }
+              echo "✔ neither hello nor a pod beside it reaches the telemetry MCP"

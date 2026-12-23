@@ -1,0 +1,672 @@
+{
+  "schemaVersion": "v6",
+  "name": "slow-or-failing-requests",
+  "tags": [
+    {
+      "key": "made-by",
+      "value": "continuo"
+    }
+  ],
+  "spec": {
+    "display": {
+      "name": "Slow or failing requests",
+      "description": "One service: how many requests it gets, how many fail and how long they take, errors by route and type, the slowest and the failing traces, its error lines, and its pods' CPU and memory."
+    },
+    "variables": [
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "service",
+          "display": {
+            "name": "service",
+            "description": "The service's name"
+          },
+          "allowAllValue": false,
+          "allowMultiple": false,
+          "plugin": {
+            "kind": "signoz/DynamicVariable",
+            "spec": {
+              "name": "service.name",
+              "signal": "traces"
+            }
+          }
+        }
+      },
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "route",
+          "display": {
+            "name": "route",
+            "description": "Its routes, or all"
+          },
+          "allowAllValue": true,
+          "allowMultiple": true,
+          "plugin": {
+            "kind": "signoz/DynamicVariable",
+            "spec": {
+              "name": "http.route",
+              "signal": "traces"
+            }
+          }
+        }
+      }
+    ],
+    "panels": {
+      "requests": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Requests and errors",
+            "description": "Requests a second, and those that failed."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {}
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/CompositeQuery",
+                  "spec": {
+                    "queries": [
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "A",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "rate()",
+                              "alias": "all"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND http.route IN $route AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "requests"
+                        }
+                      },
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "B",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "rateIf(has_error = true)",
+                              "alias": "failed"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND http.route IN $route AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "errors"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "times": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Request times",
+            "description": "The 50th, 95th and 99th percentile."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "ns"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/CompositeQuery",
+                  "spec": {
+                    "queries": [
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "A",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "p50(duration_nano)",
+                              "alias": "p50"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND http.route IN $route AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "p50"
+                        }
+                      },
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "B",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "p95(duration_nano)",
+                              "alias": "p95"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND http.route IN $route AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "p95"
+                        }
+                      },
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "C",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "p99(duration_nano)",
+                              "alias": "p99"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND http.route IN $route AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "p99"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "errors": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Errors by route and type",
+            "description": "Failed requests in the window."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TablePanel",
+            "spec": {
+              "formatting": {
+                "decimalPrecision": "0"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "scalar",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "traces",
+                    "aggregations": [
+                      {
+                        "expression": "count()",
+                        "alias": "errors"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "service.name = $service AND http.route IN $route AND (kind_string = 'Server' OR parent_span_id = '') AND has_error = true"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "http.route",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "error.type",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "response_status_code",
+                        "fieldContext": "span",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "order": [
+                      {
+                        "key": {
+                          "name": "errors"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 50
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "slowest": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Slowest traces",
+            "description": "Click a row, then Open in the trace view."
+          },
+          "links": [
+            {
+              "name": "Open in the trace view",
+              "tooltip": "The general trace view, for this trace",
+              "renderVariables": true,
+              "targetBlank": true,
+              "url": "/dashboard/dashboard-id:trace-view?variables={\"service\":\"{{_service.name}}\",\"trace_id\":\"{{_trace_id}}\"}&startTime={{timestamp_start}}&endTime={{timestamp_end}}"
+            }
+          ],
+          "plugin": {
+            "kind": "signoz/TablePanel",
+            "spec": {
+              "formatting": {
+                "decimalPrecision": "2",
+                "columnUnits": {
+                  "A": "ns"
+                }
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "scalar",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "traces",
+                    "aggregations": [
+                      {
+                        "expression": "max(duration_nano)",
+                        "alias": "longest"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "service.name = $service AND http.route IN $route AND (kind_string = 'Server' OR parent_span_id = '')"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "trace_id",
+                        "fieldContext": "span",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "service.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "name",
+                        "fieldContext": "span",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "order": [
+                      {
+                        "key": {
+                          "name": "longest"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 20
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "failing": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Failing traces",
+            "description": "Click a row, then Open in the trace view."
+          },
+          "links": [
+            {
+              "name": "Open in the trace view",
+              "tooltip": "The general trace view, for this trace",
+              "renderVariables": true,
+              "targetBlank": true,
+              "url": "/dashboard/dashboard-id:trace-view?variables={\"service\":\"{{_service.name}}\",\"trace_id\":\"{{_trace_id}}\"}&startTime={{timestamp_start}}&endTime={{timestamp_end}}"
+            }
+          ],
+          "plugin": {
+            "kind": "signoz/TablePanel",
+            "spec": {
+              "formatting": {
+                "decimalPrecision": "2",
+                "columnUnits": {
+                  "A": "ns"
+                }
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "scalar",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "traces",
+                    "aggregations": [
+                      {
+                        "expression": "max(duration_nano)",
+                        "alias": "longest"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "service.name = $service AND http.route IN $route AND (kind_string = 'Server' OR parent_span_id = '') AND has_error = true"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "trace_id",
+                        "fieldContext": "span",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "service.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "name",
+                        "fieldContext": "span",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "order": [
+                      {
+                        "key": {
+                          "name": "longest"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 20
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "lines": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Its error lines",
+            "description": "Newest first."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/ListPanel",
+            "spec": {
+              "selectFields": [
+                {
+                  "name": "severity_text",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.pod.name",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "body",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "raw",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "logs",
+                    "filter": {
+                      "expression": "service.name = $service AND severity_text IN ('ERROR', 'FATAL')"
+                    },
+                    "order": [
+                      {
+                        "key": {
+                          "name": "timestamp"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 100
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cpu": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Its pods' CPU",
+            "description": "Cores used by the pods with the service's name in theirs."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {}
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "k8s.pod.cpu.usage",
+                        "timeAggregation": "avg",
+                        "spaceAggregation": "sum"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "k8s.pod.name CONTAINS $service"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "k8s.pod.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{k8s.pod.name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "memory": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Its pods' memory",
+            "description": "Working set of the pods with the service's name in theirs."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "By"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "k8s.pod.memory.working_set",
+                        "timeAggregation": "max",
+                        "spaceAggregation": "sum"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "k8s.pod.name CONTAINS $service"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "k8s.pod.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{k8s.pod.name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "layouts": [
+      {
+        "kind": "Grid",
+        "spec": {
+          "items": [
+            {
+              "x": 0,
+              "y": 0,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/requests"
+              }
+            },
+            {
+              "x": 6,
+              "y": 0,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/times"
+              }
+            },
+            {
+              "x": 0,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/errors"
+              }
+            },
+            {
+              "x": 0,
+              "y": 12,
+              "width": 6,
+              "height": 7,
+              "content": {
+                "$ref": "#/spec/panels/slowest"
+              }
+            },
+            {
+              "x": 6,
+              "y": 12,
+              "width": 6,
+              "height": 7,
+              "content": {
+                "$ref": "#/spec/panels/failing"
+              }
+            },
+            {
+              "x": 0,
+              "y": 19,
+              "width": 12,
+              "height": 7,
+              "content": {
+                "$ref": "#/spec/panels/lines"
+              }
+            },
+            {
+              "x": 0,
+              "y": 26,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/cpu"
+              }
+            },
+            {
+              "x": 6,
+              "y": 26,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/memory"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "duration": "30m",
+    "refreshInterval": "0s",
+    "links": []
+  }
+}

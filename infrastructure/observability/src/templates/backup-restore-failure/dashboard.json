@@ -1,0 +1,554 @@
+{
+  "schemaVersion": "v6",
+  "name": "backup-restore-failure",
+  "tags": [
+    {
+      "key": "made-by",
+      "value": "continuo"
+    }
+  ],
+  "spec": {
+    "display": {
+      "name": "Backup and restore failures",
+      "description": "How old the last good backups and drills are, whether Postgres still archives its log, the space left, what the backup jobs said, and Longhorn's volumes. The component picks the lines and events; the numbers always show everything."
+    },
+    "variables": [
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "component",
+          "display": {
+            "name": "component",
+            "description": "Whose log lines and events to show"
+          },
+          "allowAllValue": false,
+          "allowMultiple": false,
+          "plugin": {
+            "kind": "signoz/CustomVariable",
+            "spec": {
+              "customValue": "postgres,longhorn,garage,stick"
+            }
+          }
+        }
+      }
+    ],
+    "panels": {
+      "ages": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Last good copies and drills",
+            "description": "Hours since each last worked, the oldest first, from up to 30 days of readings."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TablePanel",
+            "spec": {
+              "formatting": {
+                "decimalPrecision": "1"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "scalar",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/ClickHouseSQL",
+                  "spec": {
+                    "name": "A",
+                    "query": "SELECT\n    multiIf(metric_name = 'kit_usb_backup_last_success_timestamp', 'USB stick copy',\n        metric_name = 'kit_usb_drill_last_success_timestamp', 'USB stick drill', 'Postgres drill') AS what,\n    round(({{.end_timestamp_ms}} / 1000 - argMax(value, unix_milli)) / 3600, 1) AS hours_ago,\n    toDateTime(toUInt32(argMax(value, unix_milli)), 'UTC') AS last_good\nFROM signoz_metrics.distributed_samples_v4\nWHERE metric_name IN ('kit_usb_backup_last_success_timestamp', 'kit_usb_drill_last_success_timestamp',\n        'kit_postgres_drill_last_success_timestamp')\n    AND unix_milli >= {{.end_timestamp_ms}} - 2592000000 AND unix_milli < {{.end_timestamp_ms}}\nGROUP BY metric_name\nORDER BY hours_ago DESC\nLIMIT 10"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "archive": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Time since Postgres last archived",
+            "description": "Seconds since the last write-ahead log file was archived."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "s"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "cnpg_pg_stat_archiver_seconds_since_last_archival",
+                        "timeAggregation": "latest",
+                        "spaceAggregation": "max"
+                      }
+                    ],
+                    "groupBy": [
+                      {
+                        "name": "k8s.pod.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{k8s.pod.name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "stick": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "USB stick space used",
+            "description": "Share of the stick that's full."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "percentunit"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "kit_usb_backup_stick_used_ratio",
+                        "timeAggregation": "latest",
+                        "spaceAggregation": "max"
+                      }
+                    ],
+                    "legend": "stick"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "garage": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Garage's free space",
+            "description": "Space left on Garage's data and metadata volumes, and their size."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "By"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/CompositeQuery",
+                  "spec": {
+                    "queries": [
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "A",
+                          "signal": "metrics",
+                          "aggregations": [
+                            {
+                              "metricName": "garage_local_disk_avail",
+                              "timeAggregation": "latest",
+                              "spaceAggregation": "min"
+                            }
+                          ],
+                          "groupBy": [
+                            {
+                              "name": "volume",
+                              "fieldContext": "attribute",
+                              "fieldDataType": "string"
+                            }
+                          ],
+                          "legend": "{{volume}} free"
+                        }
+                      },
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "B",
+                          "signal": "metrics",
+                          "aggregations": [
+                            {
+                              "metricName": "garage_local_disk_total",
+                              "timeAggregation": "latest",
+                              "spaceAggregation": "max"
+                            }
+                          ],
+                          "groupBy": [
+                            {
+                              "name": "volume",
+                              "fieldContext": "attribute",
+                              "fieldDataType": "string"
+                            }
+                          ],
+                          "legend": "{{volume}} size"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "lines": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "What the backup jobs said",
+            "description": "Lines from the backup namespaces that name the component, newest first."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/ListPanel",
+            "spec": {
+              "selectFields": [
+                {
+                  "name": "severity_text",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.pod.name",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "body",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "raw",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "logs",
+                    "filter": {
+                      "expression": "k8s.namespace.name IN ('garage', 'postgres', 'postgres-drill', 'cnpg-system', 'longhorn-system') AND NOT (kit.source = 'k8s-events') AND (k8s.namespace.name CONTAINS $component OR k8s.pod.name CONTAINS $component OR body CONTAINS $component)"
+                    },
+                    "order": [
+                      {
+                        "key": {
+                          "name": "timestamp"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 100
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "events": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Events",
+            "description": "Events in the backup namespaces that name the component, newest first."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/ListPanel",
+            "spec": {
+              "selectFields": [
+                {
+                  "name": "k8s.object.kind",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.object.name",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.event.reason",
+                  "fieldContext": "attribute",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "body",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "raw",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "logs",
+                    "filter": {
+                      "expression": "kit.source = 'k8s-events' AND k8s.namespace.name IN ('garage', 'postgres', 'postgres-drill', 'cnpg-system', 'longhorn-system') AND (k8s.namespace.name CONTAINS $component OR k8s.object.name CONTAINS $component OR body CONTAINS $component)"
+                    },
+                    "order": [
+                      {
+                        "key": {
+                          "name": "timestamp"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 100
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "volumes": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Longhorn's volumes",
+            "description": "Each volume's state and health now: only what holds is listed."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TablePanel",
+            "spec": {
+              "formatting": {
+                "decimalPrecision": "0"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "scalar",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "longhorn_volume_robustness",
+                        "timeAggregation": "latest",
+                        "spaceAggregation": "max",
+                        "reduceTo": "last"
+                      }
+                    ],
+                    "groupBy": [
+                      {
+                        "name": "pvc_namespace",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "pvc",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "state",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "limit": 200,
+                    "having": {
+                      "expression": "__result > 0"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "volume-backups": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Longhorn's volumes on disk",
+            "description": "What each volume takes up."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "By"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "longhorn_volume_actual_size_bytes",
+                        "timeAggregation": "latest",
+                        "spaceAggregation": "max"
+                      }
+                    ],
+                    "groupBy": [
+                      {
+                        "name": "pvc",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{pvc}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "layouts": [
+      {
+        "kind": "Grid",
+        "spec": {
+          "items": [
+            {
+              "x": 0,
+              "y": 0,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/ages"
+              }
+            },
+            {
+              "x": 6,
+              "y": 0,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/archive"
+              }
+            },
+            {
+              "x": 0,
+              "y": 6,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/stick"
+              }
+            },
+            {
+              "x": 6,
+              "y": 6,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/garage"
+              }
+            },
+            {
+              "x": 0,
+              "y": 12,
+              "width": 12,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/lines"
+              }
+            },
+            {
+              "x": 0,
+              "y": 20,
+              "width": 12,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/events"
+              }
+            },
+            {
+              "x": 0,
+              "y": 26,
+              "width": 6,
+              "height": 7,
+              "content": {
+                "$ref": "#/spec/panels/volumes"
+              }
+            },
+            {
+              "x": 6,
+              "y": 26,
+              "width": 6,
+              "height": 7,
+              "content": {
+                "$ref": "#/spec/panels/volume-backups"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "duration": "1d",
+    "refreshInterval": "0s",
+    "links": []
+  }
+}

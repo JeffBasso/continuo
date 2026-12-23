@@ -1,0 +1,164 @@
+# The dashboards the MCP picks from and the one-offs it makes, in this cluster's SigNoz: every panel of every template runs
+# without an error with its link's own variables; a one-off needs `missing`, gets its tag and shows in the list; and
+# clean-up takes an old one but leaves one that's kept, one with an open discussion, a young one and a template alone.
+# Runs on the node (the runner) with python3, through Traefik. Values: OBS_HOST, when the standalone entry sets it.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: views
+spec:
+  description: Every template's panels run, and one-offs are tagged, listed, kept and cleaned up by the rules.
+  timeouts:
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: the templates' panels run, and one-offs follow the rules
+      try:
+        - script:
+            env:
+              - name: OBS_HOST
+                value: ($values.OBS_HOST || '127.0.0.1')
+            content: |
+              set -eu
+              kubectl -n flux-system wait --for=condition=Ready kustomization/telemetry-mcp --timeout=300s >/dev/null
+              python3 - <<'PY'
+              import base64, http.client, json, os, re, socket, ssl, subprocess, sys, time
+              from datetime import datetime, timedelta, timezone
+              from urllib.parse import parse_qs, urlsplit
+
+              host = os.environ["OBS_HOST"]
+
+              def kubectl(*args):
+                  return subprocess.run(["kubectl", *args], check=True, capture_output=True, text=True).stdout
+
+              def secret(ns, name, key):
+                  return base64.b64decode(json.loads(kubectl("-n", ns, "get", "secret", name, "-o", "json"))["data"][key]).decode()
+
+              ca = ssl.create_default_context(cadata=secret("kube-system", "observability-ca", "ca.crt"))
+              traefik = json.loads(kubectl("-n", "kube-system", "get", "svc", "traefik", "-o", "json"))["spec"]["clusterIP"]
+              token, key = secret("observability", "telemetry-mcp", "token"), secret("observability", "signoz-editor-key", "key")
+              failures = []
+
+              def check(ok, said):
+                  print(("✔ " if ok else "✖ ") + said, flush=True)
+                  if not ok:
+                      failures.append(said)
+
+              def ask(method, path, headers, body=None):
+                  c = http.client.HTTPSConnection(host, 443, context=ca, timeout=60)
+                  c.sock = ca.wrap_socket(socket.create_connection((traefik, 443), 60), server_hostname=host)
+                  c.request(method, path, None if body is None else json.dumps(body), {"Content-Type": "application/json", **headers})
+                  r = c.getresponse()
+                  raw = r.read()
+                  return r.status, json.loads(raw) if raw else None
+
+              def signoz(method, path, body=None):
+                  return ask(method, f"/signoz/api{path}", {"SIGNOZ-API-KEY": key}, body)
+
+              def tool(name, **arguments):
+                  """(worked, the reply's text, its data)"""
+                  status, r = ask("POST", "/telemetry", {"Authorization": f"Bearer {token}"},
+                                  {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}})
+                  if status != 200 or "result" not in r:
+                      return False, f"HTTP {status}: {r}", None
+                  return not r["result"]["isError"], r["result"]["content"][0]["text"], r["result"].get("structuredContent")
+
+              # ---------- the templates ----------
+              templates = {
+                  "agent-sessions": {},
+                  "backup-restore-failure": {"component": "postgres"},
+                  "flux-reconcile-failure": {"kind": "Kustomization", "name": "telemetry-mcp", "namespace": "flux-system"},
+                  "pod-crash-oom": {"namespace": "observability", "pod": "chi-signoz-clickhouse-cluster-0-0-0"},
+                  "slow-or-failing-requests": {"service": "hello"},
+                  "trace-view": {"service": "hello", "trace_id": "0123456789abcdef0123456789abcdef"}}
+              KINDS = {"TextVariable": "text", "signoz/DynamicVariable": "dynamic", "signoz/CustomVariable": "custom"}
+              TYPES = {"signoz/BuilderQuery": "builder_query", "signoz/ClickHouseSQL": "clickhouse_sql"}
+
+              def run(dashboard, values, start, end):
+                  """The panels that SigNoz refuses or that fail, with why, and how many there are."""
+                  variables = {}
+                  for v in dashboard["spec"]["variables"]:
+                      kind = "TextVariable" if v["kind"] == "TextVariable" else v["spec"]["plugin"]["kind"]
+                      value = values[v["spec"]["name"]]
+                      variables[v["spec"]["name"]] = {"type": KINDS[kind], "value": "__all__" if value == "__ALL__" else value}
+                  bad = []
+                  for name, panel in dashboard["spec"]["panels"].items():
+                      (q,) = panel["spec"]["queries"]
+                      plugin = q["spec"]["plugin"]
+                      queries = (plugin["spec"]["queries"] if plugin["kind"] == "signoz/CompositeQuery"
+                                 else [{"type": TYPES[plugin["kind"]], "spec": plugin["spec"]}])
+                      status, answer = signoz("POST", "/v5/query_range", {
+                          "schemaVersion": "v1", "start": start, "end": end, "requestType": q["kind"],
+                          "compositeQuery": {"queries": queries}, "variables": variables})
+                      if status != 200:
+                          bad.append(f"{name}: HTTP {status} {json.dumps(answer)[:600]}")
+                  return bad, len(dashboard["spec"]["panels"])
+
+              for name, values in templates.items():
+                  ok, text, _ = tool("view_link", template=name, variables=values)
+                  if not ok:
+                      check(False, f"view_link {name}: {text}")
+                      continue
+                  url = urlsplit(text.splitlines()[0])
+                  asked = parse_qs(url.query)
+                  filled = json.loads(asked["variables"][0]) if "variables" in asked else {}
+                  status, d = signoz("GET", f"/v2/dashboards/{url.path.rsplit('/', 1)[1]}")
+                  if status != 200 or d["data"]["name"] != name:
+                      check(False, f"{name}: its link opens something else (HTTP {status})")
+                      continue
+                  own = {v["spec"]["name"] for v in d["data"]["spec"]["variables"]}
+                  check(set(filled) == own, f"{name}: its link fills in its own variables, {sorted(own)}")
+                  if set(filled) != own:
+                      continue
+                  bad, n = run(d["data"], filled, int(asked["startTime"][0]), int(asked["endTime"][0]))
+                  check(not bad, f"{name}: its {n} panels run" + "".join(f"\n    {b}" for b in bad))
+
+              # ---------- one-offs ----------
+              panels = [{"title": "Lines", "kind": "list", "signal": "logs", "filter": "service.name = 'hello'"},
+                        {"title": "Spans", "kind": "timeseries", "signal": "traces", "aggregation": "p95(duration_nano)"}]
+              ok, text, _ = tool("create_view", title="Chainsaw nothing missing", missing=" ", panels=panels)
+              check(not ok and "missing" in text, "a one-off that doesn't say what's missing is refused")
+              made = []
+
+              def make(title, **more):
+                  ok, text, data = tool("create_view", title=title, missing="a check of the clean-up", panels=panels, **more)
+                  if not ok:
+                      sys.exit(f"✖ create_view: {text}")
+                  made.append(data["view"]["id"])
+                  return data["view"]["id"]
+
+              try:
+                  old, kept, talked, young = (make(f"Chainsaw {w}", issue=1) for w in ("old", "kept", "talked", "young"))
+                  _, d = signoz("GET", f"/v2/dashboards/{old}")
+                  tags = {t["key"]: t["value"] for t in d["data"]["tags"]}
+                  check("claude-view" in tags and tags.get("issue") == "1", "a one-off gets the tag claude-view and its issue")
+                  bad, n = run(d["data"], {}, int(time.time() - 1800) * 1000, int(time.time()) * 1000)
+                  check(not bad, f"its {n} panels run" + "".join(f"\n    {b}" for b in bad))
+                  _, views = signoz("GET", "/v2/dashboard_views")
+                  check([v["data"]["query"] for v in views["data"]["views"] if v["name"] == "Claude views"] == ["claude-view EXISTS"],
+                        "the saved list Claude views shows the tag")
+                  _, _, data = tool("list_views")
+                  check(set(made) <= {v["id"] for v in data["views"]}, "list_views shows them")
+
+                  long_ago = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+                  yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat()
+                  ok, text, _ = tool("keep_view", id=kept)
+                  check(ok, "keep_view keeps one")
+                  ok, text, _ = tool("note_discussion", id=talked, number=7)
+                  check(ok, "a discussion's number goes on one")
+                  _, flux = signoz("GET", "/v2/dashboards?limit=200&offset=0")
+                  template = next(r["id"] for r in flux["data"]["dashboards"] if r["name"] == "trace-view")
+                  for id, closed, why in ((kept, long_ago, "one that's kept"), (talked, long_ago, "one with an open discussion"),
+                                          (young, yesterday, "one whose issue closed yesterday"), (young, None, "one whose issue is open"),
+                                          (template, long_ago, "a template from Git")):
+                      ok, text, _ = tool("delete_view", id=id, **({"issue_closed_at": closed} if closed else {}))
+                      there, _ = signoz("GET", f"/v2/dashboards/{id}")
+                      check(not ok and there == 200, f"{why} isn't deleted")
+                  ok, text, _ = tool("delete_view", id=old, issue_closed_at=long_ago)
+                  there, _ = signoz("GET", f"/v2/dashboards/{old}")
+                  check(ok and there == 404, "one whose issue closed 30 days ago is deleted")
+              finally:
+                  for id in made:
+                      signoz("DELETE", f"/v2/dashboards/{id}")
+              sys.exit(1 if failures else 0)
+              PY

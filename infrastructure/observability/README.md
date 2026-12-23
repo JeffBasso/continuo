@@ -29,6 +29,24 @@ apps, the text of the listed platform containers with secret-shaped strings repl
 else, and only the listed metric names and labels. A record that doesn't fit is reduced, not stored as it came. The
 scrapes are a fixed list too, never "everything with an annotation".
 
+## The troubleshooting dashboards
+One folder each under `src/templates`: `dashboard.json`, and `manifest.yaml`, which says when the dashboard fits and what
+its variables are. The setup Job publishes the dashboards. The telemetry MCP (`apps/telemetry-mcp`) reads the manifests,
+picks the one that fits an error and gives a link with the variables and the time filled in.
+
+| Dashboard | For |
+|---|---|
+| `flux-reconcile-failure` | a Kustomization or HelmRelease that isn't Ready, or a change that didn't arrive |
+| `pod-crash-oom` | a pod that restarts, won't start or was killed |
+| `slow-or-failing-requests` | a service that answers with errors or too slowly |
+| `backup-restore-failure` | a late backup, a failed drill, a volume that fills up |
+| `trace-view` | one trace, or anything the others don't cover |
+| `agent-sessions` | the coding agents' sessions (below) |
+
+To add one: add its folder, list both files in `src/templates/kustomization.yaml`, and the dashboard in
+`src/setup/plan.json`. In a link to another dashboard write `dashboard-id:<name>`: the Job fills in the id, and the one
+it names must come first in the plan.
+
 ## The "Agent sessions" dashboard
 What Claude Code and Codex sessions did, from the records the kit's PCs send. Its variables `repo` (`owner/name`),
 `issue` and `role` (the machine) each start as `all`. Type `all` again to clear one; an empty box matches nothing.
@@ -38,7 +56,6 @@ What Claude Code and Codex sessions did, from the records the kit's PCs send. It
 - **The most expensive sessions:** the 20 highest in the window, with or without an issue.
 
 Costs are estimates at API prices, to compare sessions with each other. They aren't a bill.
-`src/setup/dashboard-agent-sessions.manifest.yaml` says when the dashboard fits, for a tool that picks one.
 
 ## Folders
 | Folder | Flux Kustomization | What |
@@ -47,7 +64,8 @@ Costs are estimates at API prices, to compare sessions with each other. They are
 | `src/release` | `observability` (never pruned) | SigNoz's chart 1.0.2, the generated collector values, the cluster collector, the network policies |
 | `src/agent` | `observability-agent` | The node agent |
 | `src/route` | `observability-route` | A private certificate authority, Traefik's default certificate for the cluster's LAN address, and `/signoz` |
-| `src/setup` | `observability-setup` | The setup Job: retention, the Editor account an MCP uses and its key, the Flux and Agent sessions dashboards, the `Claude views` list. A rerun changes nothing and ends `0 changes, 0 drift` |
+| `src/setup` | `observability-setup` | The setup Job: retention, the Editor account an MCP uses and its key, the Flux dashboard and the troubleshooting ones, the `Claude views` list. A rerun changes nothing and ends `0 changes, 0 drift` |
+| `src/templates` | (part of `observability-setup` and of the MCP's) | The troubleshooting dashboards and their manifests |
 
 Variables: `OBS_HOST` (the cluster's LAN address; the certificate and SigNoz's own links use it),
 `CLICKHOUSE_VOLUME_SIZE` (default 10Gi), `CLUSTER_NAME` (default continuo), `OBS_RETENTION_TRACES_DAYS` and

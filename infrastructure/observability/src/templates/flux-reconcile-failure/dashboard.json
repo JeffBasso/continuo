@@ -1,0 +1,454 @@
+{
+  "schemaVersion": "v6",
+  "name": "flux-reconcile-failure",
+  "tags": [
+    {
+      "key": "made-by",
+      "value": "continuo"
+    }
+  ],
+  "spec": {
+    "display": {
+      "name": "Flux reconcile failures",
+      "description": "One Kustomization or HelmRelease: its Ready state and revision, what it depends on, what the controllers and the cluster said about it, and how long it takes to reconcile."
+    },
+    "variables": [
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "kind",
+          "display": {
+            "name": "kind",
+            "description": "Kustomization or HelmRelease"
+          },
+          "allowAllValue": false,
+          "allowMultiple": false,
+          "plugin": {
+            "kind": "signoz/DynamicVariable",
+            "spec": {
+              "name": "kind",
+              "signal": "metrics"
+            }
+          }
+        }
+      },
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "name",
+          "display": {
+            "name": "name",
+            "description": "The object's name"
+          },
+          "allowAllValue": false,
+          "allowMultiple": false,
+          "plugin": {
+            "kind": "signoz/DynamicVariable",
+            "spec": {
+              "name": "name",
+              "signal": "metrics"
+            }
+          }
+        }
+      },
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "namespace",
+          "display": {
+            "name": "namespace",
+            "description": "The object's own namespace"
+          },
+          "allowAllValue": false,
+          "allowMultiple": false,
+          "plugin": {
+            "kind": "signoz/DynamicVariable",
+            "spec": {
+              "name": "namespace",
+              "signal": "metrics"
+            }
+          }
+        }
+      }
+    ],
+    "panels": {
+      "ready": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Ready state",
+            "description": "The object's readings, one a minute, by what Ready said (kit.flux.ready)."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {}
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "kit.flux.ready",
+                        "timeAggregation": "sum",
+                        "spaceAggregation": "sum"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "kind = $kind AND name = $name AND namespace = $namespace"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "ready",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "Ready: {{ready}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "revision": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Revision",
+            "description": "Each revision it was seen at in the window, with its Ready state."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TablePanel",
+            "spec": {
+              "formatting": {
+                "decimalPrecision": "0"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "scalar",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "kit.flux.ready",
+                        "timeAggregation": "sum",
+                        "spaceAggregation": "sum",
+                        "reduceTo": "sum"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "kind = $kind AND name = $name AND namespace = $namespace"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "revision",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "ready",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "limit": 50
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "dependencies": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "What it depends on",
+            "description": "Each object it depends on and that one's newest Ready state. Empty: it depends on nothing."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TablePanel",
+            "spec": {
+              "formatting": {
+                "decimalPrecision": "0"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "scalar",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/ClickHouseSQL",
+                  "spec": {
+                    "name": "A",
+                    "query": "WITH states AS\n(\n    SELECT\n        JSONExtractString(series.labels, 'kind') AS its_kind,\n        JSONExtractString(series.labels, 'name') AS its_name,\n        JSONExtractString(series.labels, 'namespace') AS its_namespace,\n        argMax(JSONExtractString(series.labels, 'ready'), samples.unix_milli) AS its_ready,\n        argMax(JSONExtractString(series.labels, 'revision'), samples.unix_milli) AS its_revision,\n        argMax(JSONExtractString(series.labels, 'depends_on'), samples.unix_milli) AS its_needs,\n        max(samples.unix_milli) AS seen_ms\n    FROM signoz_metrics.distributed_samples_v4 AS samples\n    INNER JOIN\n    (\n        SELECT DISTINCT fingerprint, labels\n        FROM signoz_metrics.distributed_time_series_v4\n        WHERE metric_name = 'kit.flux.ready'\n            AND unix_milli >= {{.start_timestamp_ms}} - 86400000 AND unix_milli < {{.end_timestamp_ms}}\n    ) AS series ON samples.fingerprint = series.fingerprint\n    WHERE samples.metric_name = 'kit.flux.ready'\n        AND samples.unix_milli >= {{.start_timestamp_ms}} AND samples.unix_milli < {{.end_timestamp_ms}}\n    GROUP BY its_kind, its_name, its_namespace\n)\nSELECT\n    its_name AS name,\n    its_ready AS ready,\n    its_revision AS revision,\n    its_namespace AS namespace,\n    toDateTime(intDiv(seen_ms, 1000), 'UTC') AS last_seen\nFROM states\nWHERE its_kind = {{.kind}} AND its_name != ''\n    AND has(splitByChar(',', ifNull((\n        SELECT any(its_needs) FROM states\n        WHERE its_kind = {{.kind}} AND its_name = {{.name}} AND its_namespace = {{.namespace}}), '')), its_name)\nORDER BY ready, name\nLIMIT 50"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "duration": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Reconcile time (p95)",
+            "description": "gotk_reconcile_duration_seconds for this object."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "s"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "gotk_reconcile_duration_seconds",
+                        "timeAggregation": "rate",
+                        "spaceAggregation": "p95"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "kind = $kind AND name = $name AND namespace = $namespace"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "name",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "controllers": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "What the controllers said",
+            "description": "Flux's controllers' lines that name the object, newest first."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/ListPanel",
+            "spec": {
+              "selectFields": [
+                {
+                  "name": "severity_text",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.pod.name",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "body",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "raw",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "logs",
+                    "filter": {
+                      "expression": "k8s.namespace.name = 'flux-system' AND NOT (kit.source = 'k8s-events') AND body CONTAINS $name"
+                    },
+                    "order": [
+                      {
+                        "key": {
+                          "name": "timestamp"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 100
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "events": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Events",
+            "description": "Events about the object, in its namespace, and in the namespace with its name, which is where most Kustomizations here put their objects."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/ListPanel",
+            "spec": {
+              "selectFields": [
+                {
+                  "name": "k8s.object.kind",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.object.name",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.event.reason",
+                  "fieldContext": "attribute",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "body",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "raw",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "logs",
+                    "filter": {
+                      "expression": "kit.source = 'k8s-events' AND (k8s.namespace.name = $namespace OR k8s.namespace.name = $name OR k8s.object.name = $name)"
+                    },
+                    "order": [
+                      {
+                        "key": {
+                          "name": "timestamp"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 100
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "layouts": [
+      {
+        "kind": "Grid",
+        "spec": {
+          "items": [
+            {
+              "x": 0,
+              "y": 0,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/ready"
+              }
+            },
+            {
+              "x": 6,
+              "y": 0,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/revision"
+              }
+            },
+            {
+              "x": 0,
+              "y": 6,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/dependencies"
+              }
+            },
+            {
+              "x": 6,
+              "y": 6,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/duration"
+              }
+            },
+            {
+              "x": 0,
+              "y": 12,
+              "width": 12,
+              "height": 7,
+              "content": {
+                "$ref": "#/spec/panels/controllers"
+              }
+            },
+            {
+              "x": 0,
+              "y": 19,
+              "width": 12,
+              "height": 7,
+              "content": {
+                "$ref": "#/spec/panels/events"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "duration": "1h",
+    "refreshInterval": "0s",
+    "links": []
+  }
+}

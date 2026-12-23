@@ -1,0 +1,18 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The telemetry MCP, and the manifests of the dashboards it picks from. Those live with the dashboards, in
+# infrastructure/observability, whose setup Job publishes them; a changed manifest restarts this service.
+resources:
+  - deployment.yaml
+  - service.yaml
+  - route.yaml
+  - policy.yaml
+  - ../../../infrastructure/observability/src/templates
+patches:
+  - patch: |     # the setup Job's, not this service's
+      $patch: delete
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: signoz-templates
+        namespace: observability

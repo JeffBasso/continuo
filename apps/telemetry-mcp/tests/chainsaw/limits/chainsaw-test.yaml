@@ -1,0 +1,67 @@
+# The MCP's ClickHouse account, telemetry_reader, asked directly: it reads the three telemetry databases and the two system
+# tables, and nothing else; it can't write or change its limits; a query that's too big fails, and ClickHouse stays up.
+# The password comes from its Secret, each query on stdin. No values needed.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: limits
+spec:
+  description: The account can't write, read other databases or change its limits, and a query that's too big fails cleanly.
+  timeouts:
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: telemetry_reader reads its tables and can't do anything else
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n flux-system wait --for=condition=Ready kustomization/telemetry-mcp --timeout=300s >/dev/null
+              kubectl -n observability delete pod chainsaw-mcp-reader --ignore-not-found >/dev/null
+              kubectl -n observability apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: chainsaw-mcp-reader}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: ch
+                    image: docker.io/clickhouse/clickhouse-server:25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a
+                    command: ["sleep", "1800"]
+                    env:
+                      - {name: HOME, value: /tmp}
+                      - {name: CLICKHOUSE_USER, value: telemetry_reader}
+                      - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: clickhouse-reader, key: password}}}
+                    resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+                    volumeMounts: [{name: tmp, mountPath: /tmp}]
+                volumes: [{name: tmp, emptyDir: {}}]
+              EOF
+              kubectl -n observability wait --for=condition=Ready pod/chainsaw-mcp-reader --timeout=180s >/dev/null
+              q() { printf '%s' "$1" | kubectl -n observability exec -i chainsaw-mcp-reader -- clickhouse-client --host signoz-clickhouse --format TSV 2>&1; }
+              restarts() { kubectl -n observability get pods -l app.kubernetes.io/component=clickhouse -o jsonpath='{.items[*].status.containerStatuses[*].restartCount}'; }
+              before="$(restarts)"
+              for t in signoz_logs.distributed_logs_v2 signoz_traces.distributed_signoz_index_v3 signoz_metrics.distributed_samples_v4 system.disks system.parts; do
+                out="$(q "SELECT count() FROM $t")" || { echo "✖ it can't read $t: $out"; exit 1; }
+              done
+              echo "✔ it reads the three databases and the two system tables"
+              # refused <what> <error> <query>: the query must fail with that ClickHouse error, not for another reason
+              refused() {
+                if out="$(q "$3")"; then echo "✖ $1 worked"; exit 1; fi
+                case "$out" in *"$2"*) echo "✔ $1: $2" ;; *) echo "✖ $1 failed, but not with $2: $out"; exit 1 ;; esac
+              }
+              refused "reading SigNoz's metadata database" ACCESS_DENIED "SELECT count() FROM signoz_metadata.distributed_attributes_metadata"
+              refused "reading the query log" ACCESS_DENIED "SELECT count() FROM system.query_log"
+              refused "deleting logs" ACCESS_DENIED "TRUNCATE TABLE signoz_logs.logs_v2"
+              refused "raising its memory limit" READONLY "SELECT 1 SETTINGS max_memory_usage = 4000000000"
+              refused "raising its time limit" READONLY "SET max_execution_time = 600"
+              refused "a reply of too many rows" TOO_MANY_ROWS_OR_BYTES "SELECT arrayJoin(range(5000)) FROM system.disks"
+              refused "a query that needs too much memory" MEMORY_LIMIT_EXCEEDED "SELECT length(groupArray(toString(n))) FROM (SELECT arrayJoin(range(50000000)) AS n FROM system.disks)"
+              [ "$(q 'SELECT 1 FROM system.disks LIMIT 1')" = 1 ] || { echo "✖ ClickHouse doesn't answer after those"; exit 1; }
+              [ "$(restarts)" = "$before" ] || { echo "✖ ClickHouse restarted ($before, then $(restarts))"; exit 1; }
+              echo "✔ ClickHouse still answers, with no restart"
+      finally:
+        - script:
+            content: kubectl -n observability delete pod chainsaw-mcp-reader --wait=false --ignore-not-found >/dev/null

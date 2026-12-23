@@ -1,0 +1,17 @@
+# /telemetry on Traefik's websecure entry point only, with the certificate observability's route sets up. One exact path:
+# the health check isn't reachable from outside. The service itself asks for the token.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: telemetry-mcp
+  namespace: observability
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Path(`/telemetry`)
+      services:
+        - name: telemetry-mcp
+          port: 8080
+  tls: {}

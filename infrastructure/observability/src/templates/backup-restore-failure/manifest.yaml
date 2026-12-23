@@ -1,0 +1,12 @@
+name: backup-restore-failure
+title: Backup and restore failures
+fits:
+  services: ["*"]
+  namespaces: [garage, postgres, postgres-drill, cnpg-system, longhorn-system]
+  error_types: [backup_failed, wal_archive_stalled, drill_failed, stick_copy_stale, volume_full]
+  signals: [logs, metrics]
+use_when: A postgres or USB stick alert issue opens, a backup is late, or a drill fails.
+not_for: A database or storage pod that restarts (pod-crash-oom).
+variables:
+  component: {required: true}      # postgres, longhorn, garage or stick
+window: {before: 26h, after: 1h}   # takes in the last nightly run

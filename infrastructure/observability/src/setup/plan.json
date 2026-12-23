@@ -1,5 +1,13 @@
 {
   "account": "claude-views",
-  "dashboards": ["dashboard-flux.json", "dashboard-agent-sessions.json"],
+  "dashboards": [
+    "dashboard-flux.json",
+    "trace-view.json",
+    "agent-sessions.json",
+    "backup-restore-failure.json",
+    "flux-reconcile-failure.json",
+    "pod-crash-oom.json",
+    "slow-or-failing-requests.json"
+  ],
   "view": {"name": "Claude views", "data": {"version": "v1", "query": "claude-view EXISTS", "sort": "updated_at", "order": "desc"}}
 }

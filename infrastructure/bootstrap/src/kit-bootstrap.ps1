@@ -5703,6 +5703,40 @@ function Test-KbMcpPods([hashtable]$Files) {
     return (New-KbPending $r.Reason)
 }
 
+# ---- The telemetry MCP: the installed kit sets this PC's bridge to it up, by the same rules as the entries
+# above. Without the kit on this PC there is no bridge, so there is no step. The kit's own program does the work.
+function Get-KbTelemetryKit {
+    $toml = Join-Path $env:LOCALAPPDATA 'build-kit\config.toml'
+    if (-not (Test-Path -LiteralPath $toml)) { return $null }
+    $m = [regex]::Match([IO.File]::ReadAllText($toml), '(?m)^root\s*=\s*("(?:[^"\\\r\n]|\\.)*")\s*$')
+    if (-not $m.Success) { return $null }
+    $kit = Join-Path ([string](ConvertFrom-KbJson "{`"root`": $($m.Groups[1].Value)}")['root']) 'tools\pcb-design-kit'
+    if (Test-Path -LiteralPath (Join-Path $kit 'kit\telemetry_mcp\register.py')) { return $kit }
+    return $null
+}
+
+function Get-KbUv { return [string]@(Get-Command -Name 'uv' -CommandType Application -ErrorAction SilentlyContinue)[0].Source }
+
+function Invoke-KbTelemetry([switch]$Check) {
+    $t = $script:KbTelemetry
+    $uv = Get-KbUv
+    if (-not $uv) { return (New-KbPending 'uv is not on PATH: run Update kit') }
+    $a = @('run', '--locked', '--project', $t.Kit, 'python', '-P', '-m', 'kit.telemetry_mcp', 'register', '--env', $t.Environment, '--kubeconfig', $t.Kubeconfig)
+    if ($Check) { $a += '--check' }
+    $r = Invoke-KbProcess -FilePath $uv -ArgumentList $a -TimeoutSec 300
+    $line = @(([string]$r.Out) -split "`r?`n" | Where-Object { $_.StartsWith('{') }) | Select-Object -Last 1
+    if (-not $line) { return (New-KbPending "the kit's register command failed (exit $($r.Exit))") }
+    $j = ConvertFrom-KbJson $line
+    if ([string]$j['state'] -in 'done', 'todo') { return [string]$j['state'] }
+    return @{ State = [string]$j['state']; Reason = [string]$j['reason'] }
+}
+
+function Set-KbTelemetry {
+    $r = Invoke-KbTelemetry
+    if ($r -is [hashtable]) { throw $r.Reason }
+    if ($script:KbTelemetry.Environment -eq 'prod') { Write-KbLine info 'Claude Code has telemetry in its next session, and Claude Desktop the next time it starts' }
+}
+
 # ---- The steps
 # One target per run, so the steps read its files from $script:KbMcp (no closures: a closure's scriptblock
 # can't see the built file's script-scope functions).
@@ -5722,12 +5756,15 @@ function Test-KbMcpToml {
 function Get-KbMcpSteps([hashtable]$Config, [string]$Target, [string]$Kubeconfig) {
     $script:KbMcp = Get-KbMcpFiles -Target $Target -Kubeconfig $Kubeconfig
     $n = $script:KbMcp.Name
+    $kit = if ($Config.Throwaway) { $null } else { Get-KbTelemetryKit }
+    $script:KbTelemetry = @{ Kit = $kit; Kubeconfig = $Kubeconfig; Environment = $(if ($Config.Environment) { [string]$Config.Environment } else { 'test' }) }
     return @(
         (New-KbStep -Name 'MCP server' -Phase mcp -Check { Test-KbMcpBinary } -Do { $null = Save-KbDownload -Pin (Get-KbPins).'kubernetes-mcp-server' -Name 'kubernetes-mcp-server.exe' -Directory (Get-KbPaths).Bin })
         (New-KbStep -Name "MCP config $n.toml" -Phase mcp -Check { Test-KbMcpToml } -Do { Write-KbTextFile -Path $script:KbMcp.Toml -Text (Get-KbMcpTomlText $script:KbMcp.Kubeconfig) })
         (New-KbStep -Name 'MCP pod check' -Phase mcp -Check { Test-KbMcpPods $script:KbMcp } -Do { })
         (New-KbStep -Name "Claude Code $n" -Phase mcp -Check { Test-KbClaudeCode $script:KbMcp } -Do { Add-KbClaudeCode $script:KbMcp })
         (New-KbStep -Name "Claude Desktop $n" -Phase mcp -Check { Test-KbDesktop $script:KbMcp } -Do { Set-KbDesktop $script:KbMcp })
+        if ($kit) { New-KbStep -Name 'Telemetry MCP' -Phase mcp -Check { Invoke-KbTelemetry -Check } -Do { Set-KbTelemetry } }
     )
 }
 

@@ -1,0 +1,494 @@
+{
+  "schemaVersion": "v6",
+  "name": "trace-view",
+  "tags": [
+    {
+      "key": "made-by",
+      "value": "continuo"
+    }
+  ],
+  "spec": {
+    "display": {
+      "name": "Trace view",
+      "description": "One trace: its spans in order and every log line that carries its id, with its service's requests, errors, times, CPU and memory around it. Without a trace id, the two lists stay empty."
+    },
+    "variables": [
+      {
+        "kind": "TextVariable",
+        "spec": {
+          "name": "trace_id",
+          "display": {
+            "name": "trace_id",
+            "description": "32 letters and digits, or none"
+          },
+          "value": "none"
+        }
+      },
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "service",
+          "display": {
+            "name": "service",
+            "description": "The service's name"
+          },
+          "allowAllValue": false,
+          "allowMultiple": false,
+          "plugin": {
+            "kind": "signoz/DynamicVariable",
+            "spec": {
+              "name": "service.name",
+              "signal": "all"
+            }
+          }
+        }
+      }
+    ],
+    "panels": {
+      "spans": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "The trace's spans",
+            "description": "In order. Click one for SigNoz's own waterfall of the trace."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/ListPanel",
+            "spec": {
+              "selectFields": [
+                {
+                  "name": "service.name",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "name",
+                  "fieldContext": "span",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "duration_nano",
+                  "fieldContext": "span",
+                  "fieldDataType": "number"
+                },
+                {
+                  "name": "response_status_code",
+                  "fieldContext": "span",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "has_error",
+                  "fieldContext": "span",
+                  "fieldDataType": "bool"
+                },
+                {
+                  "name": "error.type",
+                  "fieldContext": "attribute",
+                  "fieldDataType": "string"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "raw",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "traces",
+                    "filter": {
+                      "expression": "trace_id = $trace_id"
+                    },
+                    "order": [
+                      {
+                        "key": {
+                          "name": "timestamp"
+                        },
+                        "direction": "asc"
+                      }
+                    ],
+                    "limit": 200
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "lines": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Its log lines",
+            "description": "Every line with the trace's id, newest first."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/ListPanel",
+            "spec": {
+              "selectFields": [
+                {
+                  "name": "severity_text",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "service.name",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "body",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "raw",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "logs",
+                    "filter": {
+                      "expression": "trace_id = $trace_id"
+                    },
+                    "order": [
+                      {
+                        "key": {
+                          "name": "timestamp"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 200
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "requests": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Requests and errors",
+            "description": "Requests a second, and those that failed."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {}
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/CompositeQuery",
+                  "spec": {
+                    "queries": [
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "A",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "rate()",
+                              "alias": "all"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "requests"
+                        }
+                      },
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "B",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "rateIf(has_error = true)",
+                              "alias": "failed"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "errors"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "times": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Request times",
+            "description": "The 50th, 95th and 99th percentile."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "ns"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/CompositeQuery",
+                  "spec": {
+                    "queries": [
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "A",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "p50(duration_nano)",
+                              "alias": "p50"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "p50"
+                        }
+                      },
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "B",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "p95(duration_nano)",
+                              "alias": "p95"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "p95"
+                        }
+                      },
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "C",
+                          "signal": "traces",
+                          "aggregations": [
+                            {
+                              "expression": "p99(duration_nano)",
+                              "alias": "p99"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "service.name = $service AND (kind_string = 'Server' OR parent_span_id = '')"
+                          },
+                          "legend": "p99"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cpu": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Its pods' CPU",
+            "description": "Cores used by the pods with the service's name in theirs."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {}
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "k8s.pod.cpu.usage",
+                        "timeAggregation": "avg",
+                        "spaceAggregation": "sum"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "k8s.pod.name CONTAINS $service"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "k8s.pod.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{k8s.pod.name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "memory": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Its pods' memory",
+            "description": "Working set of the pods with the service's name in theirs."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "By"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "k8s.pod.memory.working_set",
+                        "timeAggregation": "max",
+                        "spaceAggregation": "sum"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "k8s.pod.name CONTAINS $service"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "k8s.pod.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{k8s.pod.name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "layouts": [
+      {
+        "kind": "Grid",
+        "spec": {
+          "items": [
+            {
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/spans"
+              }
+            },
+            {
+              "x": 0,
+              "y": 8,
+              "width": 12,
+              "height": 7,
+              "content": {
+                "$ref": "#/spec/panels/lines"
+              }
+            },
+            {
+              "x": 0,
+              "y": 15,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/requests"
+              }
+            },
+            {
+              "x": 6,
+              "y": 15,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/times"
+              }
+            },
+            {
+              "x": 0,
+              "y": 21,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/cpu"
+              }
+            },
+            {
+              "x": 6,
+              "y": 21,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/memory"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "duration": "30m",
+    "refreshInterval": "0s",
+    "links": []
+  }
+}

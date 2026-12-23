@@ -1,0 +1,13 @@
+name: trace-view
+title: Trace view
+fits:
+  services: ["*"]
+  namespaces: ["*"]
+  error_types: ["*"]
+  signals: [traces, logs, metrics]
+use_when: You have a trace id, or nothing more specific fits.
+not_for: A service with many failing requests and no trace picked yet (slow-or-failing-requests).
+variables:
+  trace_id: {required: false, default: none}
+  service: {required: true}
+window: {before: 15m, after: 15m}

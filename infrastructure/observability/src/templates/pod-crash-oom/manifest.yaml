@@ -1,0 +1,14 @@
+name: pod-crash-oom
+title: Pod crash or out of memory
+fits:
+  services: ["*"]
+  namespaces: ["*"]
+  error_types: [crash_loop, oom_killed, image_pull, probe_failed, evicted]
+  signals: [logs, metrics]
+use_when: A pod restarts, won't start, or was killed.
+not_for: A service that runs but answers with errors or too slowly (slow-or-failing-requests).
+variables:
+  namespace: {required: true}
+  pod: {required: true}
+  container: {required: false, default: "*"}
+window: {before: 30m, after: 10m}

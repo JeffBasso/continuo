@@ -1,0 +1,680 @@
+{
+  "schemaVersion": "v6",
+  "name": "pod-crash-oom",
+  "tags": [
+    {
+      "key": "made-by",
+      "value": "continuo"
+    }
+  ],
+  "spec": {
+    "display": {
+      "name": "Pod crash or out of memory",
+      "description": "One pod: restarts and why its containers last stopped, memory against the limit, CPU, its events, its last log lines, and the node's free memory and disk."
+    },
+    "variables": [
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "namespace",
+          "display": {
+            "name": "namespace",
+            "description": "The pod's namespace"
+          },
+          "allowAllValue": false,
+          "allowMultiple": false,
+          "plugin": {
+            "kind": "signoz/DynamicVariable",
+            "spec": {
+              "name": "k8s.namespace.name",
+              "signal": "all"
+            }
+          }
+        }
+      },
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "pod",
+          "display": {
+            "name": "pod",
+            "description": "The pod's name"
+          },
+          "allowAllValue": false,
+          "allowMultiple": false,
+          "plugin": {
+            "kind": "signoz/DynamicVariable",
+            "spec": {
+              "name": "k8s.pod.name",
+              "signal": "all"
+            }
+          }
+        }
+      },
+      {
+        "kind": "ListVariable",
+        "spec": {
+          "name": "container",
+          "display": {
+            "name": "container",
+            "description": "Its containers, or all"
+          },
+          "allowAllValue": true,
+          "allowMultiple": true,
+          "plugin": {
+            "kind": "signoz/DynamicVariable",
+            "spec": {
+              "name": "k8s.container.name",
+              "signal": "all"
+            }
+          }
+        }
+      }
+    ],
+    "panels": {
+      "restarts": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Restarts",
+            "description": "Each container's restart count."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {}
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "k8s.container.restarts",
+                        "timeAggregation": "latest",
+                        "spaceAggregation": "max"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "k8s.namespace.name = $namespace AND k8s.pod.name = $pod AND k8s.container.name IN $container"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "k8s.container.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{k8s.container.name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "last-exit": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Last exit reason",
+            "description": "Why each container last stopped (OOMKilled, Error, Completed), with its restart count. Empty: it hasn't stopped."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TablePanel",
+            "spec": {
+              "formatting": {
+                "decimalPrecision": "0"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "scalar",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "k8s.container.restarts",
+                        "timeAggregation": "latest",
+                        "spaceAggregation": "max",
+                        "reduceTo": "last"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "k8s.namespace.name = $namespace AND k8s.pod.name = $pod AND k8s.container.name IN $container AND k8s.container.status.last_terminated_reason EXISTS"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "k8s.container.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "k8s.container.status.last_terminated_reason",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "limit": 50
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "memory": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Memory against its limit",
+            "description": "Each container's working set, and its limit."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "By"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/CompositeQuery",
+                  "spec": {
+                    "queries": [
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "A",
+                          "signal": "metrics",
+                          "aggregations": [
+                            {
+                              "metricName": "container.memory.working_set",
+                              "timeAggregation": "max",
+                              "spaceAggregation": "max"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "k8s.namespace.name = $namespace AND k8s.pod.name = $pod AND k8s.container.name IN $container"
+                          },
+                          "groupBy": [
+                            {
+                              "name": "k8s.container.name",
+                              "fieldContext": "resource",
+                              "fieldDataType": "string"
+                            }
+                          ],
+                          "legend": "{{k8s.container.name}}"
+                        }
+                      },
+                      {
+                        "type": "builder_query",
+                        "spec": {
+                          "name": "B",
+                          "signal": "metrics",
+                          "aggregations": [
+                            {
+                              "metricName": "k8s.container.memory_limit",
+                              "timeAggregation": "latest",
+                              "spaceAggregation": "max"
+                            }
+                          ],
+                          "filter": {
+                            "expression": "k8s.namespace.name = $namespace AND k8s.pod.name = $pod AND k8s.container.name IN $container"
+                          },
+                          "groupBy": [
+                            {
+                              "name": "k8s.container.name",
+                              "fieldContext": "resource",
+                              "fieldDataType": "string"
+                            }
+                          ],
+                          "legend": "{{k8s.container.name}} limit"
+                        }
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "cpu": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "CPU",
+            "description": "Cores used by each container."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {}
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "container.cpu.usage",
+                        "timeAggregation": "avg",
+                        "spaceAggregation": "sum"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "k8s.namespace.name = $namespace AND k8s.pod.name = $pod AND k8s.container.name IN $container"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "k8s.container.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{k8s.container.name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "waiting": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Why it isn't running",
+            "description": "Reasons the containers gave while waiting or stopped, such as CrashLoopBackOff or ImagePullBackOff: the most containers that gave each one at once."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TablePanel",
+            "spec": {
+              "formatting": {
+                "decimalPrecision": "0"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "scalar",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "k8s.container.status.reason",
+                        "timeAggregation": "max",
+                        "spaceAggregation": "sum",
+                        "reduceTo": "max"
+                      }
+                    ],
+                    "filter": {
+                      "expression": "k8s.namespace.name = $namespace AND k8s.pod.name = $pod AND k8s.container.name IN $container"
+                    },
+                    "groupBy": [
+                      {
+                        "name": "k8s.container.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      },
+                      {
+                        "name": "k8s.container.status.reason",
+                        "fieldContext": "attribute",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "limit": 50
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "events": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "The pod's events",
+            "description": "Newest first: pulls, probes, kills, evictions."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/ListPanel",
+            "spec": {
+              "selectFields": [
+                {
+                  "name": "k8s.object.kind",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.object.name",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.event.reason",
+                  "fieldContext": "attribute",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "body",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "raw",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "logs",
+                    "filter": {
+                      "expression": "kit.source = 'k8s-events' AND k8s.namespace.name = $namespace AND k8s.object.name = $pod"
+                    },
+                    "order": [
+                      {
+                        "key": {
+                          "name": "timestamp"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 100
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "lines": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "Its last log lines",
+            "description": "Newest first. What it said before each restart is just before that restart's time. A container off the allowlist shows its level and time only."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/ListPanel",
+            "spec": {
+              "selectFields": [
+                {
+                  "name": "severity_text",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "k8s.container.name",
+                  "fieldContext": "resource",
+                  "fieldDataType": "string"
+                },
+                {
+                  "name": "body",
+                  "fieldContext": "log",
+                  "fieldDataType": "string"
+                }
+              ]
+            }
+          },
+          "queries": [
+            {
+              "kind": "raw",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "logs",
+                    "filter": {
+                      "expression": "k8s.namespace.name = $namespace AND k8s.pod.name = $pod AND k8s.container.name IN $container AND NOT (kit.source = 'k8s-events')"
+                    },
+                    "order": [
+                      {
+                        "key": {
+                          "name": "timestamp"
+                        },
+                        "direction": "desc"
+                      }
+                    ],
+                    "limit": 100
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "node-memory": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "The node's free memory",
+            "description": "Memory each node still had."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "By"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "k8s.node.memory.available",
+                        "timeAggregation": "min",
+                        "spaceAggregation": "min"
+                      }
+                    ],
+                    "groupBy": [
+                      {
+                        "name": "k8s.node.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{k8s.node.name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      },
+      "node-disk": {
+        "kind": "Panel",
+        "spec": {
+          "display": {
+            "name": "The node's free disk",
+            "description": "Space left on each node's own filesystem."
+          },
+          "links": [],
+          "plugin": {
+            "kind": "signoz/TimeSeriesPanel",
+            "spec": {
+              "formatting": {
+                "unit": "By"
+              }
+            }
+          },
+          "queries": [
+            {
+              "kind": "time_series",
+              "spec": {
+                "name": "A",
+                "plugin": {
+                  "kind": "signoz/BuilderQuery",
+                  "spec": {
+                    "name": "A",
+                    "signal": "metrics",
+                    "aggregations": [
+                      {
+                        "metricName": "k8s.node.filesystem.available",
+                        "timeAggregation": "min",
+                        "spaceAggregation": "min"
+                      }
+                    ],
+                    "groupBy": [
+                      {
+                        "name": "k8s.node.name",
+                        "fieldContext": "resource",
+                        "fieldDataType": "string"
+                      }
+                    ],
+                    "legend": "{{k8s.node.name}}"
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    },
+    "layouts": [
+      {
+        "kind": "Grid",
+        "spec": {
+          "items": [
+            {
+              "x": 0,
+              "y": 0,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/restarts"
+              }
+            },
+            {
+              "x": 6,
+              "y": 0,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/last-exit"
+              }
+            },
+            {
+              "x": 0,
+              "y": 6,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/memory"
+              }
+            },
+            {
+              "x": 6,
+              "y": 6,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/cpu"
+              }
+            },
+            {
+              "x": 0,
+              "y": 12,
+              "width": 12,
+              "height": 5,
+              "content": {
+                "$ref": "#/spec/panels/waiting"
+              }
+            },
+            {
+              "x": 0,
+              "y": 17,
+              "width": 12,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/events"
+              }
+            },
+            {
+              "x": 0,
+              "y": 23,
+              "width": 12,
+              "height": 8,
+              "content": {
+                "$ref": "#/spec/panels/lines"
+              }
+            },
+            {
+              "x": 0,
+              "y": 31,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/node-memory"
+              }
+            },
+            {
+              "x": 6,
+              "y": 31,
+              "width": 6,
+              "height": 6,
+              "content": {
+                "$ref": "#/spec/panels/node-disk"
+              }
+            }
+          ]
+        }
+      }
+    ],
+    "duration": "30m",
+    "refreshInterval": "0s",
+    "links": []
+  }
+}

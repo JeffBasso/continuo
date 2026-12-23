@@ -1,0 +1,76 @@
+# After a request to hello's /fail, top_errors names it: the group, a trace id that trace_summary finds, and the template
+# that fits, in at most 2 KB. view_link then gives a link to a dashboard that exists. No values needed but OBS_HOST.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: errors
+spec:
+  description: After /fail, top_errors gives the group, a real trace id and the right template, in under 2 KB.
+  timeouts:
+    exec: 10m
+    cleanup: 2m
+  steps:
+    - name: a failed request is found, with its trace and its template
+      try:
+        - script:
+            env:
+              - name: OBS_HOST
+                value: ($values.OBS_HOST || '127.0.0.1')
+            content: |
+              set -eu
+              kubectl -n flux-system wait --for=condition=Ready kustomization/telemetry-mcp --timeout=300s >/dev/null
+              work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT; umask 077
+              kubectl -n kube-system get secret observability-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > "$work/ca.crt"
+              ip="$(kubectl -n kube-system get svc traefik -o jsonpath='{.spec.clusterIP}')"
+              printf 'Authorization: Bearer %s\n' "$(kubectl -n observability get secret telemetry-mcp -o jsonpath='{.data.token}' | base64 -d)" > "$work/token"
+              # tool <name> <arguments>: the reply's text; fails when the tool refused
+              tool() {
+                jq -n --arg n "$1" --argjson a "$2" '{jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: $n, arguments: $a}}' > "$work/ask"
+                curl -s -m 60 --cacert "$work/ca.crt" --connect-to "$OBS_HOST:443:$ip:443" -H "@$work/token" \
+                  -H 'Content-Type: application/json' -d "@$work/ask" "https://$OBS_HOST/telemetry" > "$work/reply" || true
+                jq -r '.result.content[0].text // .error.message' "$work/reply"
+                [ "$(jq -r '.result.isError' "$work/reply")" = false ]
+              }
+              kubectl -n hello delete pod chainsaw-mcp-fail --ignore-not-found >/dev/null
+              kubectl -n hello apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: chainsaw-mcp-fail}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: probe
+                    image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+                    command: ["sh", "-c", "for i in 1 2 3; do wget -qO- -T 10 http://hello.hello.svc/fail >/dev/null 2>&1; done; true"]
+                    resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+              EOF
+              found=""; trace=""
+              for _ in $(seq 1 36); do
+                found="$(tool top_errors '{"service":"hello","window":"15m"}' || true)"
+                trace="$(printf '%s\n' "$found" | grep -oE '[0-9a-f]{32}' | head -n 1 || true)"
+                [ -n "$trace" ] && break
+                sleep 5
+              done
+              [ -n "$trace" ] || { echo "✖ top_errors gave no trace id for hello within 3 minutes: $found"; exit 1; }
+              case "$found" in *slow-or-failing-requests*) ;; *) echo "✖ it doesn't name the template that fits: $found"; exit 1 ;; esac
+              size="$(printf '%s' "$found" | wc -c)"
+              [ "$size" -le 2048 ] || { echo "✖ the reply is $size bytes, want at most 2048"; exit 1; }
+              echo "✔ top_errors gives the group, trace $trace and slow-or-failing-requests in $size bytes"
+              tree=""     # the log line can be there first: hello sends its spans in batches, by another way
+              for _ in $(seq 1 24); do
+                tree="$(tool trace_summary "{\"trace_id\":\"$trace\"}" || true)"
+                case "$tree" in *"[hello]"*) break ;; esac
+                sleep 5
+              done
+              case "$tree" in *"[hello]"*) echo "✔ trace_summary finds that trace" ;; *) echo "✖ trace_summary shows no span of hello within 2 minutes: $tree"; exit 1 ;; esac
+              link="$(tool view_link '{"template":"slow-or-failing-requests","variables":{"service":"hello"},"reason":"hello answers with errors"}')" ||
+                { echo "✖ view_link: $link"; exit 1; }
+              case "$link" in "https://$OBS_HOST/signoz/dashboard/"*) echo "✔ view_link gives a dashboard of this cluster" ;; *) echo "✖ view_link: $link"; exit 1 ;; esac
+              status="$(tool telemetry_status '{}')" || { echo "✖ telemetry_status: $status"; exit 1; }
+              echo "✔ telemetry_status answers"
+      finally:
+        - script:
+            content: kubectl -n hello delete pod chainsaw-mcp-fail --wait=false --ignore-not-found >/dev/null

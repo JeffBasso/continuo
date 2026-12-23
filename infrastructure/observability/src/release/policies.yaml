@@ -14,14 +14,17 @@ spec:
   egress:
     - {}
 ---
-# DNS, the API server (the operator, the collector, the setup and keys Jobs), and each other.
+# DNS, the API server (the operator, the collector, the setup and keys Jobs), and each other. All but the telemetry MCP,
+# which answers people from outside: it has a narrower policy of its own (apps/telemetry-mcp), and policies only add up.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
   name: within
   namespace: observability
 spec:
-  endpointSelector: {}
+  endpointSelector:
+    matchExpressions:
+      - {key: app.kubernetes.io/name, operator: NotIn, values: [telemetry-mcp]}
   ingress:
     - fromEndpoints:
         - matchLabels:

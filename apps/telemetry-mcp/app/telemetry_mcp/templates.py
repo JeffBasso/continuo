@@ -104,16 +104,26 @@ def load(folder: Path) -> list[Manifest]:
     return found
 
 
+def _every(rule: dict) -> bool:
+    """Whether a variable can stand for every value. SigNoz has that for a multi-select list only."""
+    return rule.get("default") == ANY
+
+
 def problems(manifest: Manifest, dashboard: dict) -> list[str]:
-    """What differs between a manifest and its dashboard: the name, and the variables' names both ways."""
+    """What differs between a manifest and its dashboard: the name, the variables' names both ways, and which of them
+    can be every value."""
     found = []
     if dashboard.get("name") != manifest.name:
         found.append(f"the manifest is named {manifest.name}, its dashboard {dashboard.get('name')}")
-    shown = {v["spec"]["name"] for v in dashboard["spec"].get("variables") or []}
+    shown = {v["spec"]["name"]: v["spec"] for v in dashboard["spec"].get("variables") or []}
     found += [f"variable {name} is in the manifest, not in the dashboard"
-              for name in sorted(manifest.variables.keys() - shown)]
+              for name in sorted(manifest.variables.keys() - shown.keys())]
     found += [f"variable {name} is in the dashboard, not in the manifest"
-              for name in sorted(shown - manifest.variables.keys())]
+              for name in sorted(shown.keys() - manifest.variables.keys())]
+    found += [f"variable {name} defaults to {ANY} in the manifest, so it must be a multi-select with all in the dashboard, "
+              "and only then" for name in sorted(shown.keys() & manifest.variables.keys())
+              if {bool(shown[name].get("allowAllValue")), bool(shown[name].get("allowMultiple"))}
+              != {_every(manifest.variables[name])}]
     return found
 
 
@@ -176,8 +186,12 @@ def link(base_url: str, dashboard_id: str, manifest: Manifest, values: dict[str,
         if not isinstance(value, str):
             raise Refused(f"The variable {name} must be text.")
         value = value or rule.get("default", "")
-        if value:
-            filled[name] = ALL_VALUES if value == ANY else value
+        if value and _every(rule):      # SigNoz puts a multi-select that a link gives as plain text back to all
+            filled[name] = ALL_VALUES if value == ANY else [value]
+        elif value == ANY:
+            raise Refused(f"The variable {name} takes one value, not every one.")
+        elif value:
+            filled[name] = value
         elif rule["required"]:
             raise Refused(f"{manifest.name} needs the variable {name}.")
     query = urlencode({"variables": json.dumps(filled, ensure_ascii=False, separators=(",", ":")),

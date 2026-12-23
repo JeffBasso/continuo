@@ -530,7 +530,7 @@ spec:
     substitute:
       OBS_HOST: "127.0.0.1"
 ---
-# SigNoz's settings, its Editor account and the Flux dashboard (signoz-setup); retention values live here.
+# SigNoz's settings, its Editor account and the dashboards (signoz-setup); retention values live here.
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
@@ -553,3 +553,26 @@ spec:
       OBS_RETENTION_TRACES_DAYS: "7"
       OBS_RETENTION_LOGS_DAYS: "7"
       OBS_RETENTION_METRICS_DAYS: "30"
+---
+# The telemetry MCP, at /telemetry: after the stack it reads, the Job that makes its SigNoz key, and the certificate.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: telemetry-mcp
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: observability
+    - name: observability-setup
+    - name: observability-route
+  interval: 1h
+  timeout: 10m
+  path: ./apps/telemetry-mcp/src
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      OBS_HOST: "127.0.0.1"

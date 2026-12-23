@@ -102,6 +102,16 @@ spec:
                   - set(attributes["revision"], "")
                   - set(attributes["revision"], body["status"]["lastAppliedRevision"]) where body["kind"] == "Kustomization"
                   - set(attributes["revision"], body["status"]["lastAttemptedRevision"]) where body["kind"] == "HelmRelease"
+                  # What it depends on, by name: at most eight, joined by commas.
+                  - set(attributes["depends_on"], "")
+                  - set(attributes["depends_on"], body["spec"]["dependsOn"][0]["name"]) where body["spec"]["dependsOn"][0]["name"] != nil
+                  - set(attributes["depends_on"], Concat([attributes["depends_on"], body["spec"]["dependsOn"][1]["name"]], ",")) where body["spec"]["dependsOn"][1]["name"] != nil
+                  - set(attributes["depends_on"], Concat([attributes["depends_on"], body["spec"]["dependsOn"][2]["name"]], ",")) where body["spec"]["dependsOn"][2]["name"] != nil
+                  - set(attributes["depends_on"], Concat([attributes["depends_on"], body["spec"]["dependsOn"][3]["name"]], ",")) where body["spec"]["dependsOn"][3]["name"] != nil
+                  - set(attributes["depends_on"], Concat([attributes["depends_on"], body["spec"]["dependsOn"][4]["name"]], ",")) where body["spec"]["dependsOn"][4]["name"] != nil
+                  - set(attributes["depends_on"], Concat([attributes["depends_on"], body["spec"]["dependsOn"][5]["name"]], ",")) where body["spec"]["dependsOn"][5]["name"] != nil
+                  - set(attributes["depends_on"], Concat([attributes["depends_on"], body["spec"]["dependsOn"][6]["name"]], ",")) where body["spec"]["dependsOn"][6]["name"] != nil
+                  - set(attributes["depends_on"], Concat([attributes["depends_on"], body["spec"]["dependsOn"][7]["name"]], ",")) where body["spec"]["dependsOn"][7]["name"] != nil
                   - set(body, "")
         connectors:
           count/flux:
@@ -114,6 +124,7 @@ spec:
                   - {key: namespace}
                   - {key: ready}
                   - {key: revision}
+                  - {key: depends_on}
         extensions:
           zpages: null
           pprof: null

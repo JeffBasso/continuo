@@ -316,7 +316,7 @@ spec:
     - kustomize:
         patches:
           # telemetry_reader, the telemetry MCP's account: ClickHouse's own users file, the hash only, its limits in the
-          # profile above. Nothing can widen it at run time.
+          # profile above, and the only things it may read. Nothing can widen it at run time.
           - target: {kind: ClickHouseInstallation}
             patch: |
               - op: add
@@ -328,6 +328,14 @@ spec:
               - op: add
                 path: /spec/configuration/users/telemetry_reader~1networks~1ip
                 value: ["0.0.0.0/0", "::/0"]
+              - op: add
+                path: /spec/configuration/users/telemetry_reader~1grants~1query
+                value:
+                  - GRANT SELECT ON signoz_logs.*
+                  - GRANT SELECT ON signoz_traces.*
+                  - GRANT SELECT ON signoz_metrics.*
+                  - GRANT SELECT ON system.disks
+                  - GRANT SELECT ON system.parts
               - op: add
                 path: /spec/templates/volumeClaimTemplates/0/metadata
                 value:

@@ -1,4 +1,4 @@
-# Runs signoz_setup.py against SigNoz's API: retention, the Editor account an MCP uses and its key, the Flux dashboard
+# Runs signoz_setup.py against SigNoz's API: retention, the Editor account an MCP uses and its key, the dashboards
 # and the "Claude views" list. Idempotent: a rerun changes nothing and says so, and puts back what was changed by hand.
 # It reruns when its script, plan, dashboards or values change, and an hour after it finished (ttlSecondsAfterFinished
 # deletes it; Flux recreates it). Values (postBuild.substitute), each with its default here: OBS_RETENTION_TRACES_DAYS,
@@ -69,5 +69,9 @@ spec:
               readOnly: true
       volumes:
         - name: setup
-          configMap:
-            name: signoz-setup
+          projected:
+            sources:
+              - configMap:
+                  name: signoz-setup
+              - configMap:
+                  name: signoz-templates

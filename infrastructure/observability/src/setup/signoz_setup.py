@@ -12,6 +12,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import ssl
 import sys
 import time
@@ -27,6 +28,7 @@ NAMESPACE = "observability"
 KUBE_CA = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 KUBE_TOKEN_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 TIMEOUT = 30
+DASHBOARD_ID = re.compile(r"dashboard-id:([a-z0-9-]+)")   # in a link: the id of that dashboard here
 
 
 class Fail(Exception):
@@ -197,6 +199,14 @@ class Setup:
             self.changes += 1
         self.say(f"{name}: an Editor; its key {how}, kept in {NAMESPACE}/{SECRET}")
 
+    def _dashboard(self, file, ids):
+        """A dashboard's file, with this SigNoz's own ids in the links to dashboards that were put here before it."""
+        def own(m):
+            if m[1] not in ids:
+                raise Fail(f"{file}: links to {m[1]}, which plan.json doesn't list before it")
+            return ids[m[1]]
+        return json.loads(DASHBOARD_ID.sub(own, (self.dir / file).read_text(encoding="utf-8")))
+
     def dashboards(self):
         done = self.applied.setdefault("dashboards", {})
         rows, offset = [], 0
@@ -207,15 +217,18 @@ class Setup:
             if offset >= page["data"]["total"]:
                 break
         by_name = {r["name"]: r for r in rows}
+        ids = {}
         for file in self.plan["dashboards"]:
-            want = json.loads((self.dir / file).read_text(encoding="utf-8"))
+            want = self._dashboard(file, ids)
             name, sha = want["name"], _sha(want)
             row = by_name.get(name)
             if row is None:
-                self.call(f"making dashboard {name}", "POST", "/v2/dashboards", body=want, ok=(201,))
+                _, made = self.call(f"making dashboard {name}", "POST", "/v2/dashboards", body=want, ok=(201,))
+                ids[name] = made["data"]["id"]
                 self.say(f"{name}: {'made again' if done.get(name) == sha else 'made'}")
                 self.count(done.get(name), sha)
             else:
+                ids[name] = row["id"]
                 _, have = self.call(f"reading dashboard {name}", "GET", f"/v2/dashboards/{row['id']}")
                 have = have["data"]
                 if not all(_holds(have.get(k), want[k]) for k in ("name", "tags", "spec")):

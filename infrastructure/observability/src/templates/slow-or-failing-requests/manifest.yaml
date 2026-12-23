@@ -1,0 +1,13 @@
+name: slow-or-failing-requests
+title: Slow or failing requests
+fits:
+  services: ["*"]                  # names or "*"
+  namespaces: ["*"]
+  error_types: [http_5xx, timeout, exception, latency]
+  signals: [traces, logs, metrics]
+use_when: A service answers with errors or too slowly, and you don't have one trace to look at yet.
+not_for: A pod that restarts (pod-crash-oom), or one known trace (trace-view).
+variables:
+  service: {required: true}
+  route: {required: false, default: "*"}
+window: {before: 30m, after: 10m}  # around the error, when no window is given

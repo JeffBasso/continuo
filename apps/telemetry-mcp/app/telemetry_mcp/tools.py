@@ -70,7 +70,8 @@ _TOOLS = {
                                                                        "Metrics: avg, max, latest, rate, p95."},
                              "group_by": {"type": "array", "items": _STRING}}}},
                      **_ERROR, "at": _AT, "window": _WINDOW,
-                     "issue": {"type": "integer", "description": "The issue it's for."},
+                     "issue": {"type": "integer", "description": "The issue it's for, by number. Only one in the "
+                                                               "repo that holds these templates; leave out any other."},
                      "alert": {**_STRING, "description": "The alert it's for."}}, ("title", "missing", "panels")),
     "list_views": ("The one-off dashboards there are.", {}, ()),
     "keep_view": ("Keeps a one-off from being cleaned up. Only when the user says to.", {"id": _ID}, ("id",)),
