@@ -168,6 +168,55 @@ spec:
                 if grep -qFf "$w/$k" "$w/log"; then echo "✖ the $k token is in the collector's log"; exit 1; fi
               done
               echo "✔ no token in the collector's log"
+    # A cluster has the collector before it has the senders' tokens. A missing token file would hold the restart SigNoz
+    # does at every start, and the liveness probe would kill the pod each time.
+    - name: without the Secret the collector starts and refuses, and the tokens work once it is there
+      try:
+        - script:
+            content: |
+              set -eu
+              w="$(mktemp -d)"; chmod 700 "$w"
+              kubectl -n observability get secret otlp-senders -o json |
+                jq '{apiVersion, kind, type, metadata: {name: .metadata.name, namespace: .metadata.namespace, labels: .metadata.labels}, data}' > "$w/secret.json"
+              finish() {
+                rc=$?
+                trap - EXIT
+                kubectl apply -f "$w/secret.json" >/dev/null 2>&1 || rc=1
+                rm -rf "$w"
+                exit "$rc"
+              }
+              trap finish EXIT
+              for k in host desktop; do
+                { printf 'Authorization: Bearer '; jq -r ".data.$k" "$w/secret.json" | base64 -d; echo; } > "$w/$k.header"
+              done
+              # answer <door> <port>: the status for an empty request with that door's token, from this node to the pod
+              answer() {
+                ip="$(kubectl -n observability get pods -l app.kubernetes.io/component=otel-collector --field-selector status.phase=Running -o jsonpath='{.items[0].status.podIP}')"
+                curl -s -o /dev/null -w '%{http_code}' --max-time 10 --noproxy '*' -H "@$w/$1.header" -H 'Content-Type: application/json' \
+                  --data-binary '{"resourceLogs":[]}' "http://$ip:$2/v1/logs" || true
+              }
+              # both <status> <what>: until both doors give it, for up to 5 minutes
+              both() {
+                for _ in $(seq 1 60); do
+                  got="$(answer host 4320) $(answer desktop 4321)"
+                  [ "$got" != "$1 $1" ] || { echo "✔ $2: $1"; return 0; }
+                  sleep 5
+                done
+                echo "✖ $2: answered '$got', want $1 from both"; exit 1
+              }
+              both 200 "with the Secret"
+              kubectl -n observability delete secret otlp-senders >/dev/null
+              both 401 "the Secret is gone, and its tokens stop working without a restart"
+              kubectl -n observability rollout restart deployment/signoz-otel-collector >/dev/null
+              kubectl -n observability rollout status deployment/signoz-otel-collector --timeout=300s >/dev/null || {
+                echo "✖ the collector doesn't start without the Secret"; exit 1; }
+              sleep 90      # longer than the liveness probe takes to give up on it
+              pods="$(kubectl -n observability get pods -l app.kubernetes.io/component=otel-collector -o jsonpath='{range .items[*]}{.status.containerStatuses[0].ready} {.status.containerStatuses[0].restartCount}{"\n"}{end}')"
+              [ "$pods" = "true 0" ] || { echo "✖ without the Secret the collector is (ready, restarts): $pods"; exit 1; }
+              echo "✔ it started without the Secret and stays up"
+              both 401 "started without the Secret"
+              kubectl apply -f "$w/secret.json" >/dev/null
+              both 200 "the Secret is there again"
     - name: nothing but Traefik reaches the two listeners
       try:
         - script:

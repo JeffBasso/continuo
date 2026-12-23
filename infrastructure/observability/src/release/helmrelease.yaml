@@ -301,10 +301,16 @@ spec:
       extraVolumes:
         - name: scrape-garage
           secret: {secretName: garage-metrics, optional: true, defaultMode: 288}   # 0440, group fsGroup
-        # The outside senders' tokens (keys host and desktop). Without one, that sender's port refuses everything; the
-        # collector picks up a new or changed one by itself.
+        # The outside senders' tokens (keys host and desktop). The second source's files replace the first's, so without a
+        # token its file has only a comment and that port refuses everything (otlp-no-tokens.yaml says why it can't be
+        # missing). The collector picks up a new, changed or removed one by itself. No `items`: with them, the API server
+        # refuses two files of one name.
         - name: otlp-senders
-          secret: {secretName: otlp-senders, optional: true, defaultMode: 288}
+          projected:
+            defaultMode: 288
+            sources:
+              - configMap: {name: otlp-no-tokens}
+              - secret: {name: otlp-senders, optional: true}
         # The chart has the collector copy its config here at start and rewrite it when SigNoz sends a new one; the
         # rest of its file system is read-only.
         - name: running-config

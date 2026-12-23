@@ -40,7 +40,8 @@ dropped whole. Plain HTTP isn't routed. Traefik and the stack's own pods are all
 reach the two ports, and those pods need a token too.
 
 As installed, the range is `127.0.0.1/32`: nothing outside gets in until you set it. To revoke a token, replace its value in the
-Secret; removing it doesn't, until the collector restarts. A cluster that takes nothing from outside leaves out the
+Secret (an empty value keeps the old one). Without the Secret both ports refuse everything: ConfigMap
+`otlp-no-tokens`, which holds no token, stands in for it. A cluster that takes nothing from outside leaves out the
 Kustomization `observability-otlp` and the Secret.
 
 ## The troubleshooting dashboards

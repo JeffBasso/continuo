@@ -6,6 +6,7 @@ kind: Kustomization
 resources:
   - helmrepository.yaml
   - collector-values.yaml
+  - otlp-no-tokens.yaml
   - helmrelease.yaml
   - policies.yaml
   - cluster-collector.yaml

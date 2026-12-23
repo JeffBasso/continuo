@@ -8,6 +8,7 @@
   private authority; the keys Job for a cluster with no private repo.
 - The way in for collectors outside the cluster: `/otlp/host` and `/otlp/desktop` over TLS, each with its own token, for one
   address range (`OTLP_SENDERS_RANGE`; closed by default), with a size limit and the allowlist again.
+- Fixed: without the Secret `otlp-senders`, SigNoz's collector never became ready and was restarted again and again.
 - The "Agent sessions" dashboard: Claude Code's and Codex's sessions by repo, issue and machine, the tool calls that
   never finished, and the most expensive sessions.
 - Five troubleshooting dashboards, each with a manifest that says when it fits: Flux reconcile failures, pod crashes, slow

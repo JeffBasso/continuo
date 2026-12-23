@@ -1,0 +1,13 @@
+# What the outside senders' ports have for a token while Secret otlp-senders, or a key of it, isn't there: a comment, which
+# matches nothing, so they refuse everything. The Secret lies over it (helmrelease.yaml, volume otlp-senders). The files can't
+# just be missing: the collector would wait for one in a way that holds its own restart, and SigNoz restarts it at every start.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otlp-no-tokens
+  namespace: observability
+data:
+  host: |
+    # No token for this sender yet: this port refuses every request.
+  desktop: |
+    # No token for this sender yet: this port refuses every request.

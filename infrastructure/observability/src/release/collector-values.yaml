@@ -1422,14 +1422,8 @@ data:
         extensions:
           bearertokenauth/host:
             filename: /var/run/kit/otlp/host
-            retry_on_failure:
-              enabled: true
-              interval: 5m
           bearertokenauth/desktop:
             filename: /var/run/kit/otlp/desktop
-            retry_on_failure:
-              enabled: true
-              interval: 5m
           zpages: null
           pprof: null
         service:
