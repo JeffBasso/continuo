@@ -29,7 +29,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: telemetry-mcp
-          image: ghcr.io/jeffbasso/continuo/telemetry-mcp@sha256:d22c70441657f2050ce48178d147bd47c442a906dac3845c270cd3ca15a059c8
+          image: ghcr.io/jeffbasso/continuo/telemetry-mcp@sha256:c0459440e5e5e9edd5ad8cce26a262d2c2ffdef366dd5824148ed664cccc59f2
           env:
             - name: CLICKHOUSE_URL
               value: http://signoz-clickhouse.observability.svc:8123

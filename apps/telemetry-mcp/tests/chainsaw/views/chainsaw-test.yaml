@@ -64,13 +64,14 @@ spec:
                   return not r["result"]["isError"], r["result"]["content"][0]["text"], r["result"].get("structuredContent")
 
               # ---------- the templates ----------
-              templates = {
-                  "agent-sessions": {},
-                  "backup-restore-failure": {"component": "postgres"},
-                  "flux-reconcile-failure": {"kind": "Kustomization", "name": "telemetry-mcp", "namespace": "flux-system"},
-                  "pod-crash-oom": {"namespace": "observability", "pod": "chi-signoz-clickhouse-cluster-0-0-0"},
-                  "slow-or-failing-requests": {"service": "hello"},
-                  "trace-view": {"service": "hello", "trace_id": "0123456789abcdef0123456789abcdef"}}
+              templates = [
+                  ("agent-sessions", {}),
+                  ("backup-restore-failure", {"component": "postgres"}),
+                  ("flux-reconcile-failure", {"kind": "Kustomization", "name": "telemetry-mcp", "namespace": "flux-system"}),
+                  ("pod-crash-oom", {"namespace": "observability", "pod": "chi-signoz-clickhouse-cluster-0-0-0"}),
+                  ("slow-or-failing-requests", {"service": "hello"}),
+                  ("slow-or-failing-requests", {"service": "hello", "route": "/"}),
+                  ("trace-view", {"service": "hello", "trace_id": "0123456789abcdef0123456789abcdef"})]
               KINDS = {"TextVariable": "text", "signoz/DynamicVariable": "dynamic", "signoz/CustomVariable": "custom"}
               TYPES = {"signoz/BuilderQuery": "builder_query", "signoz/ClickHouseSQL": "clickhouse_sql"}
 
@@ -94,7 +95,7 @@ spec:
                           bad.append(f"{name}: HTTP {status} {json.dumps(answer)[:600]}")
                   return bad, len(dashboard["spec"]["panels"])
 
-              for name, values in templates.items():
+              for name, values in templates:
                   ok, text, _ = tool("view_link", template=name, variables=values)
                   if not ok:
                       check(False, f"view_link {name}: {text}")
@@ -110,6 +111,8 @@ spec:
                   check(set(filled) == own, f"{name}: its link fills in its own variables, {sorted(own)}")
                   if set(filled) != own:
                       continue
+                  if "route" in values:      # SigNoz puts an optional variable given as plain text back to all
+                      check(filled["route"] == [values["route"]], f"{name}: its link gives the route as a list")
                   bad, n = run(d["data"], filled, int(asked["startTime"][0]), int(asked["endTime"][0]))
                   check(not bad, f"{name}: its {n} panels run" + "".join(f"\n    {b}" for b in bad))
 
