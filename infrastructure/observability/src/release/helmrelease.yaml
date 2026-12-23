@@ -280,6 +280,18 @@ spec:
           containerPort: 4319
           servicePort: 4319
           protocol: TCP
+        # What collectors outside the cluster send, one port per sender, by the route in src/otlp. Only
+        # Traefik and the stack's own pods reach them (policies.yaml).
+        otlp-host:
+          enabled: true
+          containerPort: 4320
+          servicePort: 4320
+          protocol: TCP
+        otlp-desktop:
+          enabled: true
+          containerPort: 4321
+          servicePort: 4321
+          protocol: TCP
         jaeger-thrift: {enabled: false}
         jaeger-grpc: {enabled: false}
         logsheroku: {enabled: false}
@@ -289,6 +301,10 @@ spec:
       extraVolumes:
         - name: scrape-garage
           secret: {secretName: garage-metrics, optional: true, defaultMode: 288}   # 0440, group fsGroup
+        # The outside senders' tokens (keys host and desktop). Without one, that sender's port refuses everything; the
+        # collector picks up a new or changed one by itself.
+        - name: otlp-senders
+          secret: {secretName: otlp-senders, optional: true, defaultMode: 288}
         # The chart has the collector copy its config here at start and rewrite it when SigNoz sends a new one; the
         # rest of its file system is read-only.
         - name: running-config
@@ -296,6 +312,9 @@ spec:
       extraVolumeMounts:
         - name: scrape-garage
           mountPath: /var/run/kit/scrape/garage
+          readOnly: true
+        - name: otlp-senders
+          mountPath: /var/run/kit/otlp
           readOnly: true
         - name: running-config
           mountPath: /var/tmp

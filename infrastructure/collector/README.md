@@ -58,7 +58,7 @@ again after the next install or update. That file is held to 200 MB.
 |---|---|
 | `KIT_OTEL_DATA`, `KIT_OTEL_KEYS` | the folders for positions and queues, and for tokens and authorities |
 | `KIT_OTEL_HOST_KIND`, `KIT_OTEL_HOST_FILES` | `hyperv` or `proxmox`, and where the activity files are |
-| `KIT_OTEL_HOST_ENDPOINT`, `KIT_OTEL_DESKTOP_ENDPOINT` | where each stream goes, `https://<address>/otlp` |
+| `KIT_OTEL_HOST_ENDPOINT`, `KIT_OTEL_DESKTOP_ENDPOINT` | where each stream goes, `https://<address>/otlp/host` and `https://<address>/otlp/desktop` |
 | `KIT_OTEL_GRPC_PORT`, `KIT_OTEL_HTTP_PORT` | the intake's ports on 127.0.0.1 |
 | `KIT_OTEL_METRICS_PORT` | the collector's own numbers, on 127.0.0.1 |
 | `KIT_OTEL_MACHINE_ROLE` | which machine the coding agents ran on (`desk` when it isn't set); never its name |

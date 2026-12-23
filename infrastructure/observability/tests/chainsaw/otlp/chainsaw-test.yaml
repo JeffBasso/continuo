@@ -1,0 +1,203 @@
+# The way in for collectors outside the cluster: /otlp/host and /otlp/desktop on Traefik, over TLS. Closed as installed;
+# then, with a range set the way an environment sets it (OTLP_SENDERS_RANGE on the Kustomization observability-otlp), and
+# once for each of two ranges (a VM network's and a LAN's): an address outside it, no token, a wrong token, the other
+# sender's token, plain HTTP and a request over the size limit are refused, a name that isn't on the allowlist is in no log
+# row, and each sender's own test record is in the store. The senders are this node with an address of the range on its
+# loopback device; they connect to Traefik's pod, because on its way to anything else Cilium would replace that address.
+# The tokens stay in files. Values: OBS_HOST and OTLP_SENDERS_RANGE, when the standalone entry sets them.
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: otlp
+spec:
+  description: Only a listed sender, from the allowed range, with its own token, gets telemetry in, and only what is listed.
+  timeouts:
+    exec: 15m
+    cleanup: 2m
+  steps:
+    - name: refused without the right address, token, scheme and size; let in with them, and stored
+      try:
+        - script:
+            env:
+              - name: OBS_HOST
+                value: ($values.OBS_HOST || '127.0.0.1')
+              - name: RANGE
+                value: ($values.OTLP_SENDERS_RANGE || '127.0.0.1/32')
+            content: |
+              set -eu
+              w="$(mktemp -d)"; chmod 700 "$w"
+              added=""
+              range() {   # range <cidr>: the setting, and wait until Flux has put it in the middleware
+                kubectl -n flux-system patch kustomization observability-otlp --type merge \
+                  -p "{\"spec\":{\"postBuild\":{\"substitute\":{\"OTLP_SENDERS_RANGE\":\"$1\"}}}}" >/dev/null
+                for _ in $(seq 1 60); do
+                  [ "$(kubectl -n observability get middleware.traefik.io otlp-range -o jsonpath='{.spec.ipAllowList.sourceRange[*]}')" = "$1" ] && return 0
+                  sleep 3
+                done
+                echo "✖ the range $1 didn't reach the route"; return 1
+              }
+              finish() {
+                rc=$?
+                trap - EXIT
+                for a in $added; do sudo ip addr del "$a/32" dev lo || true; done
+                rm -rf "$w"
+                range "$RANGE" || rc=1
+                exit "$rc"
+              }
+              trap finish EXIT
+
+              kubectl -n flux-system wait --for=condition=Ready kustomization/observability-otlp --timeout=300s >/dev/null
+              kubectl -n kube-system wait --for=condition=Ready certificate/observability-tls --timeout=300s >/dev/null
+              kubectl -n kube-system get secret observability-ca -o jsonpath='{.data.ca\.crt}' | base64 -d > "$w/ca.crt"
+              for k in host desktop; do
+                kubectl -n observability get secret otlp-senders -o jsonpath="{.data.$k}" | base64 -d > "$w/$k"
+                [ -s "$w/$k" ] || { echo "✖ otlp-senders has no $k"; exit 1; }
+                { printf 'Authorization: Bearer '; cat "$w/$k"; echo; } > "$w/$k.header"
+              done
+              if cmp -s "$w/host" "$w/desktop"; then echo "✖ both senders have the same token"; exit 1; fi
+              echo 'Authorization: Bearer not-a-token-of-this-cluster' > "$w/wrong.header"
+              echo 'X-Nothing: 1' > "$w/none.header"
+              pod="$(kubectl -n kube-system get pods -l app.kubernetes.io/name=traefik --field-selector status.phase=Running -o jsonpath='{.items[0].status.podIP}')"
+
+              # post <address or -> <door> <header> <body file> [url]: the HTTP status
+              post() {
+                from=""; [ "$1" = - ] || from="--interface $1"
+                curl -s -o /dev/null -w '%{http_code}' --max-time 30 --noproxy '*' $from --cacert "$w/ca.crt" \
+                  --connect-to "$OBS_HOST:443:$pod:8443" --connect-to "$OBS_HOST:80:$pod:8000" \
+                  -H "@$w/$3.header" -H 'Content-Type: application/json' --data-binary "@$4" "${5:-https://$OBS_HOST/otlp/$2/v1/logs}" || true
+              }
+              # want <status> <what> <post's arguments>
+              want() {
+                code="$1"; what="$2"; shift 2
+                got="$(post "$@")"
+                [ "$got" = "$code" ] || { echo "✖ $what: answered '$got', want $code"; exit 1; }
+                echo "✔ $what: $code"
+              }
+              # soon <status> <what> <post's arguments>: the same, once Traefik and the collector have caught up
+              soon() {
+                for _ in $(seq 1 45); do [ "$(shift 2; post "$@")" != "$1" ] || break; sleep 4; done
+                want "$@"
+              }
+              # record <service> <body> <run> <file>
+              record() {
+                printf '{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"%s"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"%s","body":{"stringValue":"%s"},"attributes":[{"key":"kit.test.run","value":{"stringValue":"%s"}},{"key":"kit.test.kind","value":{"stringValue":"install"}}]}]}]}]}' \
+                  "$1" "$(date +%s%N)" "$2" "$3" > "$4"
+              }
+              kubectl -n observability apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: chainsaw-otlp-ch}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 101, runAsGroup: 101, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: ch
+                    image: docker.io/clickhouse/clickhouse-server:25.12.5@sha256:cacf32d6884291dc2ff5e0156a97f46fc53ff7c929a7906d114e268a929dfd3a
+                    command: ["sleep", "3600"]
+                    env:
+                      - {name: HOME, value: /tmp}
+                      - {name: CLICKHOUSE_USER, value: admin}
+                      - {name: CLICKHOUSE_PASSWORD, valueFrom: {secretKeyRef: {name: clickhouse-admin, key: password}}}
+                    resources: {requests: {cpu: 10m, memory: 64Mi}, limits: {memory: 256Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+                    volumeMounts: [{name: tmp, mountPath: /tmp}]
+                volumes: [{name: tmp, emptyDir: {}}]
+              EOF
+              kubectl -n observability wait --for=condition=Ready pod/chainsaw-otlp-ch --timeout=180s >/dev/null
+              chq() { kubectl -n observability exec -i chainsaw-otlp-ch -- clickhouse-client --host signoz-clickhouse --format TSV; }
+              # rows <text>: the last hour's log rows that hold it anywhere. ClickHouse logs a failed query and that line is
+              # stored, so the query has the text in two pieces.
+              rows() {
+                end="${1#????}"
+                echo "SELECT count() FROM (SELECT formatRow('TSV', *) AS r FROM signoz_logs.distributed_logs_v2 WHERE timestamp > toUnixTimestamp(now() - 3600) * 1000000000) WHERE position(r, concat(materialize('${1%"$end"}'), '$end')) > 0 SETTINGS max_threads = 1, max_block_size = 1000" | chq
+              }
+
+              m="$(date +%s)"
+              record kit-collector-test collector.test "refused$m" "$w/refused"
+              soon 403 "as installed ($RANGE), the right token from this node" - host host "$w/refused"
+
+              head -c 9437184 /dev/zero | tr '\0' ' ' > "$w/big"
+              # Two senders, each inside one range and outside the other.
+              for a in 10.47.0.9 192.168.1.50; do sudo ip addr add "$a/32" dev lo; added="$added $a"; done
+              n=0
+              for net in "10.47.0.0/24 10.47.0.9 192.168.1.50" "192.168.0.0/21 192.168.1.50 10.47.0.9"; do
+                set -- $net
+                n=$((n+1)); in="$2"; out="$3"
+                range "$1"
+                echo "- the range $1"
+                for door in host desktop; do
+                  other=desktop; [ "$door" = host ] || other=host
+                  run="$door-$n-$m"
+                  record kit-collector-test collector.test "$run" "$w/test"
+                  record kit-collector-test collector.test "$run-last" "$w/last"
+                  record "else$m" "unlisted$m" "unlisted$m" "$w/unlisted"
+                  soon 200 "$door: its own token, from $in" "$in" "$door" "$door" "$w/test"
+                  want 403 "$door: from $out, outside the range" "$out" "$door" "$door" "$w/refused"
+                  want 401 "$door: no token" "$in" "$door" none "$w/refused"
+                  want 401 "$door: a wrong token" "$in" "$door" wrong "$w/refused"
+                  want 401 "$door: the other sender's token" "$in" "$door" "$other" "$w/refused"
+                  want 404 "$door: plain HTTP" "$in" "$door" "$door" "$w/refused" "http://$OBS_HOST/otlp/$door/v1/logs"
+                  want 413 "$door: 9 MiB in one request" "$in" "$door" "$door" "$w/big"
+                  want 200 "$door: a name that isn't on the list" "$in" "$door" "$door" "$w/unlisted"
+                  want 200 "$door: the test record after it" "$in" "$door" "$door" "$w/last"
+                done
+                want 404 "host: metrics, which that sender doesn't have" "$in" host host "$w/refused" "https://$OBS_HOST/otlp/host/v1/metrics"
+              done
+
+              # Each door's last record came after the unlisted one: once it's stored, that one would be too.
+              for n in 1 2; do for door in host desktop; do
+                run="$door-$n-$m-last"; found=0
+                for _ in $(seq 1 40); do
+                  found="$(echo "SELECT count() FROM signoz_logs.distributed_logs_v2 WHERE body = 'collector.test' AND resources_string['service.name'] = 'kit-collector-test' AND attributes_string['kit.test.run'] = '$run'" | chq)"
+                  [ "$found" = 0 ] || break
+                  sleep 3
+                done
+                [ "$found" = 1 ] || { echo "✖ the store has $found test records $run, want 1"; exit 1; }
+                echo "✔ collector.test $run is in the store"
+              done; done
+              sleep 5
+              [ "$(rows "host-1-$m")" -ge 2 ] || { echo "✖ the search finds nothing"; exit 1; }
+              for t in "unlisted$m" "else$m" "refused$m"; do
+                [ "$(rows "$t")" = 0 ] || { echo "✖ $t is stored"; exit 1; }
+              done
+              echo "✔ nothing unlisted or refused is stored"
+              kubectl -n observability logs -l app.kubernetes.io/component=otel-collector --tail=-1 > "$w/log"
+              [ -s "$w/log" ] || { echo "✖ the collector has no log"; exit 1; }
+              for k in host desktop; do
+                if grep -qFf "$w/$k" "$w/log"; then echo "✖ the $k token is in the collector's log"; exit 1; fi
+              done
+              echo "✔ no token in the collector's log"
+    - name: nothing but Traefik reaches the two listeners
+      try:
+        - script:
+            content: |
+              set -eu
+              kubectl -n hello apply -f - >/dev/null <<EOF
+              apiVersion: v1
+              kind: Pod
+              metadata: {name: chainsaw-otlp-probe}
+              spec:
+                restartPolicy: Never
+                automountServiceAccountToken: false
+                securityContext: {runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: {type: RuntimeDefault}}
+                containers:
+                  - name: probe
+                    image: docker.io/library/busybox@sha256:5b0da975d434fb4475a57a353c505122dffbe8b066b7414a3a4391e20bc41028
+                    command: ["sh", "-c", "h=signoz-otel-collector.observability.svc; nc -z -w 5 \$h 4318 || exit 2; nc -z -w 5 \$h 4320 && exit 3; nc -z -w 5 \$h 4321 && exit 4; exit 0"]
+                    resources: {requests: {cpu: 10m, memory: 8Mi}, limits: {memory: 16Mi}}
+                    securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: ["ALL"]}}
+              EOF
+              for _ in $(seq 1 60); do
+                phase="$(kubectl -n hello get pod chainsaw-otlp-probe -o jsonpath='{.status.phase}')"
+                case "$phase" in Succeeded|Failed) break ;; esac
+                sleep 2
+              done
+              code="$(kubectl -n hello get pod chainsaw-otlp-probe -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}')"
+              [ "$code" = 0 ] || { echo "✖ the probe ended with '$code' (2: 4318 closed, 3: 4320 open, 4: 4321 open)"; exit 1; }
+              echo "✔ a labelled app reaches 4318, and neither 4320 nor 4321"
+      finally:
+        - script:
+            content: |
+              kubectl -n hello delete pod chainsaw-otlp-probe --ignore-not-found --wait=false
+              kubectl -n observability delete pod chainsaw-otlp-ch --ignore-not-found --wait=false

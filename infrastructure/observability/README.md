@@ -8,6 +8,8 @@ Each arrow is one rule in `src/release/policies.yaml`. Both namespaces deny ever
 leaves the cluster.
 
 ```
+collectors outside --HTTPS /otlp--> Traefik --OTLP 4320/4321 (tokens)--.
+                                                                       v
 apps in kit.telemetry/client namespaces --OTLP 4317/4318--> SigNoz's collector --> ClickHouse <-- SigNoz (UI, API) <-- Traefik /signoz (TLS)
 node agent (observability-agent) ---------OTLP 4319-------^      ^                                ^
 cluster collector (events, object state) --OTLP 4319------'      |                                '-- setup Job (SigNoz's API)
@@ -28,6 +30,18 @@ SigNoz's collector runs every record through filters generated from a list in th
 apps, the text of the listed platform containers with secret-shaped strings replaced, the level only for everything
 else, and only the listed metric names and labels. A record that doesn't fit is reduced, not stored as it came. The
 scrapes are a fixed list too, never "everything with an annotation".
+
+## Data from outside the cluster
+A collector on a machine beside the cluster (the `collector` component) can send to `https://<OBS_HOST>/otlp/host` (a
+virtual-machine host's activity, logs only) or `/otlp/desktop` (a PC's coding agents and programs). Traefik checks the
+sender's address against `OTLP_SENDERS_RANGE` and the request's size (8 MiB). The collector then checks the token, one per
+path (Secret `otlp-senders`, keys `host` and `desktop`), and the same list as the sender's own: a name that isn't on it is
+dropped whole. Plain HTTP isn't routed. Traefik and the stack's own pods are all that
+reach the two ports, and those pods need a token too.
+
+As installed, the range is `127.0.0.1/32`: nothing outside gets in until you set it. To revoke a token, replace its value in the
+Secret; removing it doesn't, until the collector restarts. A cluster that takes nothing from outside leaves out the
+Kustomization `observability-otlp` and the Secret.
 
 ## The troubleshooting dashboards
 One folder each under `src/templates`: `dashboard.json`, and `manifest.yaml`, which says when the dashboard fits and what
@@ -60,14 +74,16 @@ Costs are estimates at API prices, to compare sessions with each other. They are
 ## Folders
 | Folder | Flux Kustomization | What |
 |---|---|---|
-| `src/keys` | `observability-keys` | Makes the stack's passwords when they're missing, and copies Garage's metrics token (a cluster with a private repo brings them with SOPS instead) |
+| `src/keys` | `observability-keys` | Makes the stack's passwords and the outside senders' tokens when they're missing, and copies Garage's metrics token (a cluster with a private repo brings them with SOPS instead) |
 | `src/release` | `observability` (never pruned) | SigNoz's chart 1.0.2, the generated collector values, the cluster collector, the network policies |
 | `src/agent` | `observability-agent` | The node agent |
 | `src/route` | `observability-route` | A private certificate authority, Traefik's default certificate for the cluster's LAN address, and `/signoz` |
+| `src/otlp` | `observability-otlp` | `/otlp/host` and `/otlp/desktop`: the way in for collectors outside the cluster |
 | `src/setup` | `observability-setup` | The setup Job: retention, the Editor account an MCP uses and its key, the Flux dashboard and the troubleshooting ones, the `Claude views` list. A rerun changes nothing and ends `0 changes, 0 drift` |
 | `src/templates` | (part of `observability-setup` and of the MCP's) | The troubleshooting dashboards and their manifests |
 
 Variables: `OBS_HOST` (the cluster's LAN address; the certificate and SigNoz's own links use it),
+`OTLP_SENDERS_RANGE` (one CIDR range that may send from outside; default 127.0.0.1/32),
 `CLICKHOUSE_VOLUME_SIZE` (default 10Gi), `CLUSTER_NAME` (default continuo), `OBS_RETENTION_TRACES_DAYS` and
 `OBS_RETENTION_LOGS_DAYS` (default 7), `OBS_RETENTION_METRICS_DAYS` (default 30).
 
@@ -78,7 +94,7 @@ Variables: `OBS_HOST` (the cluster's LAN address; the certificate and SigNoz's o
 | The community image | The open-source build |
 | ClickHouse's password from a Secret | The chart's default is published |
 | `histogram-quantile` from our image (below), not downloaded at start | The download isn't checked |
-| The collector opens OTLP only (4317, 4318, and 4319 for the agents) | The other receivers aren't used |
+| The collector opens OTLP only (4317, 4318, 4319 for the agents, and 4320 and 4321 for outside senders, with a token) | The other receivers aren't used |
 | A failed install or upgrade is neither retried nor rolled back | A half-done ClickHouse change is easier to read than undo |
 | pprof and the version banner off | Not needed, and the banner looks for new versions |
 | ClickHouse capped at 2 GiB, its caches cut, system logs kept 3 days, 1 GiB of disk kept free | It fits the budget, and a full disk stops inserts before it stops ClickHouse |
@@ -158,6 +174,7 @@ its two containers' own peaks.
 - `clickhouse-reader`: `telemetry_reader`, read-only with time, memory, row and concurrency limits, in ClickHouse's own
   users file (only its hash), so nothing can widen it at run time.
 - `garage-metrics`: Garage's metrics token, mounted as a file for its scrape.
+- `otlp-senders`: the outside senders' two tokens, mounted as files. Each can only write telemetry.
 
 ## Tests
 - `tests/check-sums.sh`: `src/SHA256SUMS` matches `src/`.

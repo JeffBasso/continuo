@@ -1,4 +1,4 @@
-# Makes signoz-admin, clickhouse-admin and clickhouse-reader in observability when they are missing (observability_keys.py --apply).
+# Makes signoz-admin, clickhouse-admin, clickhouse-reader, telemetry-mcp and otlp-senders in observability when they are missing (observability_keys.py --apply).
 apiVersion: batch/v1
 kind: Job
 metadata:

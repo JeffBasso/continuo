@@ -530,6 +530,30 @@ spec:
     substitute:
       OBS_HOST: "127.0.0.1"
 ---
+# /otlp/host and /otlp/desktop on the same address: telemetry from collectors outside the cluster, with the tokens of
+# otlp-senders. A private repo sets OTLP_SENDERS_RANGE to the range its senders are in; here nothing outside the node gets
+# in. A cluster that takes nothing from outside leaves this one out.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: observability-otlp
+  namespace: flux-system
+spec:
+  dependsOn:
+    - name: observability
+    - name: observability-route
+  interval: 1h
+  timeout: 10m
+  path: ./infrastructure/observability/src/otlp
+  prune: true
+  wait: true
+  sourceRef:
+    kind: GitRepository
+    name: continuo
+  postBuild:
+    substitute:
+      OTLP_SENDERS_RANGE: "127.0.0.1/32"
+---
 # SigNoz's settings, its Editor account and the dashboards (signoz-setup); retention values live here.
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization

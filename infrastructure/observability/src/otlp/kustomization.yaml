@@ -1,0 +1,6 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The way in for collectors outside the cluster (route.yaml). Its own Flux Kustomization: a cluster that takes nothing
+# from outside leaves it out, and has no Secret otlp-senders either.
+resources:
+  - route.yaml

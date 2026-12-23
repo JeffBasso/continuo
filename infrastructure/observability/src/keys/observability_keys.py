@@ -4,11 +4,12 @@
   observability/clickhouse-admin   password, and password_sha256 for ClickHouse (SigNoz, its collector, the setup Job)
   observability/clickhouse-reader  password (the telemetry MCP's), and password_sha256: ClickHouse gets only the hash
   observability/telemetry-mcp      token: what a caller of the telemetry MCP must send
+  observability/otlp-senders       host and desktop: one token per collector outside the cluster (the /otlp way in)
 
 --apply (the observability-keys Job): creates each one that is missing and never changes one that exists. It also
 copies Garage's metrics token (garage/garage-secrets, metricsToken) into observability/garage-metrics (token), for
 the collector's scrape of Garage; with no Garage yet it says so and goes on.
---print: the four as JSON documents on stdout, fresh values, for a private repo's SOPS files (pipe it to sops, never
+--print: all five as JSON documents on stdout, fresh values, for a private repo's SOPS files (pipe it to sops, never
 to disk); garage-metrics comes from Garage's own file there. Standard library only.
 """
 import argparse
@@ -46,11 +47,12 @@ def _hashed(password: str) -> dict:
 
 
 def make_secrets() -> list[dict]:
-    """Fresh values for the four Secrets, in the order they are applied."""
+    """Fresh values for the Secrets, in the order they are applied."""
     return [_secret("signoz-admin", {"email": ADMIN_EMAIL, "password": signoz_password()}),
             _secret("clickhouse-admin", _hashed(secrets.token_urlsafe(32))),
             _secret("clickhouse-reader", _hashed(secrets.token_urlsafe(32))),
-            _secret("telemetry-mcp", {"token": secrets.token_urlsafe(32)})]
+            _secret("telemetry-mcp", {"token": secrets.token_urlsafe(32)}),
+            _secret("otlp-senders", {"host": secrets.token_urlsafe(32), "desktop": secrets.token_urlsafe(32)})]
 
 
 def _request(url: str, token: str, ctx, method: str, body: dict | None = None):

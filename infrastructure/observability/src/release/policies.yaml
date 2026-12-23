@@ -86,7 +86,9 @@ spec:
         - ports:
             - {port: "9500", protocol: TCP}
 ---
-# OTLP: apps in namespaces labelled kit.telemetry/client=true on 4317 and 4318; the node agents on their own port, 4319.
+# OTLP: apps in namespaces labelled kit.telemetry/client=true on 4317 and 4318; the node agents on their own port, 4319;
+# and Traefik on 4320 and 4321, for collectors outside the cluster (the /otlp route). Those two ask for a token, also of
+# the stack's own pods, which reach every port by the rule "within".
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -110,6 +112,14 @@ spec:
       toPorts:
         - ports:
             - {port: "4319", protocol: TCP}
+    - fromEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            app.kubernetes.io/name: traefik
+      toPorts:
+        - ports:
+            - {port: "4320", protocol: TCP}
+            - {port: "4321", protocol: TCP}
 ---
 # SigNoz's UI and API, from Traefik (the /signoz route over TLS).
 apiVersion: cilium.io/v2

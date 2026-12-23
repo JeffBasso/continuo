@@ -7355,7 +7355,7 @@ function Get-KbUsbBackupHvSteps([hashtable]$Config) {
 # What a collector sends and where:
 #   host stream      the host's own activity, always to the cluster on that host
 #   desktop stream   what programs on this PC send to the intake on 127.0.0.1, to the cluster Get-KbOtDestination picks
-# A cluster takes part when it has the Secret observability/otlp-senders (keys host and desktop: one token per sender)
+# A cluster takes part when its /otlp route is open to a range and it has the Secret observability/otlp-senders (keys host and desktop: one token per sender)
 # and the authority's certificate, ca.crt in kube-system/observability-ca. A cluster without them is left alone.
 #
 # state\collector.json holds the clusters this PC installed and the desktop stream's choice: { Clusters; Desktop; For;
@@ -7465,6 +7465,19 @@ function Get-KbOtSecret([string]$Kubeconfig, [string]$Namespace, [string]$Name) 
     return $out
 }
 
+# Why nothing outside gets into the cluster, or '' when a range of senders does. A cluster with no private repo has the
+# tokens and the route, for no address but its own (OTLP_SENDERS_RANGE).
+function Get-KbOtClosed([string]$Kubeconfig) {
+    $r = Invoke-KbOtKubectl $Kubeconfig @('get', 'middleware.traefik.io', 'otlp-range', '-n', 'observability', '-o', 'json', '--request-timeout=20s')
+    if ($r.Exit -ne 0) {
+        if ([string]$r.Err -match "NotFound|not found|doesn't have a resource type") { return "it has no route for data from outside yet (the Flux Kustomization observability-otlp)" }
+        throw "kubectl get middleware otlp-range -n observability: $(Hide-KbSecret ([string]$r.Err).Trim())"
+    }
+    $ranges = @(Get-KbField (ConvertFrom-KbJson ([string]$r.Out)) @('spec', 'ipAllowList', 'sourceRange')) | Where-Object { $_ -and [string]$_ -notmatch '^(127\.|::1(/|$))' }
+    if (@($ranges).Count) { return '' }
+    return "it lets no address outside it send telemetry (OTLP_SENDERS_RANGE isn't set)"
+}
+
 # @{ State = on|none|off; Reason; Endpoint; Ca; Tokens = @{ host; desktop } }. off: it didn't answer, so nothing that
 # is set up for it is changed.
 function Get-KbOtView([string]$Name, [string]$Kubeconfig) {
@@ -7479,6 +7492,7 @@ function Get-KbOtView([string]$Name, [string]$Kubeconfig) {
         $ca = if ($s) { Get-KbOtSecret $Kubeconfig 'kube-system' 'observability-ca' } else { $null }
         if (-not $s) { $v.State = 'none'; $v.Reason = "it has no telemetry stack that takes data from outside yet (no Secret observability/otlp-senders)" }
         elseif (-not $ca -or [string]$ca['ca.crt'] -notmatch '(?s)^\s*-----BEGIN CERTIFICATE-----.+-----END CERTIFICATE-----\s*$') { $v.State = 'none'; $v.Reason = "its telemetry authority isn't ready yet (no ca.crt in Secret kube-system/observability-ca)" }
+        elseif ($closed = Get-KbOtClosed $Kubeconfig) { $v.State = 'none'; $v.Reason = $closed }
         else {
             foreach ($k in 'host', 'desktop') {
                 $t = ([string]$s[$k]).Trim()
@@ -7600,7 +7614,7 @@ function Get-KbOtStream([string]$Cluster, [string]$Token, [hashtable]$State, $Ha
         return $null
     }
     if ($v.State -ne 'on' -or -not $v.Tokens[$Token]) { return $null }
-    return @{ Cluster = $Cluster; Endpoint = $v.Endpoint; Ca = $v.Ca; Token = $v.Tokens[$Token]; Mark = (Get-KbOtTextHash "$($v.Tokens[$Token])`n$($v.Ca)").Substring(0, 8) }
+    return @{ Cluster = $Cluster; Endpoint = "$($v.Endpoint)/$Token"; Ca = $v.Ca; Token = $v.Tokens[$Token]; Mark = (Get-KbOtTextHash "$($v.Tokens[$Token])`n$($v.Ca)").Substring(0, 8) }
 }
 
 # Two installs' streams, as text that is equal when they are.

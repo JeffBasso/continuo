@@ -1,0 +1,64 @@
+# Telemetry from collectors outside the cluster: OTLP over HTTPS on Traefik's websecure entry point, never plain HTTP.
+# Each sender has a path, a listener of SigNoz's collector and a token of its own (the Secret otlp-senders):
+#   /otlp/host     a virtual-machine host's activity, logs only
+#   /otlp/desktop  a PC's coding agents and programs
+# A request passes, in this order: its sender's address, its size, and in the collector its token and the allowlist.
+# Only these exact paths are routed, and only POST.
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: otlp
+  namespace: observability
+spec:
+  entryPoints:
+    - websecure
+  routes:
+    - kind: Rule
+      match: Path(`/otlp/host/v1/logs`) && Method(`POST`)
+      middlewares: &checks
+        - name: otlp-range
+        - name: otlp-size
+        - name: otlp-path
+      services:
+        - name: signoz-otel-collector
+          port: 4320
+    - kind: Rule
+      match: (Path(`/otlp/desktop/v1/logs`) || Path(`/otlp/desktop/v1/metrics`) || Path(`/otlp/desktop/v1/traces`)) && Method(`POST`)
+      middlewares: *checks
+      services:
+        - name: signoz-otel-collector
+          port: 4321
+  tls: {}
+---
+# The addresses that may send: one range. The default lets nobody outside the node in.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: otlp-range
+  namespace: observability
+spec:
+  ipAllowList:
+    sourceRange:
+      - "${OTLP_SENDERS_RANGE:=127.0.0.1/32}"
+---
+# 8 MiB a request, held in memory and never on disk. The collector has the same limit, also for what it unpacks to.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: otlp-size
+  namespace: observability
+spec:
+  buffering:
+    maxRequestBodyBytes: 8388608
+    memRequestBodyBytes: 8388608
+---
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: otlp-path
+  namespace: observability
+spec:
+  stripPrefix:
+    prefixes:
+      - /otlp/host
+      - /otlp/desktop

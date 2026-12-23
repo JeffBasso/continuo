@@ -1,6 +1,7 @@
 # Flux reconciled the tested revision: the continuo source is Ready at it, and every Kustomization the standalone
 # entry declares (but "cluster", which a test run leaves out) is Ready and applied it. One that never showed up
-# fails the test, so a typo in standalone/ can't pass on an empty set.
+# fails the test, so a typo in standalone/ can't pass on an empty set. One that isn't Ready is looked at again for a
+# minute in all: during its regular reconcile a healthy one says Unknown.
 # Values (chainsaw test --values): sourceKind (GitRepository or OCIRepository), revision (the source artifact
 # revision Flux must report) and standalone (the path of infrastructure/flux/standalone).
 apiVersion: chainsaw.kyverno.io/v1alpha1
@@ -39,8 +40,13 @@ spec:
                 m && k && /^  name: / { print $2; m = 0 }
               ' | grep -vx cluster || true)"
               [ -n "$names" ] || { echo "standalone/ declares no Kustomization but cluster"; exit 1; }
+              left=12
               for n in $names; do
-                got="$(kubectl -n flux-system get kustomization "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.lastAppliedRevision}' 2>&1)" || got="missing"
+                while :; do
+                  got="$(kubectl -n flux-system get kustomization "$n" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.lastAppliedRevision}' 2>&1)" || got="missing"
+                  if [ "$got" = "True $REVISION" ] || [ "$left" -eq 0 ]; then break; fi
+                  left=$((left-1)); sleep 5
+                done
                 if [ "$got" != "True $REVISION" ]; then
                   echo "kustomization $n: '$got', want 'True $REVISION'"; fail=1
                 else
