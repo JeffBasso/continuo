@@ -2,4 +2,4 @@
 #   uv pip compile requirements.in -o requirements.txt --generate-hashes --python-version 3.14 --python-platform x86_64-manylinux_2_28 --only-binary :all:
 opentelemetry-sdk==1.46.1
 opentelemetry-exporter-otlp-proto-http==1.46.1
-pyyaml==6.0.4
+pyyaml==6.0.5
