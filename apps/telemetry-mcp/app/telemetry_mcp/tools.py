@@ -293,7 +293,7 @@ class Tools:
         rows = self.views.list()
         lines = [f"{len(rows)} one-off views:" if rows else "No one-off views."]
         for v in rows:
-            about = [f"made {clean(v['made'], 10).rstrip('…')}"] if v["made"] else []
+            about = [f"made {clean(str(v['made'])[:10])}"] if v["made"] else []
             about += [f"{k} {v[k]}" for k in ("issue", "alert", "discussion") if v[k]] + (["kept"] if v["keep"] else [])
             lines.append(f"{v['id']}: {v['title']} ({', '.join(about)})")
         return "\n".join(lines), "ask for more with max_bytes", {"views": rows}

@@ -627,6 +627,17 @@ class Store:
         return sorted(found - {""})[:MAX_NAMES]
 
     # ---------- the store itself ----------
+    def _newest_metric(self, now_ms: int) -> list[dict]:
+        """A week of samples is too many to read at once: the last hour, then a day at a time, until one has any."""
+        rows = []
+        for start, end in [(now_ms - HOUR, now_ms), *((now_ms - (d + 1) * DAY, now_ms - d * DAY) for d in range(7))]:
+            rows = self.query("SELECT count() AS n, max(unix_milli) AS last_ms FROM signoz_metrics.distributed_samples_v4 "
+                              "WHERE unix_milli >= {from_ms:Int64} AND unix_milli <= {to_ms:Int64}",
+                              from_ms=start, to_ms=end)
+            if rows and int(rows[0]["n"]):
+                break
+        return rows
+
     def status(self, now_ms: int) -> dict:
         """When each signal (7 days back) and service (a day back) was last seen, the space used, and how many lines
         lost their text to the allowlist in the last day."""
@@ -636,10 +647,7 @@ class Store:
                                f"FROM {LOGS}", **_window("logs", week)),
             "traces": self.query("SELECT count() AS n, toUnixTimestamp64Milli(max(timestamp)) AS last_ms "
                                  f"FROM {SPANS}", **_window("traces", week)),
-            "metrics": self.query("SELECT count() AS n, max(unix_milli) AS last_ms "
-                                  "FROM signoz_metrics.distributed_samples_v4 "
-                                  "WHERE unix_milli >= {from_ms:Int64} AND unix_milli <= {to_ms:Int64}",
-                                  from_ms=week.start_ms, to_ms=week.end_ms)}
+            "metrics": self._newest_metric(now_ms)}
         services = Counter()
         for row in (self.query(f"SELECT {SVC} AS svc, intDiv(max(timestamp), 1000000) AS last_ms "
                                f"FROM {LOGS} AND NOT ({EVENT}) GROUP BY svc ORDER BY last_ms DESC LIMIT 200",
